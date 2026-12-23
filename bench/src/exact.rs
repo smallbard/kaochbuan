@@ -1,4 +1,5 @@
-//! Exécute chaque cas du corpus en natif et via le MIR de rust-analyzer, puis compare les traces.
+//! Exécute chaque cas du corpus en natif et par la VM (ou par le MIR de rust-analyzer, `--ra`),
+//! puis compare les traces.
 use std::{collections::HashMap, panic::{AssertUnwindSafe, catch_unwind}, path::Path, process::Command, time::Instant};
 
 use anyhow::{Context, bail};
@@ -6,11 +7,15 @@ use hir::{Crate, DefWithBody};
 use hir_def::DefWithBodyId;
 use hir_ty::{InferBodyId, db::HirDatabase, mir::{MirEvalError, interpret_mir}};
 
+use kaochbuan::{Fault, Machine};
+
 use crate::ra_bench::{functions, load};
 
 pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
     let filter = rest.iter().find(|a| !a.starts_with("--")).map_or("", |s| s);
     let show_mir = rest.iter().any(|a| a == "--mir");
+    let use_ra = rest.iter().any(|a| a == "--ra");
+    let show_il = rest.iter().any(|a| a == "--il");
     let out = Command::new("cargo").args(["run", "-q"]).current_dir(project).output()?;
     if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr)); }
     let native = String::from_utf8(out.stdout)?;
@@ -28,28 +33,38 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                 }
             }
         }
+        let krate = fns.values().next().context("aucune fonction")?.module(&db).krate(&db);
+        let vm = Machine::new(&db, krate.into());
         for (name, expected) in native.iter().filter(|(n, _)| n.contains(filter)) {
             let f = *fns.get(*name).with_context(|| format!("{name} introuvable"))?;
             let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("pas de corps")?;
+            let DefWithBodyId::FunctionId(fid) = id else { bail!("fonction attendue") };
             let t = Instant::now();
             // Err = pas de résultat ; le texte garde la cause la plus profonde.
             let got = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+                let words = |b: &[u8]| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()).to_string()).collect::<Vec<_>>().join(" ");
+                if !use_ra {
+                    return match vm.run(fid) {
+                        Ok(b) => Ok(words(&b)),
+                        Err(Fault::Panic(m)) => Err(format!("Panic({m})")),
+                        Err(Fault::Error(m)) => Err(m),
+                    };
+                }
                 let body = db.mir_body(InferBodyId::from(id)).map_err(|e| format!("MIR : {e:?}"))?;
                 let (r, _) = interpret_mir(&db, body, false, None).map_err(|e| describe(&db, e))?;
-                let a = r.map_err(|e| describe(&db, e))?;
-                Ok(a.memory.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()).to_string())
-                    .collect::<Vec<_>>().join(" "))
-            })).unwrap_or_else(|_| Err("panique interne de rust-analyzer".into()));
+                Ok(words(&r.map_err(|e| describe(&db, e))?.memory))
+            })).unwrap_or_else(|_| Err("panique interne".into()));
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let trim = |s: &str| s.trim_end_matches(" 0").to_owned();
             let (verdict, detail) = match &got {
                 Ok(v) if v == expected => ("identique", String::new()),
-                Ok(v) => ("DIVERGENT", format!("\n      natif : {}\n      MIR   : {}", trim(expected), trim(v))),
-                Err(e) if *expected == "panic" && e.contains("Panic") => ("identique", " (panic)".into()),
-                Err(e) => ("échec", format!("\n      {}", e.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(260).collect::<String>())),
+                Ok(v) => ("DIVERGENT", format!("\n      natif : {}\n      obtenu : {}", trim(expected), trim(v))),
+                Err(e) if *expected == "panic" && if use_ra { e.contains("Panic") } else { e.starts_with("Panic(") } => ("identique", " (panic)".into()),
+                Err(e) => ("échec", format!("\n      {}", e.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(420).collect::<String>())),
             };
             *verdicts.entry(verdict).or_default() += 1;
             println!("  {verdict:<10} {name:<34} {ms:>8.1} ms{detail}");
+            if show_il { println!("{}", vm.dump(fid)); }
             if show_mir { println!("{}", DefWithBody::from(f).debug_mir(&db)); }
         }
         Ok(())

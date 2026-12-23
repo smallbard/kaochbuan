@@ -1,0 +1,268 @@
+//! Accès aux types de rust-analyzer : substitution, normalisation, projections, layouts.
+use std::{cell::RefCell, collections::HashMap};
+
+use hir_def::{AdtId, HasModule, LocalFieldId, VariantId};
+use hir_ty::{
+    ParamEnvAndCrate, consteval::try_const_usize, db::{DropGlue, HirDatabase},
+    layout::Layout,
+    next_solver::{
+        Const, ConstKind, DbInterner, GenericArgs, ParamEnv, Region, Ty, TyKind, TypingEnv, TypingMode,
+        infer::{DbInternerInferExt, InferCtxt, traits::ObligationCause},
+        obligation_ctxt::ObligationCtxt,
+    },
+};
+use la_arena::RawIdx;
+use rustc_type_ir::{
+    TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt,
+    inherent::{GenericArgs as _, IntoKind},
+};
+
+use crate::{Res, bail, il::Proj};
+
+/// Environnement de typage : générique pendant la traduction, vide pendant l'exécution.
+pub struct Cx<'db> {
+    pub db: &'db dyn HirDatabase,
+    pub infcx: InferCtxt<'db>,
+    pub env: ParamEnvAndCrate<'db>,
+    mode: TypingMode<'db>,
+    layouts: RefCell<HashMap<Ty<'db>, &'db Layout>>,
+    glue: RefCell<HashMap<Ty<'db>, bool>>,
+}
+
+struct Subst<'a, 'db> { cx: &'a Cx<'db>, args: Option<GenericArgs<'db>> }
+
+impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
+    fn cx(&self) -> DbInterner<'db> { self.cx.infcx.interner }
+    fn fold_ty(&mut self, ty: Ty<'db>) -> Ty<'db> {
+        if !ty.has_type_flags(TypeFlags::HAS_ALIAS | TypeFlags::HAS_PARAM) { return ty; }
+        match ty.kind() {
+            TyKind::Alias(..) => {
+                let ty = ty.super_fold_with(self);
+                // Sous un `for<'a>`, le type dépend d'une variable liée : il sera normalisé une fois instancié.
+                if ty.has_escaping_bound_vars() { return ty; }
+                let mut ocx = ObligationCtxt::new(&self.cx.infcx);
+                match ocx.structurally_normalize_ty(&ObligationCause::dummy(), self.cx.env.param_env, ty) {
+                    Ok(n) => {
+                        let n = self.cx.infcx.resolve_vars_if_possible(n);
+                        if n == ty || matches!(n.kind(), TyKind::Alias(..) | TyKind::Infer(_)) { self.cx.inherited_ty(ty).unwrap_or(ty) } else { n.fold_with(self) }
+                    }
+                    Err(_) => self.cx.inherited_ty(ty).unwrap_or(ty),
+                }
+            }
+            TyKind::Param(p) => match self.args { Some(a) => a.as_slice().get(p.index as usize).and_then(|a| a.ty()).unwrap_or(ty), None => ty },
+            _ => ty.super_fold_with(self),
+        }
+    }
+    fn fold_const(&mut self, c: Const<'db>) -> Const<'db> {
+        match (c.kind(), self.args) {
+            (ConstKind::Param(p), Some(a)) => a.as_slice().get(p.index as usize).and_then(|a| a.konst()).unwrap_or(c),
+            _ => c.super_fold_with(self),
+        }
+    }
+}
+
+impl<'db> Cx<'db> {
+    pub fn new(db: &'db dyn HirDatabase, env: ParamEnvAndCrate<'db>, body: bool) -> Self {
+        let mode = if body { TypingMode::non_body_analysis() } else { TypingMode::PostAnalysis };
+        let infcx = DbInterner::new_with(db, env.krate).infer_ctxt().build(mode);
+        Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default() }
+    }
+    pub fn it(&self) -> DbInterner<'db> { self.infcx.interner }
+    #[allow(dead_code)]
+    pub fn env_empty(krate: base_db_crate::Crate) -> ParamEnvAndCrate<'db> { ParamEnvAndCrate { param_env: ParamEnv::empty(), krate } }
+
+    /// Remplace les paramètres génériques et résout les types associés.
+    pub fn subst<T: TypeFoldable<DbInterner<'db>>>(&self, v: T, args: GenericArgs<'db>) -> T { v.fold_with(&mut Subst { cx: self, args: Some(args) }) }
+    pub fn norm<T: TypeFoldable<DbInterner<'db>>>(&self, v: T) -> T { v.fold_with(&mut Subst { cx: self, args: None }) }
+
+    pub fn is_copy(&self, t: Ty<'db>) -> bool {
+        match t.kind() {
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) | TyKind::RawPtr(..)
+            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Never => true,
+            TyKind::Ref(_, _, m) => m.is_not(),
+            _ => self.infcx.type_is_copy_modulo_regions(self.env.param_env, t),
+        }
+    }
+    /// Vrai si la valeur peut demander une destruction.
+    pub fn needs_drop(&self, t: Ty<'db>) -> bool {
+        if t.is_scalar() || matches!(t.kind(), TyKind::Ref(..) | TyKind::Str | TyKind::Never | TyKind::FnDef(..)) { return false; }
+        if let Some(r) = self.glue.borrow().get(&t) { return *r; }
+        let r = match t.kind() {
+            TyKind::Dynamic(..) => true,
+            TyKind::Closure(_, a) => a.as_closure().upvar_tys().iter().any(|t| self.needs_drop(t)),
+            TyKind::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
+            TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop(e),
+            _ => {
+                let env = TypingEnv { typing_mode: self.mode, krate: self.env.krate, param_env: self.env.param_env };
+                self.db.has_drop_glue(t, env) != DropGlue::None
+            }
+        };
+        self.glue.borrow_mut().insert(t, r);
+        r
+    }
+    pub fn mk_ref(&self, t: Ty<'db>) -> Ty<'db> { Ty::new_imm_ref(self.it(), Region::new_erased(self.it()), t) }
+    pub fn mk_ptr(&self, t: Ty<'db>) -> Ty<'db> { Ty::new_imm_ptr(self.it(), t) }
+    pub fn mk_tuple(&self, t: &[Ty<'db>]) -> Ty<'db> { rustc_type_ir::inherent::Ty::new_tup(self.it(), t) }
+    pub fn unit(&self) -> Ty<'db> { Ty::new_empty_tuple(self.it()) }
+    pub fn len(&self, c: Const<'db>) -> Res<u64> {
+        try_const_usize(self.db, c).map(|x| x as u64).ok_or_else(|| format!("longueur de tableau inconnue : {c:?}"))
+    }
+
+    pub fn variant(&self, adt: AdtId, v: Option<u32>) -> Res<VariantId> {
+        Ok(match (adt, v) {
+            (AdtId::StructId(s), _) => s.into(),
+            (AdtId::UnionId(u), _) => u.into(),
+            (AdtId::EnumId(e), Some(v)) => e.enum_variants(self.db).variants[v as usize].0.into(),
+            (AdtId::EnumId(_), None) => bail!("champ d'une énumération sans variante"),
+        })
+    }
+    pub fn field_count(&self, v: VariantId) -> u32 { v.fields(self.db).fields().len() as u32 }
+    pub fn field_of(&self, v: VariantId, i: u32, args: GenericArgs<'db>) -> Ty<'db> {
+        let t = self.db.field_types(v)[LocalFieldId::from_raw(RawIdx::from_u32(i))].ty();
+        self.norm(t.instantiate(self.it(), args).skip_norm_wip())
+    }
+    pub fn field_ty(&self, t: Ty<'db>, v: Option<u32>, i: u32) -> Res<Ty<'db>> {
+        Ok(match t.kind() {
+            TyKind::Adt(a, args) => self.field_of(self.variant(a.def_id(), v)?, i, args),
+            TyKind::Tuple(ts) => ts.as_slice()[i as usize],
+            TyKind::Closure(_, a) => self.norm(a.as_closure().upvar_tys().as_slice()[i as usize]),
+            k => bail!("champ {i} de {k:?}"),
+        })
+    }
+    pub fn deref_ty(&self, t: Ty<'db>) -> Res<Ty<'db>> {
+        match t.builtin_deref(true) { Some(t) => Ok(self.norm(t)), None => bail!("déréférencement de {t:?}") }
+    }
+    pub fn proj_ty(&self, t: Ty<'db>, p: &Proj) -> Res<Ty<'db>> {
+        let t = self.norm(t);
+        Ok(match p {
+            Proj::Deref => self.deref_ty(t)?,
+            Proj::Field(v, i) => self.field_ty(t, *v, *i)?,
+            Proj::Index(_) | Proj::ConstIndex { .. } => match t.builtin_index() { Some(t) => self.norm(t), None => bail!("indice dans {t:?}") },
+            Proj::Subslice { from, to } => match t.kind() {
+                TyKind::Array(e, n) => Ty::new_array(self.it(), e, self.len(n)? - from - to),
+                _ => t,
+            },
+        })
+    }
+
+    pub fn layout(&self, t: Ty<'db>) -> Res<&'db Layout> {
+        if let Some(l) = self.layouts.borrow().get(&t) { return Ok(l); }
+        // Les layouts vivent aussi longtemps que la machine : on les garde pour de bon.
+        let l: &'db Layout = Box::leak(Box::new(self.compute_layout(t)?));
+        self.layouts.borrow_mut().insert(t, l);
+        Ok(l)
+    }
+    pub fn size(&self, t: Ty<'db>) -> Res<usize> { Ok(self.layout(t)?.size.bytes_usize()) }
+    /// Dernier champ non dimensionné : `str`, `[T]` ou `dyn Trait`, sinon `None`.
+    pub fn tail(&self, t: Ty<'db>) -> Option<Ty<'db>> {
+        match t.kind() {
+            TyKind::Str | TyKind::Slice(_) | TyKind::Dynamic(..) => Some(t),
+            TyKind::Adt(a, args) => match a.def_id() {
+                AdtId::StructId(s) => {
+                    let n = self.field_count(s.into());
+                    if n == 0 { None } else { self.tail(self.field_of(s.into(), n - 1, args)) }
+                }
+                _ => None,
+            },
+            TyKind::Tuple(ts) => ts.as_slice().last().and_then(|t| self.tail(*t)),
+            _ => None,
+        }
+    }
+    pub fn krate_of(&self, m: impl HasModule) -> base_db_crate::Crate { m.krate(self.db) }
+}
+
+/// `base_db` n'est nommé qu'ici.
+pub mod base_db_crate { pub use base_db::Crate; }
+
+pub fn name(s: &str) -> hir_expand::name::Name { hir_expand::name::Name::new_root(s) }
+
+/// Remplace les durées de vie d'un `for<'a>` ouvert par une durée de vie effacée.
+struct Unbind<'db> { it: DbInterner<'db>, depth: rustc_type_ir::DebruijnIndex }
+impl<'db> TypeFolder<DbInterner<'db>> for Unbind<'db> {
+    fn cx(&self) -> DbInterner<'db> { self.it }
+    fn fold_binder<T: TypeFoldable<DbInterner<'db>>>(&mut self, t: rustc_type_ir::Binder<DbInterner<'db>, T>) -> rustc_type_ir::Binder<DbInterner<'db>, T> {
+        self.depth.shift_in(1);
+        let t = t.super_fold_with(self);
+        self.depth.shift_out(1);
+        t
+    }
+    fn fold_region(&mut self, r: Region<'db>) -> Region<'db> {
+        match r.kind() {
+            rustc_type_ir::RegionKind::ReBound(rustc_type_ir::BoundVarIndexKind::Bound(d), _) if d >= self.depth => Region::new_erased(self.it),
+            _ => r,
+        }
+    }
+}
+
+impl<'db> Cx<'db> {
+    /// Contenu d'un `for<'a> …`, normalisé, sans variable liée.
+    pub fn open<T: TypeFoldable<DbInterner<'db>>>(&self, b: rustc_type_ir::Binder<DbInterner<'db>, T>) -> T {
+        self.norm(b.skip_binder().fold_with(&mut Unbind { it: self.it(), depth: rustc_type_ir::INNERMOST }))
+    }
+
+    /// Spécialisation : quand l'implémentation retenue ne redéfinit pas `f`, c'est celle qu'elle
+    /// spécialise qui le fournit, avant le corps par défaut du trait.
+    pub fn parent_impl(&self, t: hir_def::TraitId, f: hir_def::FunctionId, ga: GenericArgs<'db>) -> Option<(hir_def::FunctionId, GenericArgs<'db>)> {
+        let db = self.db;
+        match self.parent_item(t, &hir_def::signatures::FunctionSignature::of(db, f).name, ga)? {
+            (hir_def::AssocItemId::FunctionId(g), a) => Some((g, a)),
+            _ => None,
+        }
+    }
+
+    /// Même recherche pour un type associé, que rust-analyzer laisse non résolu dans ce cas.
+    fn inherited_ty(&self, ty: Ty<'db>) -> Option<Ty<'db>> {
+        use hir_def::{ItemContainerId, Lookup, signatures::TypeAliasSignature};
+        if ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return None; }
+        let TyKind::Alias(a) = ty.kind() else { return None };
+        let rustc_type_ir::AliasTyKind::Projection { def_id } = a.kind else { return None };
+        let ItemContainerId::TraitId(t) = def_id.0.lookup(self.db).container else { return None };
+        let (hir_def::AssocItemId::TypeAliasId(g), args) = self.parent_item(t, &TypeAliasSignature::of(self.db, def_id.0).name, a.args)? else { return None };
+        Some(self.subst(self.db.ty(g.into()).instantiate_identity().skip_norm_wip(), args))
+    }
+
+    fn parent_item(&self, t: hir_def::TraitId, name: &hir_expand::name::Name, ga: GenericArgs<'db>) -> Option<(hir_def::AssocItemId, GenericArgs<'db>)> {
+        use hir_ty::{GenericPredicates, Span, method_resolution::TraitImpls, next_solver::{TraitRef, util::clauses_as_obligations}};
+        let db = self.db;
+        let n = hir_def::hir::generics::GenericParams::of(db, t.into()).len();
+        let mut krates = vec![t.krate(db)];
+        if let Some((a, _)) = ga.as_slice()[0].ty().and_then(|t| t.as_adt()) { let k = a.krate(db); if !krates.contains(&k) { krates.push(k); } }
+        let mut found = vec![];
+        for k in krates {
+            let impls = TraitImpls::for_crate(db, k);
+            impls.for_trait(t, |x| if let either::Either::Left(ids) = x { found.extend(ids.iter().filter_map(|i| i.impl_items(db).items.iter().find_map(|(m, it)| (m == name).then_some((*i, *it))))) });
+        }
+        let want = TraitRef::new_from_args(self.it(), t.into(), GenericArgs::new_from_slice(&ga.as_slice()[..n]));
+        let cause = ObligationCause::dummy();
+        let fits: Vec<_> = found.into_iter().filter_map(|(i, g)| {
+            let infcx = self.it().infer_ctxt().build(TypingMode::PostAnalysis);
+            let args = infcx.fresh_args_for_item(Span::Dummy, i.into());
+            let have = db.impl_trait(i)?.instantiate(self.it(), args).skip_norm_wip();
+            let mut ocx = ObligationCtxt::new(&infcx);
+            ocx.eq(&cause, self.env.param_env, want, have).ok()?;
+            ocx.register_obligations(clauses_as_obligations(GenericPredicates::query_all(db, i.into()).iter_instantiated(self.it(), args.as_slice()).map(|c| c.skip_norm_wip()), cause, self.env.param_env));
+            if !ocx.evaluate_obligations_error_on_ambiguity().is_empty() { return None; }
+            let args = infcx.resolve_vars_if_possible(args);
+            Some((i, g, args.fold_with(&mut NoInfer(self.it()))))
+        }).collect();
+        let (_, g, args) = fits.iter().find(|p| !fits.iter().any(|q| q.0 != p.0 && db.specializes(q.0, p.0)))?;
+        Some((*g, self.norm(GenericArgs::new_from_iter(args.iter().chain(ga.iter().skip(n))))))
+    }
+}
+
+/// Efface les durées de vie restées inconnues après une recherche d'implémentation.
+struct NoInfer<'db>(DbInterner<'db>);
+impl<'db> TypeFolder<DbInterner<'db>> for NoInfer<'db> {
+    fn cx(&self) -> DbInterner<'db> { self.0 }
+    fn fold_region(&mut self, r: Region<'db>) -> Region<'db> { if matches!(r.kind(), rustc_type_ir::RegionKind::ReVar(_)) { Region::new_erased(self.0) } else { r } }
+}
+
+/// Efface toutes les durées de vie, pour comparer deux types.
+struct Erase<'db>(DbInterner<'db>);
+impl<'db> TypeFolder<DbInterner<'db>> for Erase<'db> {
+    fn cx(&self) -> DbInterner<'db> { self.0 }
+    fn fold_region(&mut self, _: Region<'db>) -> Region<'db> { Region::new_erased(self.0) }
+}
+impl<'db> Cx<'db> {
+    pub fn erase(&self, t: Ty<'db>) -> Ty<'db> { t.fold_with(&mut Erase(self.it())) }
+}

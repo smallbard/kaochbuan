@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["bench", "crates/kaochbuan"]
+exclude = ["bench/conformance"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# rustc et rust-analyzer sont figés par paire de versions (ADR 0001).
+[workspace.dependencies]
+anyhow = "1"
+base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-def = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-expand = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-ty = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+ide-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+load-cargo = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+project-model = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+vfs = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+
+[profile.release]
+debug = 0

@@ -69,6 +69,23 @@ pub mod support {
     pub trait Pick { fn pick(&self) -> u64; }
     impl Pick for u64 { fn pick(&self) -> u64 { 1 } }
     impl Pick for &u64 { fn pick(&self) -> u64 { 2 } }
+    pub fn caught(f: impl FnOnce()) -> bool { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() }
+    pub fn boom(t: &T) { if t.n.get() < 1000 { panic!("boum"); } }
+    pub fn boom_d(t: &T) -> D<'_> { boom(t); D(t, 99) }
+    /// Panique pendant sa destruction.
+    pub struct Bomb<'a>(pub &'a T, pub u64);
+    impl Drop for Bomb<'_> { fn drop(&mut self) { self.0.p(self.1); boom(self.0); } }
+    pub struct Bomb2<'a>(pub &'a T, pub u64, pub bool);
+    impl Drop for Bomb2<'_> { fn drop(&mut self) { self.0.p(self.1); if self.2 { boom(self.0); } } }
+    pub enum Two<'a> { Both(D<'a>, D<'a>), One(D<'a>) }
+    pub struct Get<'a>(pub D<'a>);
+    impl<'a> Get<'a> { pub fn id(self, t: &'a T) -> Get<'a> { t.p(60); Get(D(t, self.0.1 + 1)) } }
+    pub struct Tail<X: ?Sized> { pub a: u8, pub b: X }
+    pub trait Pick8 { fn pick8(&self) -> u64; }
+    impl Pick8 for u8 { fn pick8(&self) -> u64 { *self as u64 } }
+    pub trait Sub_: Shape { fn sub(&self) -> u64 { self.area() + 1 } }
+    impl Sub_ for Sq {}
+    #[repr(i8)] #[derive(Clone, Copy)] pub enum Sig { A = -3, B, C = 7 }
     pub fn fnv(s: &[u8]) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); } h }
 }
 
@@ -176,6 +193,75 @@ cases! {
         smallvec => |t| { let mut v: ::smallvec::SmallVec<[u64; 2]> = ::smallvec::SmallVec::new(); for i in 0..5 { v.push(i); } t.p(v.spilled() as u64); t.p(v.iter().sum()); }
         memchr => |t| { t.p(::memchr::memchr(b'z', b"abcdefghijklmnopqrstuvwxyz0123456789").unwrap() as u64); t.p(::memchr::memmem::find(b"hello world", b"wor").unwrap() as u64); }
         globset => |t| { let g = ::globset::Glob::new("*.{rs,toml}").unwrap().compile_matcher(); t.p(g.is_match("main.rs") as u64); t.p(g.is_match("main.c") as u64); }
+    }
+    // Écrits après la première version complète de la VM, pour vérifier qu'elle n'est pas ajustée au reste.
+    unwind {
+        order => |t| { caught(|| { let a = D(t, 1); let b = D(t, 2); { let c = D(t, 3); } if t.n.get() == 1 { panic!("x"); } t.p(99); }); t.p(9); }
+        args => |t| { fn f(a: D, b: D) {} caught(|| f(D(t, 1), { let k = D(t, 2); boom(t); k })); t.p(9); }
+        array => |t| { caught(|| { let a = [D(t, 1), D(t, 2), boom_d(t)]; }); t.p(9); }
+        fields => |t| { caught(|| { let p = Pair { b: D(t, 1), a: boom_d(t) }; }); t.p(9); }
+        moved_before => |t| { caught(|| { let a = D(t, 1); let b = D(t, 2); drop(a); boom(t); }); t.p(9); }
+        in_drop => |t| { caught(|| { let a = D(t, 1); let b = (D(t, 2), Bomb(t, 3), D(t, 4)); let c = D(t, 5); }); t.p(9); }
+        assign => |t| { caught(|| { let k = D(t, 7); let mut b = Bomb2(t, 1, true); b = Bomb2(t, 2, false); t.p(99); }); t.p(9); }
+        nested => |t| { let r = caught(|| { let a = D(t, 1); let s = caught(|| { let b = D(t, 2); boom(t); }); t.p(s as u64); boom(t); }); t.p(r as u64); }
+        callee => |t| { fn g(t: &T, n: u64) { let d = D(t, n); if n == 3 { boom(t); } g(t, n + 1); } caught(|| g(t, 0)); t.p(9); }
+        closure => |t| { let d = D(t, 1); let f = move || { let k = D(d.0, 2); boom(d.0); }; caught(f); t.p(9); }
+        array_drop => |t| { caught(|| { let a = [Bomb2(t, 1, false), Bomb2(t, 2, true), Bomb2(t, 3, false)]; }); t.p(9); }
+        overflow => |t| { caught(|| { let d = D(t, 1); let x = same(i32::MIN); t.p((x / same(-1)) as u64); }); caught(|| { t.p(-same(i8::MIN) as u64); }); caught(|| { t.p((same(1i64) >> same(-1i32)) as u64); }); caught(|| { let mut x = same(200u8); x += 100; t.p(x as u64); }); t.p(9); }
+    }
+    moves {
+        array_pattern => |t| { let a = [D(t, 1), D(t, 2), D(t, 3)]; let [x, _, z] = a; t.p(9); drop(z); t.p(8); }
+        enum_part => |t| { let e = Two::Both(D(t, 1), D(t, 2)); if let Two::Both(a, _) = e { t.p(9); } t.p(8); }
+        enum_part_live => |t| { let e = Two::Both(D(t, 1), D(t, 2)); match e { Two::Both(_, b) => t.p(b.1), Two::One(a) => t.p(a.1) } t.p(8); }
+        nested_field => |t| { let o = (Pair { a: D(t, 1), b: D(t, 2) }, D(t, 3)); let x = o.0.b; t.p(9); let y = o.1; t.p(8); }
+        refill => |t| { let mut p = Pair { a: D(t, 1), b: D(t, 2) }; drop(p.a); t.p(9); p.a = D(t, 3); t.p(8); }
+        in_loop => |t| { let mut o = None; for i in 0..4 { let d = D(t, i); if i % 2 == 0 { o = Some(d); } t.p(70 + i); } t.p(9); }
+        swap => |t| { let mut a = D(t, 1); let mut b = D(t, 2); std::mem::swap(&mut a, &mut b); t.p(a.1); let c = std::mem::replace(&mut a, D(t, 3)); t.p(9); }
+        cell_take => |t| { let c = Cell::new(Some(D(t, 1))); let x = c.take(); t.p(9); c.set(Some(D(t, 2))); drop(x); t.p(8); c.set(None); t.p(7); }
+        manual => |t| { let mut m = std::mem::ManuallyDrop::new(D(t, 1)); t.p(m.1); unsafe { std::mem::ManuallyDrop::drop(&mut m); } t.p(9); }
+        destructure_assign => |t| { let (mut a, mut b) = (D(t, 1), D(t, 2)); (a, b) = (D(t, 3), D(t, 4)); t.p(9); [a, _] = [D(t, 5), D(t, 6)]; t.p(8); }
+        break_value => |t| { let r = loop { let a = D(t, 1); let b = D(t, 2); break match a.1 { 1 => { let c = D(t, 3); b } _ => a }; }; t.p(9); }
+        closure_part => |t| { let p = Pair { a: D(t, 1), b: D(t, 2) }; let f = move || { let x = &p.a; t.p(x.1); }; f(); t.p(9); drop(f); t.p(8); }
+        fn_mut_ref => |t| { fn twice(mut f: impl FnMut(u64)) { f(1); f(2); } let mut s = 0; let mut g = |x| { s += x; t.p(s); }; twice(&mut g); g(5); }
+    }
+    temps {
+        chain => |t| { t.p(Get(mk(t, 1)).id(t).0.1); t.p(9); }
+        if_cond => |t| { if val(&mk(t, 1)) == 1 { t.p(9); } while val(&mk(t, t.n.get() as u64)) < 5 { t.p(8); } t.p(7); }
+        guard => |t| { match 5 { x if val(&mk(t, 1)) == 2 => t.p(6), x if val(&mk(t, 2)) == 2 => t.p(9), _ => t.p(8) } t.p(7); }
+        let_else => |t| { let Some(x) = Some(val(&mk(t, 1))).filter(|v| *v > 5) else { t.p(9); return t.out(); }; }
+        while_let => |t| { let mut i = 0; while let Some(x) = Some(val(&mk(t, i))).filter(|v| *v < 2) { t.p(70 + x); i += 1; } t.p(9); }
+        struct_ext => |t| { let p = (&mk(t, 1), [&mk(t, 2)], 3); t.p(9); t.p(p.0.1 + p.1[0].1); }
+        block_ext => |t| { let r = { let k = D(t, 3); &mk(t, 1) }; t.p(9); t.p(r.1); }
+        match_ref => |t| { let v = match &mk(t, 1) { D(_, 1) => 5, _ => 6 }; t.p(v); }
+        arm_temp => |t| { let v = match 1 { 1 => val(&mk(t, 1)), _ => 0 }; t.p(9); t.p(v); }
+        op_temps => |t| { let v = val(&mk(t, 1)) + val(&mk(t, 2)) * val(&mk(t, 3)); t.p(v); }
+        return_temp => |t| { fn f(t: &T) -> u64 { let l = D(t, 5); return val(&mk(t, 1)); } t.p(f(t)); }
+        index_temp => |t| { let a = [1u64, 2, 3]; t.p(a[val(&mk(t, 1)) as usize]); t.p(9); }
+    }
+    dst {
+        slice_tail => |t| { let s: &Tail<[u16]> = &Tail { a: 7, b: [1, 2, 3] }; t.p(s.a as u64); t.p(s.b.len() as u64); t.p(s.b[2] as u64); t.p(std::mem::size_of_val(s) as u64); }
+        dyn_tail => |t| { let s: &Tail<dyn Shape> = &Tail { a: 7, b: Sq(5) }; t.p(s.b.area()); t.p(std::mem::size_of_val(s) as u64); t.p(std::mem::align_of_val(s) as u64); let u: &Tail<dyn Pick8> = &Tail { a: 1, b: 9u8 }; t.p(u.b.pick8()); }
+        upcast => |t| { let x: &dyn Sub_ = &Sq(3); t.p(x.sub()); let y: &dyn Shape = x; t.p(y.area()); t.p(y.twice()); }
+        array_of_dyn => |t| { let v: [&dyn Fn(u64) -> u64; 3] = [&|x| x + 1, &fib, &|x| x * x]; for f in v { t.p(f(9)); } }
+        refcell_unsize => |t| { let c: &std::cell::RefCell<[u64]> = &std::cell::RefCell::new([1, 2, 3, 4]); c.borrow_mut()[3] = 8; t.p(c.borrow().iter().sum()); t.p(c.borrow().len() as u64); }
+        generic_dyn => |t| { trait V<X> { fn v(&self, x: X) -> u64; } impl V<u8> for u64 { fn v(&self, x: u8) -> u64 { *self + x as u64 } } impl V<bool> for u64 { fn v(&self, x: bool) -> u64 { *self * 2 + x as u64 } } let a: &dyn V<u8> = &5u64; let b: &dyn V<bool> = &5u64; t.p(a.v(1)); t.p(b.v(true)); }
+    }
+    enums {
+        discriminants => |t| { t.p(Sig::A as i8 as u64); t.p(Sig::B as i8 as u64); t.p(Sig::C as u64); t.p(unsafe { std::mem::transmute::<Sig, u8>(Sig::A) } as u64); t.p(match unsafe { std::mem::transmute::<i8, Sig>(7) } { Sig::A => 1, Sig::B => 2, Sig::C => 3 }); }
+        niches => |t| { for o in [None, Some(None), Some(Some(false)), Some(Some(true))] { t.p(match o { None => 1, Some(None) => 2, Some(Some(b)) => 3 + b as u64 }); } let r: [Result<&u64, u8>; 2] = [Ok(&5), Err(6)]; for x in r { t.p(match x { Ok(a) => *a, Err(b) => b as u64 }); } }
+        niche_payload => |t| { for n in [Niche::X(false), Niche::X(true), Niche::Y, Niche::Z] { t.p(match &n { Niche::X(b) => *b as u64, Niche::Y => 5, Niche::Z => 6 }); t.p(match Some(n) { Some(Niche::Z) => 1, None => 2, _ => 3 }); } }
+        nested_or => |t| { for p in [(1u8, Some(2u8)), (2, Some(1)), (3, None), (4, Some(9))] { t.p(match p { (1 | 2, Some(x @ (1 | 2))) => x as u64, (n, None) | (_, Some(n)) if n > 3 => 50 + n as u64, (n, _) => 90 + n as u64 }); } }
+        derive_enum => |t| { #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] enum K { A(u8, i16), B { z: i64 }, C } let v = [K::A(1, -5), K::A(1, 3), K::B { z: -1 }, K::C]; for a in v { let mut m = 0u64; for b in v { m = m * 4 + (a.cmp(&b) as i8 + 1) as u64; } t.p(m); t.p((a.clone() == a) as u64); } t.p(K::A(0, 0).partial_cmp(&K::C).is_some() as u64); }
+        result_flow => |t| { fn f(x: Option<u64>) -> Option<u64> { let y = x?; if y > 3 { None } else { Some(y * 2) } } t.p(f(Some(2)).unwrap_or(9)); t.p(f(Some(5)).map_or(7, |v| v)); t.p(f(None).is_none() as u64); t.p(fails(9).map_err(|e| e as u64 + 1).and_then(|v| Ok::<u64, u64>(v)).unwrap_or_else(|e| e * 10)); }
+    }
+    core_lib {
+        slices => |t| { let mut a = [5u64, 3, 9, 1, 7]; a.sort_unstable(); t.p(a[0] * 100 + a[4]); t.p(a.binary_search(&7).unwrap() as u64); a.reverse(); a.swap(0, 4); a.rotate_left(2); for x in a { t.p(x); } a.copy_within(1..3, 0); t.p(a[0]); for x in a.iter_mut() { *x += 1; } t.p(a.iter().copied().max().unwrap()); t.p(a[1..4].iter().sum()); t.p(a.contains(&8) as u64); }
+        iters => |t| { let a = [3u64, 1, 4, 1, 5]; t.p(a.iter().zip(a.iter().skip(1)).filter(|(x, y)| x < y).count() as u64); t.p(a.windows(2).map(|w| w[0] * w[1]).sum()); t.p(a.iter().enumerate().min_by_key(|(_, x)| **x).unwrap().0 as u64); t.p(a.iter().take_while(|x| **x != 4).count() as u64); t.p(a.iter().rev().position(|x| *x == 1).unwrap() as u64); t.p((1..4u64).flat_map(|i| (0..i).map(move |j| i * j)).sum()); let mut p = a.iter().peekable(); let mut n = 0; while let Some(x) = p.next() { if p.peek().is_some_and(|y| *y > x) { n += 1; } } t.p(n); t.p(a.iter().any(|x| *x == 5) as u64); t.p((0..10u64).chain(20..22).skip_while(|x| *x < 8).fold(0, |s, x| s * 3 + x)); }
+        text => |t| { t.p("héé".chars().rev().map(|c| c as u64).sum()); t.p("a,b,,c".split(',').count() as u64); t.p("  x y ".trim().len() as u64); t.p("-123".parse::<i64>().unwrap() as u64); t.p("2.5".parse::<f64>().unwrap().to_bits()); t.p('f'.to_digit(16).unwrap() as u64); t.p("z9".bytes().fold(0, |a, b| a * 256 + b as u64)); t.p("abc".cmp("abd") as i8 as u64); t.p("x".parse::<u8>().is_err() as u64); t.p("é".is_char_boundary(1) as u64); }
+        numbers => |t| { t.p(7u64.pow(3)); t.p(10u32.isqrt() as u64); t.p((-7i32).div_euclid(2) as u64); t.p(200u8.checked_mul(2).is_none() as u64); t.p(u8::try_from(300i32).is_err() as u64); t.p(12345u32.reverse_bits() as u64); t.p(5i8.signum() as u64); t.p(i16::from_str_radix("-7f", 16).unwrap() as u64); t.p((3.7f32 as i8) as u64); t.p((0.1f32 + 0.2f32) as f64 as u64); t.p(1e300f64.powi(2).is_infinite() as u64); t.p((-1i128 as u128 >> 100) as u64); t.p(9u64.abs_diff(20)); t.p(1u64.leading_zeros() as u64); }
+        statics => |t| { static A: [u64; 3] = [1, 2, 3]; static B: &[u64] = &A; static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5); const F: fn(u64) -> u64 = fib; const L: usize = B2.len(); const B2: &str = "abcd"; t.p(B[2]); t.p((B.as_ptr() == A.as_ptr()) as u64); let o = N.swap(5, std::sync::atomic::Ordering::SeqCst); t.p(o); t.p(F(10)); t.p([0u8; L].len() as u64); }
+        operators => |t| { #[derive(Clone, Copy)] struct V(i64); impl std::ops::Neg for V { type Output = V; fn neg(self) -> V { V(-self.0) } } impl std::ops::Not for V { type Output = u64; fn not(self) -> u64 { 77 } } impl std::ops::IndexMut<usize> for M { fn index_mut(&mut self, i: usize) -> &mut u64 { &mut self.0 } } t.p((-V(3)).0 as u64); t.p(!V(1)); let mut m = M(1); m[4] += 6; m[1] *= 2; t.p(m.0); let r = &3u64; t.p(r + 4); t.p(*r * *r); }
+        assoc_consts => |t| { trait Z { const N: usize; const M: usize = Self::N * 2; fn arr() -> [u8; 4] { [Self::M as u8; 4] } } impl Z for u8 { const N: usize = 3; } impl Z for u16 { const N: usize = 4; const M: usize = 1; } fn s<X: Z>() -> u64 { X::arr().iter().map(|x| *x as u64).sum() } t.p(s::<u8>()); t.p(s::<u16>()); t.p(<u8 as Z>::M as u64); }
     }
     // Sondes minimales : une seule construction par cas, sans `for` quand ce n'est pas le sujet.
     probes {

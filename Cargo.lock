@@ -610,6 +610,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a037eddb7d28de1d0fc42411f501b53b75838d313908078d6698d064f3029b24"
 
 [[package]]
+name = "kaochbuan"
+version = "0.1.0"
+dependencies = [
+ "base-db",
+ "either",
+ "hir-def",
+ "hir-expand",
+ "hir-ty",
+ "la-arena",
+ "ra-ap-rustc_abi",
+ "ra-ap-rustc_index",
+ "ra-ap-rustc_type_ir",
+ "syntax",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1226,6 +1242,7 @@ dependencies = [
  "hir-def",
  "hir-ty",
  "ide-db",
+ "kaochbuan",
  "libc",
  "load-cargo",
  "project-model",

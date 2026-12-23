@@ -10,14 +10,13 @@ kaochbuan veut réduire l'attente entre une modification de code Rust et son ex�
 sur un projet de la taille de ripgrep.
 
 Passer par rustc impose au minimum le coût de `cargo check`. Nous avons donc mesuré ce que donne
-rust-analyzer gardé en mémoire (temps CPU médians sur ripgrep, machine chargée : seuls les ordres de
-grandeur sont fiables).
+rust-analyzer gardé en mémoire (temps réels médians sur ripgrep, machine au repos).
 
 | Modification | MIR de la fonction | MIR du workspace | `cargo check` | `cargo build` |
 |---|---|---|---|---|
-| Corps, crate `rg` | 18-24 ms | 52-64 ms | 375 ms | 1 032 ms |
-| Corps, crate `searcher` | 14-15 ms | 50-53 ms | 731 ms | 1 563 ms |
-| Nouvelle fonction `pub`, crate `searcher` | 12-13 ms | 55 ms | 703 ms | 1 571 ms |
+| Corps, crate `rg` | 12 ms | 34 ms | 224 ms | 465 ms |
+| Corps, crate `searcher` | 10 ms | 33 ms | 401 ms | 677 ms |
+| Nouvelle fonction `pub`, crate `searcher` | 8 ms | 33 ms | 398 ms | 672 ms |
 
 Ces temps ne comptent ni la génération de l'IL, ni le remplacement à chaud.
 
@@ -31,7 +30,8 @@ Nous avons aussi exécuté 103 cas en natif puis via le MIR de rust-analyzer : 5
 
 ## Décision
 
-1. **rust-analyzer sert de frontend** : parsing, macros, types, traits et layouts. Son MIR n'est pas utilisé.
+1. **rust-analyzer sert de frontend** : parsing, macros, types et traits. Son MIR n'est pas utilisé, et
+   nous calculons nous-mêmes les layouts composés (voir « Résultats de l'étape 1 »).
 2. **Nous écrivons notre propre traduction** de sa représentation typée vers un IL dédié.
 3. **L'IL est explicite** : drops, bornes, débordements et nettoyage après panic y figurent. L'interpréteur
    ne décide de rien.
@@ -171,9 +171,27 @@ finissent sur l'ancienne version.
 |---|---|---|
 | 1. Noyau | IL, traduction, interpréteur | Aucun écart sur les cas sans allocation |
 | 2. Pont minimal | Appel natif, `dyn Trait` rappelé, panic dans chaque sens | Les trois passent |
-| 3. Génériques et `std` | Instanciation et ponts à la demande | Les 103 cas sont identiques au natif |
+| 3. Génériques et `std` | Instanciation et ponts à la demande | Tous les cas du corpus sont identiques au natif |
 | 4. Rechargement | Surveillance et table des fonctions | Moins de 100 ms sur ripgrep, machine au repos |
 | 5. JIT | Cranelift, fonctions chaudes et stables | Seulement si l'étape 4 est trop lente |
+
+### Résultats de l'étape 1
+
+Terminée le 2026-12-23. Le corpus est passé de 103 à 159 cas ; 56 ont été ajoutés une fois la VM écrite, pour
+vérifier qu'elle n'était pas ajustée aux premiers. Résultat : 154 identiques au natif, aucun écart, 5 échecs
+explicites, tous sur `std` ou des dépendances (étapes 2 et 3).
+
+Trois défauts de rust-analyzer sont contournés :
+
+- **Ordre des champs :** quand le dernier champ d'une struct a un type `?Sized`, rustc le garde en dernier même
+  si le type concret est dimensionné ; rust-analyzer le déplace. `RefCell<T>`, `Mutex<T>` et `array::IntoIter`
+  sont concernés. Sans correction, le partage de mémoire avec du code natif serait impossible.
+- **Spécialisation :** une méthode ou un type associé absent de l'implémentation spécialisée n'est pas cherché
+  dans l'implémentation parente.
+- **Fausses erreurs de type :** certaines égalités ne sont pas vues tant que les types sont génériques. Nous les
+  vérifions à l'instanciation.
+
+Pas encore fait : le vérificateur d'IL du mode debug, et la mesure de vitesse de l'interpréteur.
 
 Cette décision est à revoir si :
 
@@ -184,7 +202,8 @@ Cette décision est à revoir si :
 ## Questions ouvertes
 
 - Un `TypeId` calculé par la VM peut-il être identique à celui de rustc ? Sinon `Any` échoue à la frontière.
-- D'où viennent les 6 résultats faux non expliqués ?
+- D'où viennent les 6 résultats faux non expliqués ? Au moins un (`for` sur un tableau) vient de l'erreur de
+  layout décrite plus haut.
 - Un JIT Cranelift paresseux peut-il remplacer l'interpréteur dès le départ ? À mesurer après l'étape 1.
 - Les gains tiennent-ils sur un gros projet avec beaucoup de proc-macros ?
 

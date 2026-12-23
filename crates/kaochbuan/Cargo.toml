@@ -1,0 +1,17 @@
+[package]
+name = "kaochbuan"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base-db = { workspace = true }
+either = "1"
+hir-def = { workspace = true }
+hir-expand = { workspace = true }
+hir-ty = { workspace = true }
+la-arena = "0.3"
+rustc_abi = { package = "ra-ap-rustc_abi", version = "0.170.1", default-features = false }
+rustc_index = { package = "ra-ap-rustc_index", version = "0.170.1", default-features = false }
+rustc_type_ir = { package = "ra-ap-rustc_type_ir", version = "0.170.1", default-features = false }
+syntax = { workspace = true }

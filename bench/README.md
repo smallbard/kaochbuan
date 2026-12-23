@@ -4,8 +4,8 @@ Mesure le délai « fichier modifié → MIR à jour » avec rust-analyzer (tag 
 à cargo incrémental sur les mêmes modifications. Travailler sur une **copie** du projet : les sources
 sont modifiées puis restaurées (pas en cas de kill). Lancer les commandes une par une, machine au repos.
 
-    cargo build --release
-    X=target/release/rust-vm-bench
+    cargo build --release                      # depuis la racine du dépôt ou bench/
+    cd bench; X=../target/release/rust-vm-bench
     $X ra    <projet> scenarios/ripgrep.json 10          # --deps : ajoute le MIR des dépendances et de std (~1 min)
     $X cargo <projet> scenarios/ripgrep.json 10 /tmp/t-check check
     $X cargo <projet> scenarios/ripgrep.json 10 /tmp/t-build build
@@ -17,9 +17,11 @@ génération de l'IL et la latence de surveillance des fichiers ne sont pas mesu
 
 ## Test d'exactitude
 
-    $X exact conformance                 # tout le corpus (103 cas)
-    $X exact conformance drops:: --mir   # filtre par nom, avec le MIR
+    $X exact conformance                 # tout le corpus (159 cas) sur la VM kaochbuan
+    $X exact conformance drops:: --il    # filtre par nom, avec notre IL
+    $X exact conformance drops:: --ra    # interpréteur MIR de rust-analyzer ; --mir affiche son MIR
+    KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # trace des appels sur stderr
 
 `conformance/` contient des cas qui renvoient une trace (valeurs, ordre des drops). Chaque cas est exécuté
-en natif puis par l'interpréteur MIR de rust-analyzer. « DIVERGENT » = résultat faux sans erreur ;
-« échec » = pas de résultat. Une divergence peut venir du MIR **ou** de l'interpréteur : lire le MIR pour trancher.
+en natif puis par la VM. « DIVERGENT » = résultat faux sans erreur ;
+« échec » = pas de résultat. Une divergence peut venir de la traduction **ou** de l'interpréteur : lire l'IL pour trancher.
