@@ -1,0 +1,8 @@
+[
+  { "name": "corps, crate feuille", "file": "crates/core/main.rs", "function": "search",
+    "anchor": "fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {\n", "kind": "body" },
+  { "name": "corps, crate profonde", "file": "crates/searcher/src/searcher/mod.rs", "function": "build",
+    "anchor": "    pub fn build(&self) -> Searcher {\n", "kind": "body" },
+  { "name": "nouvelle fonction pub, crate profonde", "file": "crates/searcher/src/searcher/mod.rs", "function": "bench_added",
+    "anchor": "impl SearcherBuilder {\n", "kind": "item" }
+]

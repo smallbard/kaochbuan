@@ -1,0 +1,21 @@
+[package]
+name = "rust-vm-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hir = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-def = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-ty = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+ide-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+load-cargo = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+project-model = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+vfs = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+
+[profile.release]
+debug = 0

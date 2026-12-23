@@ -1,0 +1,200 @@
+//! Chaque cas renvoie une trace de 32 u64, comparée entre natif et MIR interprété.
+#![allow(dead_code, unused_variables, unused_assignments, clippy::all)]
+use std::cell::Cell;
+
+pub type Out = [u64; 32];
+
+pub struct T { n: Cell<usize>, v: [Cell<u64>; 32] }
+impl T {
+    pub fn new() -> T { T { n: Cell::new(0), v: [const { Cell::new(0) }; 32] } }
+    pub fn p(&self, x: u64) { self.v[self.n.get()].set(x); self.n.set(self.n.get() + 1); }
+    pub fn out(&self) -> Out {
+        let mut o = [0; 32];
+        let mut i = 0;
+        while i < 32 { o[i] = self.v[i].get(); i += 1; }
+        o
+    }
+}
+/// Enregistre son numéro quand il est détruit.
+pub struct D<'a>(pub &'a T, pub u64);
+impl Drop for D<'_> { fn drop(&mut self) { self.0.p(self.1); } }
+
+macro_rules! cases {
+    ($($m:ident { $($name:ident => |$t:ident| $body:block)* })*) => {
+        $(pub mod $m {
+            use super::*;
+            use super::support::*;
+            $(pub fn $name() -> Out { let t = T::new(); { let $t = &t; $body } t.out() })*
+        })*
+        pub const ALL: &[(&str, fn() -> Out)] = &[$($((concat!(stringify!($m), "::", stringify!($name)), $m::$name)),*),*];
+    };
+}
+
+pub mod support {
+    use super::*;
+    pub trait Shape { fn area(&self) -> u64; fn twice(&self) -> u64 { self.area() * 2 } }
+    pub struct Sq(pub u64);
+    pub struct Re(pub u64, pub u64);
+    impl Shape for Sq { fn area(&self) -> u64 { self.0 * self.0 } }
+    impl Shape for Re { fn area(&self) -> u64 { self.0 * self.1 } fn twice(&self) -> u64 { 7 } }
+    pub fn stat<S: Shape>(s: &S) -> u64 { s.twice() }
+    pub fn dynamic(s: &dyn Shape) -> u64 { s.twice() }
+    pub trait Assoc { type O: Into<u64>; const K: u64; fn get(self) -> Self::O; }
+    impl Assoc for u8 { type O = u32; const K: u64 = 3; fn get(self) -> u32 { self as u32 + 1 } }
+    impl Assoc for bool { type O = u8; const K: u64 = 9; fn get(self) -> u8 { self as u8 } }
+    pub fn assoc<A: Assoc>(a: A) -> u64 { a.get().into() * A::K }
+    pub struct M(pub u64);
+    impl std::ops::Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+    impl std::ops::AddAssign<u64> for M { fn add_assign(&mut self, o: u64) { self.0 += o; } }
+    impl std::ops::Index<usize> for M { type Output = u64; fn index(&self, i: usize) -> &u64 { &self.0 } }
+    impl std::ops::Deref for M { type Target = u64; fn deref(&self) -> &u64 { &self.0 } }
+    pub fn fails(x: u64) -> Result<u64, u8> { if x > 5 { Err(x as u8) } else { Ok(x) } }
+    pub fn question(t: &T, x: u64) -> Result<u64, u64> { let _d = D(t, 90 + x); let v = fails(x)?; t.p(v); Ok(v + 1) }
+    pub fn early(t: &T, x: u64) -> u64 { let a = D(t, 1); if x == 0 { return 10; } let b = D(t, 2); drop(a); if x == 1 { return 11; } let c = D(t, 3); 12 }
+    pub enum E { A, B(u32), C { x: u8, y: u64 } }
+    pub fn mk(t: &T, x: u64) -> D<'_> { t.p(100 + x); D(t, x) }
+    pub fn val(d: &D<'_>) -> u64 { d.1 }
+    pub struct Pair<'a> { pub b: D<'a>, pub a: D<'a> }
+    pub struct Outer<'a> { pub t: &'a T, pub i: D<'a> }
+    impl Drop for Outer<'_> { fn drop(&mut self) { self.t.p(50); } }
+    #[repr(C)] pub struct Rc_ { pub a: u8, pub b: u32, pub c: u16 }
+    pub struct Rr { pub a: u8, pub b: u32, pub c: u16, pub d: u64, pub e: u8 }
+    pub enum Niche { X(bool), Y, Z }
+    pub enum Big { P(u64, u8), Q(u16), R(Box<u8>) }
+    pub fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+    pub fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C { move |x| g(f(x)) }
+    pub fn boxed(k: u64) -> Box<dyn FnMut(u64) -> u64> { let mut s = k; Box::new(move |x| { s += x; s }) }
+    pub fn off<A, B>(a: &A, b: &B) -> u64 { (b as *const B as usize - a as *const A as usize) as u64 }
+    #[inline(never)] pub fn same<X>(x: X) -> X { x }
+    pub trait Pick { fn pick(&self) -> u64; }
+    impl Pick for u64 { fn pick(&self) -> u64 { 1 } }
+    impl Pick for &u64 { fn pick(&self) -> u64 { 2 } }
+    pub fn fnv(s: &[u8]) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); } h }
+}
+
+cases! {
+    drops {
+        reverse_order => |t| { let a = D(t, 1); let b = D(t, 2); let _ = D(t, 3); let _c = D(t, 4); }
+        conditional_move => |t| { for i in 0..2 { let a = D(t, 1 + i * 10); if i == 0 { drop(a); } t.p(99); } }
+        early_return => |t| { for x in 0..3 { let r = early(t, x); t.p(r); } }
+        question_mark => |t| { t.p(question(t, 2).unwrap()); t.p(question(t, 8).unwrap_err()); }
+        fields_in_decl_order => |t| { let p = Pair { a: D(t, 1), b: D(t, 2) }; }
+        partial_move => |t| { let p = Pair { a: D(t, 1), b: D(t, 2) }; let x = p.a; t.p(9); }
+        drop_then_fields => |t| { let o = Outer { t, i: D(t, 1) }; }
+        assignment_drops_old => |t| { let mut a = D(t, 1); t.p(9); a = D(t, 2); t.p(8); }
+        deferred_init => |t| { let a; let b = D(t, 1); a = D(t, 2); }
+        loop_break => |t| { for i in 0..5 { let d = D(t, i); if i == 1 { continue; } if i == 3 { break; } t.p(70); } }
+        temp_in_statement => |t| { t.p(val(&mk(t, 1))); t.p(9); }
+        temp_extended => |t| { let r = &mk(t, 1); t.p(9); t.p(r.1); }
+        match_scrutinee_temp => |t| { match val(&mk(t, 1)) { 1 => t.p(9), _ => t.p(8) } t.p(7); }
+        if_let_scope_2024 => |t| { if let Some(2) = Some(val(&mk(t, 1))) { t.p(9) } else { t.p(8) } }
+        tail_temp_2024 => |t| { let v = { let l = D(t, 5); val(&mk(t, 1)) }; t.p(v); }
+        array_elements => |t| { let a = [D(t, 1), D(t, 2), D(t, 3)]; }
+        tuple_destructure => |t| { let (a, _) = (D(t, 1), D(t, 2)); t.p(9); }
+        closure_capture => |t| { let d = D(t, 1); let f = move || d.1; t.p(f()); t.p(9); drop(f); t.p(8); }
+        fn_once_consumes => |t| { let d = D(t, 1); let f = move || { let e = d; t.p(9); }; f(); t.p(8); }
+        args_dropped => |t| { fn f(a: D, _: D, c: D) { a.0.p(9); } f(D(t, 1), D(t, 2), D(t, 3)); }
+        option_take_replace => |t| { let mut o = Some(D(t, 1)); let x = o.take(); t.p(9); o = Some(D(t, 2)); drop(x); }
+        mem_forget => |t| { std::mem::forget(D(t, 1)); let m = std::mem::ManuallyDrop::new(D(t, 2)); t.p(9); }
+        boxed_dyn => |t| { trait Tr {} impl Tr for D<'_> {} let b: Box<dyn Tr + '_> = Box::new(D(t, 1)); t.p(9); }
+        box_move_out => |t| { let b = Box::new(D(t, 1)); let d = *b; t.p(9); }
+        shadowing => |t| { let a = D(t, 1); let a = D(t, 2); t.p(9); }
+        struct_update => |t| { let p = Pair { a: D(t, 1), b: D(t, 2) }; let q = Pair { a: D(t, 3), ..p }; t.p(9); }
+        match_binding_move => |t| { let o = Some(D(t, 1)); match o { Some(d) if d.1 == 2 => t.p(7), Some(d) => t.p(9), None => {} } t.p(8); }
+        let_else => |t| { let o: Option<D> = None; let Some(x) = o else { let e = D(t, 4); t.p(9); return t.out(); }; }
+        lazy_boolean => |t| { let b = val(&mk(t, 1)) == 1 && val(&mk(t, 2)) == 3 || val(&mk(t, 4)) == 4; t.p(b as u64); }
+    }
+    ints {
+        wrapping => |t| { t.p(250u8.wrapping_add(10) as u64); t.p((-128i8).wrapping_neg() as u64); t.p(i32::MIN.wrapping_abs() as u64); t.p(u64::MAX.wrapping_mul(3)); }
+        casts => |t| { t.p(-1i8 as u8 as u64); t.p(-1i8 as u64); t.p(300i32 as u8 as u64); t.p(3.99f64 as u64); t.p(-5.0f32 as u8 as u64); t.p(f64::NAN as i32 as u64); t.p(1e20f64 as i32 as u64); t.p('é' as u64); t.p(true as u64); t.p(u64::MAX as f32 as u64); }
+        shifts => |t| { t.p((-16i32 >> 2) as u64); t.p(0x80u8 as u64 >> 3); t.p((1u32 << 31) as u64); t.p(1u32.rotate_left(33) as u64); }
+        checked => |t| { t.p(200u8.checked_add(100).is_none() as u64); let (v, o) = i32::MAX.overflowing_add(1); t.p(v as u64); t.p(o as u64); t.p(200u8.saturating_add(100) as u64); t.p((-7i32 / 2) as u64); t.p((-7i32 % 3) as u64); t.p((-7i32).rem_euclid(3) as u64); }
+        bits => |t| { t.p(40u32.leading_zeros() as u64); t.p(40u32.trailing_zeros() as u64); t.p(255u16.count_ones() as u64); t.p(0x1234u16.swap_bytes() as u64); t.p(u32::from_le_bytes([1, 2, 3, 4]) as u64); }
+        wide => |t| { let x = u128::MAX / 7; t.p(x as u64); t.p((x >> 64) as u64); t.p((-5i128 % 3) as u64); }
+        floats => |t| { t.p((0.1f64 + 0.2).to_bits()); t.p((2.0f64).sqrt().to_bits()); t.p((1.0f32 / 3.0).to_bits() as u64); t.p((f64::NAN < 1.0) as u64); t.p((7.5f64 % 2.0).to_bits()); t.p((-0.0f64).to_bits()); t.p(2.5f64.round() as u64); t.p(1.5f64.max(2.5).to_bits()); }
+        eval_order => |t| { let mut i = 1u64; let a = [{ i += 1; i }, { i *= 5; i }, i]; for x in a { t.p(x); } let mut v = [0u64; 3]; let mut k = 0; v[{ k += 1; k }] += { k += 1; k as u64 }; for x in v { t.p(x); } }
+    }
+    patterns {
+        enums => |t| { for e in [E::A, E::B(4), E::C { x: 1, y: 2 }, E::B(50)] { t.p(match e { E::A => 0, E::B(n @ 1..=9) => n as u64, E::B(_) => 77, E::C { y, .. } => y + 10 }); } }
+        slices => |t| { for s in [&[][..], &[1u64], &[1, 2], &[1, 2, 3, 4]] { t.p(match s { [] => 0, [x] => *x, [a, .., b] if a + b > 3 => 40 + b, [a, rest @ ..] => 60 + rest.len() as u64 }); } }
+        bindings => |t| { let mut p = (1u64, Some(5u64)); if let (ref mut a, Some(b)) = p { *a += b; } t.p(p.0); match &mut p { (a, Some(b)) => { *b += *a; } _ => {} } t.p(p.1.unwrap()); }
+        or_and_consts => |t| { const K: u64 = 4; for x in [1u64, 4, 8, 100] { t.p(match x { 1 | 2 => 1, K => 2, 5..10 => 3, _ => 4 }); } }
+        strings => |t| { for s in ["a", "bc", ""] { t.p(match s { "a" => 1, "bc" => 2, _ => 3 }); } t.p(match b"xy" { b"xy" => 5, _ => 6 }); }
+        let_chains => |t| { let o = Some(3u64); if let Some(x) = o && x > 2 && let Some(y) = o.map(|v| v * 2) { t.p(x + y); } }
+        labelled => |t| { let r = 'o: loop { let mut i = 0u64; loop { i += 1; if i == 7 { break 'o i * 2; } } }; t.p(r); t.p('b: { if r == 14 { break 'b 1; } 2 }); }
+        nested_refs => |t| { let v = &&Some(&5u64); if let Some(x) = v { t.p(**x); } }
+    }
+    traits {
+        dispatch => |t| { t.p(stat(&Sq(3))); t.p(stat(&Re(2, 3))); t.p(dynamic(&Sq(3))); t.p(dynamic(&Re(2, 3))); let v: [&dyn Shape; 2] = [&Sq(2), &Re(1, 5)]; for s in v { t.p(s.area()); } }
+        associated => |t| { t.p(assoc(4u8)); t.p(assoc(true)); }
+        operators => |t| { let mut m = M(1) + M(2); m += 4; t.p(m[0]); t.p(*m); t.p(m.pow(2)); }
+        autoref_choice => |t| { let x = 5u64; let r = &x; t.p(x.pick()); t.p(r.pick()); t.p((&r).pick()); }
+        inferred_target => |t| { let a: u64 = 5u8.into(); let b: u32 = "42".parse().unwrap(); let c = u16::try_from(70000u32).is_err(); t.p(a); t.p(b as u64); t.p(c as u64); }
+        derives => |t| { #[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Default, Hash)] struct P { a: u8, b: i32 } let p = P { a: 1, b: -2 }; let q = P { b: 3, ..p }; t.p((p < q) as u64); t.p((p.clone() == p) as u64); t.p(p.cmp(&q) as i8 as u64); t.p(P::default().b as u64); }
+        const_generics => |t| { fn n<const N: usize>(a: [u64; N]) -> u64 { a.iter().sum::<u64>() + N as u64 } t.p(n([1, 2, 3])); t.p(n([0; 9])); }
+        any_downcast => |t| { let b: Box<dyn std::any::Any> = Box::new(5u32); t.p(b.downcast_ref::<u32>().is_some() as u64); t.p(b.is::<u64>() as u64); }
+    }
+    closures {
+        captures => |t| { let mut n = 0u64; let mut inc = |k| { n += k; n }; t.p(inc(2)); t.p(inc(3)); t.p(n); }
+        composed => |t| { let f = compose(|x: u64| x + 1, |y| y * 10); t.p(f(4)); }
+        boxed_state => |t| { let mut f = boxed(10); t.p(f(1)); t.p(f(2)); }
+        fn_pointers => |t| { let fs: [fn(u64) -> u64; 2] = [fib, |x| x + 100]; for f in fs { t.p(f(10)); } }
+        disjoint_fields => |t| { let mut p = (1u64, 2u64); let mut f = || p.0 += 10; let b = &p.1; f(); t.p(*b); t.p(p.0); }
+    }
+    layout {
+        sizes => |t| { use std::mem::{size_of as s, align_of as a}; t.p(s::<Rc_>() as u64); t.p(s::<Rr>() as u64); t.p(a::<Rr>() as u64); t.p(s::<Niche>() as u64); t.p(s::<Option<Niche>>() as u64); t.p(s::<Big>() as u64); t.p(s::<Option<Box<u8>>>() as u64); t.p(s::<Option<&str>>() as u64); t.p(s::<Option<u32>>() as u64); t.p(s::<Option<char>>() as u64); t.p(s::<Option<Option<bool>>>() as u64); t.p(s::<Result<u8, String>>() as u64); t.p(s::<(u8, u32, u8)>() as u64); t.p(s::<Option<Vec<u8>>>() as u64); }
+        offsets => |t| { let r = Rr { a: 0, b: 0, c: 0, d: 0, e: 0 }; t.p(off(&r, &r.a)); t.p(off(&r, &r.b)); t.p(off(&r, &r.c)); t.p(off(&r, &r.d)); t.p(off(&r, &r.e)); let u = (1u8, 2u32, 3u8, 4u16); t.p(off(&u, &u.0)); t.p(off(&u, &u.1)); t.p(off(&u, &u.2)); t.p(off(&u, &u.3)); }
+        niche_bits => |t| { unsafe { t.p(std::mem::transmute::<Niche, u8>(Niche::X(true)) as u64); t.p(std::mem::transmute::<Niche, u8>(Niche::Y) as u64); t.p(std::mem::transmute::<Niche, u8>(Niche::Z) as u64); t.p(std::mem::transmute::<Option<char>, u32>(None) as u64); t.p(std::mem::transmute::<Option<std::num::NonZeroU8>, u8>(None) as u64); } }
+        raw_pointers => |t| { let mut a = [1u32, 2, 3]; let p = a.as_mut_ptr(); unsafe { *p.add(1) = 9; t.p(*p.add(1) as u64); t.p(p.add(2).offset_from(p) as u64); let b = std::slice::from_raw_parts(p as *const u8, 12); t.p(b[4] as u64); } }
+        unions => |t| { union U { f: f32, i: u32 } let u = U { f: 1.0 }; t.p(unsafe { u.i } as u64); }
+    }
+    std_lib {
+        vec_drops => |t| { let mut v = vec![D(t, 1), D(t, 2), D(t, 3)]; v.remove(0); t.p(9); v.push(D(t, 4)); v.truncate(1); t.p(8); }
+        vec_sort => |t| { let mut v = vec![5u64, 3, 9, 1]; v.sort(); for x in &v { t.p(*x); } v.sort_by(|a, b| b.cmp(a)); t.p(v[0]); v.dedup(); v.retain(|x| x % 3 == 0); t.p(v.len() as u64); }
+        iterators => |t| { t.p((1..=10u64).filter(|x| x % 2 == 0).map(|x| x * x).sum()); let v: Vec<u64> = [3u64, 4].iter().zip(5..).map(|(a, b)| a * b).collect(); for x in v { t.p(x); } t.p([1u64, 2, 3, 4].chunks(3).count() as u64); t.p((0..5u64).rev().step_by(2).fold(0, |a, x| a * 10 + x)); }
+        strings => |t| { let s = String::from("héllo") + " wörld"; t.p(s.len() as u64); t.p(s.chars().count() as u64); t.p(fnv(s.to_uppercase().as_bytes())); t.p(s.split(' ').map(|p| p.len() as u64).sum()); t.p(s.find("wö").unwrap() as u64); t.p(fnv(s.replace("l", "LL").as_bytes())); }
+        formatting => |t| { t.p(fnv(format!("{:>5}|{:<4}|{:04x}|{:?}", 42, "ab", 255, Some("x")).as_bytes())); t.p(fnv(format!("{:.3} {}", 3.14159, 0.1 + 0.2).as_bytes())); }
+        rc_refcell => |t| { use std::{cell::RefCell, rc::Rc}; let r = Rc::new(RefCell::new(D(t, 1))); let s = r.clone(); s.borrow_mut().1 = 6; t.p(Rc::strong_count(&r) as u64); drop(r); t.p(9); drop(s); }
+        btree => |t| { let mut m = std::collections::BTreeMap::new(); for i in [5u64, 1, 9, 3] { m.insert(i, i * i); } *m.entry(5).or_insert(0) += 1; for (k, v) in &m { t.p(k * 1000 + v); } }
+        hashmap => |t| { let mut m = std::collections::HashMap::new(); for i in 0..20u64 { *m.entry(i % 7).or_insert(0u64) += i; } t.p(m[&3]); t.p(m.len() as u64); t.p(m.values().sum()); }
+        mutex_arc => |t| { let m = std::sync::Arc::new(std::sync::Mutex::new(4u64)); *m.lock().unwrap() += 1; t.p(*m.lock().unwrap()); }
+        threads => |t| { let h = std::thread::spawn(|| 5u64); t.p(h.join().unwrap()); }
+        catch_unwind => |t| { let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let d = D(t, 1); if t.n.get() == 0 { panic!("x"); } })); t.p(r.is_err() as u64); }
+        recursion_200 => |t| { fn r(n: u64) -> u64 { if n == 0 { 0 } else { 1 + r(n - 1) } } t.p(r(200)); }
+        fib_20 => |t| { t.p(fib(20)); }
+    }
+    panics {
+        add_overflow => |t| { let x = same(255u8); t.p((x + 1) as u64); }
+        out_of_bounds => |t| { let i = same(3); t.p([1u64, 2, 3][i]); }
+        div_zero => |t| { let i = same(0u64); t.p(4 / i); }
+        unwrap_none => |t| { t.p(None::<u64>.unwrap()); }
+        shift_overflow => |t| { let i = same(32u32); t.p((1u32 << i) as u64); }
+        refcell => |t| { let c = std::cell::RefCell::new(1u64); let a = c.borrow_mut(); t.p(*c.borrow()); }
+    }
+    crates_io {
+        itoa => |t| { let mut b = ::itoa::Buffer::new(); t.p(fnv(b.format(-1234567i64).as_bytes())); }
+        smallvec => |t| { let mut v: ::smallvec::SmallVec<[u64; 2]> = ::smallvec::SmallVec::new(); for i in 0..5 { v.push(i); } t.p(v.spilled() as u64); t.p(v.iter().sum()); }
+        memchr => |t| { t.p(::memchr::memchr(b'z', b"abcdefghijklmnopqrstuvwxyz0123456789").unwrap() as u64); t.p(::memchr::memmem::find(b"hello world", b"wor").unwrap() as u64); }
+        globset => |t| { let g = ::globset::Glob::new("*.{rs,toml}").unwrap().compile_matcher(); t.p(g.is_match("main.rs") as u64); t.p(g.is_match("main.c") as u64); }
+    }
+    // Sondes minimales : une seule construction par cas, sans `for` quand ce n'est pas le sujet.
+    probes {
+        for_array_2 => |t| { for x in [11u64, 12] { t.p(x); } }
+        for_array_4 => |t| { for x in [11u64, 12, 13, 14] { t.p(x); } }
+        for_slice_4 => |t| { for x in &[11u64, 12, 13, 14] { t.p(*x); } }
+        for_vec => |t| { let mut v = Vec::new(); v.push(11u64); v.push(12); v.push(13); for x in v { t.p(x); } }
+        for_range => |t| { for x in 11..15u64 { t.p(x); } }
+        trace_only => |t| { t.p(11); t.p(12); t.p(13); t.p(14); }
+        match_only => |t| { const K: u64 = 4; fn f(x: u64) -> u64 { match x { 1 | 2 => 1, K => 2, 5..10 => 3, _ => 4 } } t.p(f(1)); t.p(f(4)); t.p(f(8)); t.p(f(100)); }
+        enum_only => |t| { fn f(e: E) -> u64 { match e { E::A => 0, E::B(n @ 1..=9) => n as u64, E::B(_) => 77, E::C { y, .. } => y + 10 } } t.p(f(E::A)); t.p(f(E::B(4))); t.p(f(E::C { x: 1, y: 2 })); t.p(f(E::B(50))); }
+        slice_pat_only => |t| { fn f(s: &[u64]) -> u64 { match s { [] => 0, [x] => *x, [a, .., b] if a + b > 3 => 40 + b, [a, rest @ ..] => 60 + rest.len() as u64 } } t.p(f(&[])); t.p(f(&[1])); t.p(f(&[1, 2])); t.p(f(&[1, 2, 3, 4])); }
+        dyn_only => |t| { t.p(stat(&Sq(3))); t.p(stat(&Re(2, 3))); t.p(dynamic(&Sq(3))); t.p(dynamic(&Re(2, 3))); }
+        option_drop => |t| { let o = Some(D(t, 1)); t.p(9); }
+        tuple_drop => |t| { let o = (D(t, 1), D(t, 2)); t.p(9); }
+        index_assign_op => |t| { let mut m = M(3); m += 4; t.p(m.0); t.p(m[0]); t.p(*m); }
+        compound_order => |t| { let mut k = 0u64; let mut a = [0u64, 0, 0]; a[{ k += 1; k as usize }] += { k += 1; k }; t.p(a[0]); t.p(a[1]); t.p(a[2]); }
+        wildcard_let => |t| { let _ = mk(t, 1); t.p(9); }
+        and_temp => |t| { let b = val(&mk(t, 1)) == 1 && t.n.get() == 2; t.p(b as u64); }
+        binding_guard => |t| { match Some(D(t, 1)) { Some(d) => t.p(9), None => {} } t.p(8); }
+    }
+}
