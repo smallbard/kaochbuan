@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="Logo de kaochbuan : un goéland en vol rapide" width="160">
+
 # kaochbuan
 
 Machine virtuelle de développement pour Rust : interpréter les crates en cours d'édition et les recharger

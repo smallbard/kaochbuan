@@ -1,6 +1,6 @@
 # ADR 0001 : un IL dédié, produit à partir de rust-analyzer
 
-- **Statut :** proposé
+- **Statut :** accepté
 - **Date :** 2026-12-23
 
 ## Contexte
@@ -37,7 +37,12 @@ Nous avons aussi exécuté 103 cas en natif puis via le MIR de rust-analyzer : 5
    ne décide de rien.
 4. **Exécution mixte** : le workspace est interprété, les dépendances et `std` restent natives, dans la même
    mémoire et avec les mêmes layouts.
-5. **`cargo check` tourne en arrière-plan** et reste l'arbitre. Il ne bloque pas l'exécution.
+5. **`cargo check` tourne en arrière-plan** et reste l'arbitre : borrow checker, erreurs que rust-analyzer ne
+   voit pas, écarts entre rustc et la VM. Il ne bloque pas l'exécution.
+   - **Déclenchement :** après une courte pause sans modification, jamais à chaque frappe. Une nouvelle
+     modification annule le passage en cours.
+   - **Désactivation :** possible par configuration, par exemple quand l'éditeur lance déjà `cargo check`. La VM
+     ne signale alors plus le code invalide que rust-analyzer laisse passer.
 
 ```mermaid
 flowchart LR
@@ -156,7 +161,8 @@ finissent sur l'ancienne version.
 
 - Nous devons reproduire exactement les règles de drop et de temporaires de Rust.
 - rustc et rust-analyzer sont figés par paire de versions, et les API internes de rust-analyzer changent souvent.
-- Du code refusé par le borrow checker peut s'exécuter brièvement, avec un comportement indéfini possible.
+- Du code refusé par le borrow checker peut s'exécuter jusqu'au verdict de `cargo check`, ou sans avertissement
+  s'il est désactivé, avec un comportement indéfini possible.
 - Les itérateurs avec closures sont interprétés, y compris dans les boucles chaudes.
 
 ## Validation
