@@ -2,6 +2,8 @@
 #![allow(dead_code, unused_variables, unused_assignments, clippy::all)]
 use std::cell::Cell;
 
+pub mod speed;
+
 pub type Out = [u64; 32];
 
 pub struct T { n: Cell<usize>, v: [Cell<u64>; 32] }

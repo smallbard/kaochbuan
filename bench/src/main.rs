@@ -4,6 +4,7 @@
 mod cargo_bench;
 mod exact;
 mod ra_bench;
+mod speed;
 
 use std::{path::{Path, PathBuf}, time::Duration};
 
@@ -82,16 +83,17 @@ pub fn summary(samples: &[Sample]) -> String {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if let [_, cmd, project, rest @ ..] = &args[..] && cmd == "exact" {
+    if let [_, cmd, project, rest @ ..] = &args[..] && (cmd == "exact" || cmd == "speed") {
         // L'interpréteur est récursif : grande pile.
-        let (project, rest) = (std::fs::canonicalize(project)?, rest.to_vec());
+        let (project, rest, exact) = (std::fs::canonicalize(project)?, rest.to_vec(), cmd == "exact");
         return std::thread::Builder::new().stack_size(1 << 30)
-            .spawn(move || exact::run(&project, &rest))?.join().expect("thread");
+            .spawn(move || if exact { exact::run(&project, &rest) } else { speed::run(&project, &rest) })?.join().expect("thread");
     }
     let [_, cmd, project, scenarios, rest @ ..] = &args[..] else {
         bail!("usage : rust-vm-bench <ra|cargo> <projet> <scenarios.json> [options]\n  \
                ra    [iterations] [--deps]\n  cargo <iterations> <target-dir> <args cargo...>\n\
-               ou    rust-vm-bench exact <corpus> [filtre] [--mir]");
+               ou    rust-vm-bench exact <corpus> [filtre] [--ra] [--il] [--mir]\n\
+               ou    rust-vm-bench speed <corpus> [filtre] [--il]");
     };
     let project = std::fs::canonicalize(Path::new(project))?;
     let scenarios: Vec<Scenario> = serde_json::from_str(&std::fs::read_to_string(scenarios)?)?;

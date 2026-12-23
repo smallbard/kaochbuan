@@ -191,7 +191,31 @@ Trois défauts de rust-analyzer sont contournés :
 - **Fausses erreurs de type :** certaines égalités ne sont pas vues tant que les types sont génériques. Nous les
   vérifions à l'instanciation.
 
-Pas encore fait : le vérificateur d'IL du mode debug, et la mesure de vitesse de l'interpréteur.
+Pas encore fait : le vérificateur d'IL du mode debug.
+
+### Vitesse de l'interpréteur
+
+Dix petits programmes, temps CPU minimal, tout interprété y compris `std`. Machine chargée : compter environ
+±25 % sur chaque ligne.
+
+| Programme | × natif debug | × natif release |
+|---|---|---|
+| Appels récursifs | 21 | 83 |
+| Matrices de flottants | 28 | 930 |
+| Appels virtuels | 35 | 57 |
+| Tri de `std` | 38 | 1 400 |
+| Crible (accès indexés) | 49 | 170 |
+| `for` sur un intervalle | 62 | 640 |
+| Itérateurs et closures | 63 | 9 200 |
+| Arithmétique | 74 | 150 |
+| Lecture de texte | 94 | 1 200 |
+| `Vec` : `push` et somme | 98 | 1 600 |
+| **Moyenne géométrique** | **50** | **530** |
+
+Une instruction coûte 4 à 6 ns. L'IL n'est pas optimisé : la boucle arithmétique exécute 20 instructions par
+tour, dont beaucoup de copies, de sauts et d'affectations de `()`, et un tour de `for` sur un intervalle en
+exécute 62, surtout dans `std`. Le pont natif (étape 2) supprimera une partie de ce coût pour les fonctions de
+dépendances non génériques, pas pour les itérateurs avec closures.
 
 Cette décision est à revoir si :
 
@@ -204,7 +228,8 @@ Cette décision est à revoir si :
 - Un `TypeId` calculé par la VM peut-il être identique à celui de rustc ? Sinon `Any` échoue à la frontière.
 - D'où viennent les 6 résultats faux non expliqués ? Au moins un (`for` sur un tableau) vient de l'erreur de
   layout décrite plus haut.
-- Un JIT Cranelift paresseux peut-il remplacer l'interpréteur dès le départ ? À mesurer après l'étape 1.
+- Un JIT Cranelift paresseux peut-il remplacer l'interpréteur dès le départ ? L'interpréteur
+  est environ 50 fois plus lent que le natif debug ; reste à mesurer le délai de compilation de Cranelift.
 - Les gains tiennent-ils sur un gros projet avec beaucoup de proc-macros ?
 
 Mesures reproductibles avec [`bench/`](../../bench/README.md).

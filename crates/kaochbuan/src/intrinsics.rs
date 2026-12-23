@@ -73,7 +73,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             let v = m.vtable(cx.unit())? as usize;
             Box::new(move |_, d| unsafe { us_w(d, 1); us_w(d.add(8), v); Ok(()) })
         }
-        "forget" | "assume" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" | "atomic_fence" | "atomic_singlethreadfence"
+        "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" | "atomic_fence" | "atomic_singlethreadfence"
         | "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
         "likely" | "unlikely" => Box::new(|a, d| unsafe { *d = *a[0]; Ok(()) }),
         "ub_checks" | "contract_checks" | "is_val_statically_known" => konst(0, 1),

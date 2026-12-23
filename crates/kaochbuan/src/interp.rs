@@ -29,6 +29,8 @@ pub struct Machine<'db> {
     /// `KAO_TRACE=1` : écrit chaque entrée de fonction sur la sortie d'erreur.
     trace: bool,
     sp: Cell<usize>,
+    /// Instructions exécutées par `count`.
+    ops: Cell<Option<u64>>,
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum Key<'db> { Item(hir_ty::InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(hir_ty::InferBodyId<'db>, hir_def::hir::ExprId, bool) }
@@ -40,7 +42,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Self {
         let stack = unsafe { std::alloc::alloc_zeroed(layout(STACK, 4096)) };
-        Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), stack, trace: std::env::var_os("KAO_TRACE").is_some(), sp: Cell::new(0) }
+        Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), stack, trace: std::env::var_os("KAO_TRACE").is_some(), sp: Cell::new(0), ops: Cell::new(None) }
     }
     /// Exécute une fonction sans paramètre et renvoie les octets de son résultat.
     pub fn run(&self, f: FunctionId) -> Result<Vec<u8>, Fault> {
@@ -53,6 +55,13 @@ impl<'db> Machine<'db> {
         let v = unsafe { std::slice::from_raw_parts(p, code.ret).to_vec() };
         unsafe { std::alloc::dealloc(p, l) };
         r.map(|()| v)
+    }
+    /// Nombre d'instructions exécutées par `f`.
+    pub fn count(&self, f: FunctionId) -> Result<u64, Fault> {
+        self.ops.set(Some(0));
+        let r = self.run(f);
+        let n = self.ops.take().unwrap_or(0);
+        r.map(|_| n)
     }
     /// IL d'une fonction, pour l'inspection.
     pub fn dump(&self, f: FunctionId) -> String { match &*self.body(Key::Item(DefWithBodyId::FunctionId(f).into())) { Ok(b) => format!("{b:?}"), Err(e) => e.clone() } }
@@ -129,11 +138,12 @@ impl<'db> Machine<'db> {
     /// Exécute `e` jusqu'à son retour, sans récursion de l'hôte pour les appels interprétés.
     fn exec(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> {
         let sp0 = self.sp.get();
-        let r = self.exec_inner(e, args, ret);
+        // Deux versions de la boucle : le comptage ne coûte rien quand il est absent.
+        let r = if self.ops.get().is_some() { self.exec_inner::<true>(e, args, ret) } else { self.exec_inner::<false>(e, args, ret) };
         self.sp.set(sp0);
         r
     }
-    fn exec_inner(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> {
+    fn exec_inner<const COUNT: bool>(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> {
         unsafe {
             let mut frames: Vec<Frame<'db>> = vec![];
             let mut code = self.code(e)?;
@@ -178,6 +188,7 @@ impl<'db> Machine<'db> {
             loop {
                 let op = &code.ops[pc];
                 pc += 1;
+                if COUNT { self.ops.set(self.ops.get().map(|n| n + 1)); }
                 match op {
                     Op::Copy { d, s, n } => {
                         let d = lp(d, base).0;
@@ -256,13 +267,14 @@ impl<'db> Machine<'db> {
                     Op::CallDyn(y) => {
                         let mut c = 0;
                         let vt = match (&y.args[0], y.by_value) { (Val::P(p), true) => lp(p, base).1, (v, _) => (src(v, base, &mut c) as *const usize).add(1).read_unaligned() };
-                        let e = match y.last.get() {
-                            Some((k, e)) if k == vt => e,
-                            _ => {
+                        let known = y.seen.borrow().iter().find(|(k, _)| *k == vt).map(|(_, e)| *e);
+                        let e = match known {
+                            Some(e) => e,
+                            None => {
                                 let ty = (*(vt as *const VTable<'db>)).ty;
                                 let ga = GenericArgs::new_from_iter(y.ga.iter().enumerate().map(|(i, a)| if i == 0 { ty.into() } else { a }));
                                 let e = match resolve(&self.cx, y.f, ga).map_err(|m| self.trace(m, code, &frames))? { To::Inst(i) => self.entry(i), _ => return Err(Fault::Error("cible virtuelle native".into())) };
-                                y.last.set(Some((vt, e)));
+                                y.seen.borrow_mut().push((vt, e));
                                 e
                             }
                         };

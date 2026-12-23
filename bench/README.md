@@ -15,6 +15,13 @@ Un scénario = un fichier, une ancre unique après laquelle insérer du code, et
 Limites : un MIR produit n'est pas forcément identique à celui de rustc ; la monomorphisation, la
 génération de l'IL et la latence de surveillance des fichiers ne sont pas mesurées.
 
+## Vitesse de l'interpréteur
+
+    $X speed conformance          # temps CPU de la VM, comparé au natif debug et release (~40 s)
+    $X speed conformance arith --il
+
+Les programmes sont dans `conformance/src/speed.rs`. « ns/op » = temps par instruction d'IL exécutée.
+
 ## Test d'exactitude
 
     $X exact conformance                 # tout le corpus (159 cas) sur la VM kaochbuan

@@ -1,5 +1,5 @@
 //! Instanciation : l'IL générique devient du code résolu (offsets, tailles, cibles d'appel).
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use either::Either;
 use hir_def::{CallableDefId, FunctionId, HasModule, ItemContainerId, Lookup, VariantId, attrs::AttrFlags, signatures::FunctionSignature};
@@ -75,8 +75,8 @@ pub enum Op<'db> {
 }
 pub struct Dyn<'db> {
     pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
-    /// Dernière cible vue à ce site d'appel.
-    pub last: Cell<Option<(usize, &'db Entry<'db>)>>,
+    /// Cibles déjà vues à ce site d'appel, par vtable.
+    pub seen: RefCell<Vec<(usize, &'db Entry<'db>)>>,
 }
 
 pub struct Code<'db> { pub ops: Vec<Op<'db>>, pub frame: usize, pub align: usize, pub args: Vec<(u32, usize)>, pub ret: usize, pub name: String }
@@ -428,7 +428,7 @@ impl<'db> Gen<'_, 'db> {
                     Callee::Fn(f, ga) => { let ga = self.cx.subst(*ga, self.ga); match resolve(self.cx, *f, ga)? {
                         To::Dyn => {
                             let by_value = matches!(tys[0].kind(), TyKind::Dynamic(..));
-                            self.ops.push(Op::CallDyn(Box::new(Dyn { f: *f, ga, args, by_value, d, next, unwind, last: Cell::new(None) })));
+                            self.ops.push(Op::CallDyn(Box::new(Dyn { f: *f, ga, args, by_value, d, next, unwind, seen: Default::default() })));
                             return Ok(());
                         }
                         t => t,
