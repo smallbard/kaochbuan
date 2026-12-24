@@ -1,9 +1,9 @@
 //! Accès aux types de rust-analyzer : substitution, normalisation, projections, layouts.
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, ops::ControlFlow, rc::Rc};
 
-use hir_def::{AdtId, HasModule, LocalFieldId, VariantId};
+use hir_def::{AdtId, HasModule, LocalFieldId, VariantId, signatures::{StructFlags, StructSignature}};
 use hir_ty::{
-    ParamEnvAndCrate, consteval::try_const_usize, db::{DropGlue, HirDatabase},
+    ParamEnvAndCrate, consteval::try_const_usize, db::{DropGlue, HirDatabase, InternedCoroutineId},
     layout::Layout,
     next_solver::{
         Const, ConstKind, DbInterner, GenericArgs, ParamEnv, Region, Ty, TyKind, TypingEnv, TypingMode,
@@ -13,11 +13,11 @@ use hir_ty::{
 };
 use la_arena::RawIdx;
 use rustc_type_ir::{
-    TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt,
+    TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor,
     inherent::{GenericArgs as _, IntoKind},
 };
 
-use crate::{Res, bail, il::Proj};
+use crate::{Res, bail, coroutine::Coroutine, il::Proj};
 
 /// Environnement de typage : générique pendant la traduction, vide pendant l'exécution.
 pub struct Cx<'db> {
@@ -27,6 +27,10 @@ pub struct Cx<'db> {
     mode: TypingMode<'db>,
     pub layouts: RefCell<HashMap<Ty<'db>, &'db Layout>>,
     glue: RefCell<HashMap<Ty<'db>, bool>>,
+    /// Corps `async` traduits : la disposition d'un futur en dépend.
+    pub coroutines: RefCell<HashMap<(InternedCoroutineId<'db>, bool), Res<Rc<Coroutine<'db>>>>>,
+    /// Types concrets des champs de chaque futur.
+    pub futures: RefCell<HashMap<Ty<'db>, Rc<[Ty<'db>]>>>,
 }
 
 struct Subst<'a, 'db> { cx: &'a Cx<'db>, args: Option<GenericArgs<'db>> }
@@ -40,6 +44,7 @@ impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
                 let ty = ty.super_fold_with(self);
                 // Sous un `for<'a>`, le type dépend d'une variable liée : il sera normalisé une fois instancié.
                 if ty.has_escaping_bound_vars() { return ty; }
+                if let Some(t) = self.cx.implemented_opaque(ty) { return t.fold_with(self); }
                 let mut ocx = ObligationCtxt::new(&self.cx.infcx);
                 match ocx.structurally_normalize_ty(&ObligationCause::dummy(), self.cx.env.param_env, ty) {
                     Ok(n) => {
@@ -65,7 +70,7 @@ impl<'db> Cx<'db> {
     pub fn new(db: &'db dyn HirDatabase, env: ParamEnvAndCrate<'db>, body: bool) -> Self {
         let mode = if body { TypingMode::non_body_analysis() } else { TypingMode::PostAnalysis };
         let infcx = DbInterner::new_with(db, env.krate).infer_ctxt().build(mode);
-        Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default() }
+        Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default(), coroutines: Default::default(), futures: Default::default() }
     }
     /// À appeler après une modification des sources : oublie ce qui a pu être déduit des anciennes.
     pub fn refresh(&self) { self.glue.borrow_mut().clear(); self.renew(); }
@@ -95,15 +100,47 @@ impl<'db> Cx<'db> {
         let r = match t.kind() {
             TyKind::Dynamic(..) => true,
             TyKind::Closure(_, a) => a.as_closure().upvar_tys().iter().any(|t| self.needs_drop(t)),
+            TyKind::CoroutineClosure(_, a) => a.as_coroutine_closure().upvar_tys().iter().any(|t| self.needs_drop(t)),
+            // Dans un corps générique, on ne sait pas encore ce que garde un futur.
+            TyKind::Coroutine(..) => !matches!(self.mode, TypingMode::PostAnalysis) || self.future(t).is_ok_and(|f| f.iter().any(|t| self.needs_drop(*t))),
             TyKind::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop(e),
             _ => {
                 let env = TypingEnv { typing_mode: self.mode, krate: self.env.krate, param_env: self.env.param_env };
-                self.db.has_drop_glue(t, env) != DropGlue::None
+                self.db.has_drop_glue(t, env) != DropGlue::None || self.hides_future(t)
             }
         };
         self.glue.borrow_mut().insert(t, r);
         r
+    }
+    /// rust-analyzer ne regarde que les captures d'un futur : ici, tout ce qu'il peut garder compte.
+    fn hides_future(&self, t: Ty<'db>) -> bool {
+        let TyKind::Adt(a, args) = t.kind() else { return false };
+        if !args.iter().any(|a| a.ty().is_some_and(has_future)) { return false; }
+        let flags = |s| StructSignature::of(self.db, s).flags.intersects(StructFlags::IS_MANUALLY_DROP | StructFlags::IS_PHANTOM_DATA);
+        // Un type récursif passe par un pointeur, dont le type a sa propre destruction.
+        let any = |v: VariantId| (0..self.field_count(v)).any(|i| self.needs_drop(self.field_of(v, i, args)));
+        match a.def_id() {
+            AdtId::StructId(s) => !flags(s) && any(s.into()),
+            AdtId::UnionId(_) => false,
+            AdtId::EnumId(e) => e.enum_variants(self.db).variants.values().any(|v| any(v.0.into())),
+        }
+    }
+    /// Corps `async` traduit, et gardé.
+    pub fn coroutine(&self, id: InternedCoroutineId<'db>, by_move: bool) -> Res<Rc<Coroutine<'db>>> {
+        let k = (id, by_move);
+        if let Some(c) = self.coroutines.borrow().get(&k) { return c.clone(); }
+        let c = crate::lower::coroutine(self.db, id, by_move).map(Rc::new);
+        self.coroutines.borrow_mut().insert(k, c.clone());
+        c
+    }
+    /// Types des champs d'un futur concret.
+    pub fn future(&self, t: Ty<'db>) -> Res<Rc<[Ty<'db>]>> {
+        if let Some(f) = self.futures.borrow().get(&t) { return Ok(f.clone()); }
+        let Some((id, by_move, args)) = crate::coroutine::of(t) else { bail!("futur attendu, pas {t:?}") };
+        let f: Rc<[Ty<'db>]> = self.coroutine(id, by_move)?.fields.iter().map(|f| self.subst(*f, args)).collect();
+        self.futures.borrow_mut().insert(t, f.clone());
+        Ok(f)
     }
     pub fn mk_ref(&self, t: Ty<'db>) -> Ty<'db> { Ty::new_imm_ref(self.it(), Region::new_erased(self.it()), t) }
     pub fn mk_ptr(&self, t: Ty<'db>) -> Ty<'db> { Ty::new_imm_ptr(self.it(), t) }
@@ -131,6 +168,8 @@ impl<'db> Cx<'db> {
             TyKind::Adt(a, args) => self.field_of(self.variant(a.def_id(), v)?, i, args),
             TyKind::Tuple(ts) => ts.as_slice()[i as usize],
             TyKind::Closure(_, a) => self.norm(a.as_closure().upvar_tys().as_slice()[i as usize]),
+            TyKind::CoroutineClosure(_, a) => self.norm(a.as_coroutine_closure().upvar_tys().as_slice()[i as usize]),
+            TyKind::Coroutine(..) => self.future(t)?[i as usize],
             k => bail!("champ {i} de {k:?}"),
         })
     }
@@ -176,6 +215,28 @@ impl<'db> Cx<'db> {
     pub fn krate_of(&self, m: impl HasModule) -> base_db_crate::Crate { m.krate(self.db) }
 }
 
+/// Ce qui, dans `found`, est à la place de cet `impl Trait` dans `wanted`.
+fn same_place<'db>(wanted: Ty<'db>, found: Ty<'db>, id: hir_ty::next_solver::OpaqueTyIdWrapper<'db>) -> Option<Ty<'db>> {
+    let all = |a: GenericArgs<'db>, b: GenericArgs<'db>| a.iter().zip(b.iter()).find_map(|(a, b)| same_place(a.ty()?, b.ty()?, id));
+    match (wanted.kind(), found.kind()) {
+        (TyKind::Alias(a), _) if matches!(a.kind, rustc_type_ir::AliasTyKind::Opaque { def_id } if def_id == id) => Some(found),
+        (TyKind::Adt(a, x), TyKind::Adt(b, y)) if a == b => all(x, y),
+        (TyKind::Ref(_, a, _), TyKind::Ref(_, b, _)) | (TyKind::RawPtr(a, _), TyKind::RawPtr(b, _)) | (TyKind::Slice(a), TyKind::Slice(b)) | (TyKind::Array(a, _), TyKind::Array(b, _)) => same_place(a, b, id),
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => a.iter().zip(b.iter()).find_map(|(a, b)| same_place(a, b, id)),
+        _ => None,
+    }
+}
+
+/// Vrai si ce type nomme un futur.
+pub fn has_future(t: Ty<'_>) -> bool {
+    struct Find;
+    impl<'db> TypeVisitor<DbInterner<'db>> for Find {
+        type Result = ControlFlow<()>;
+        fn visit_ty(&mut self, t: Ty<'db>) -> ControlFlow<()> { if matches!(t.kind(), TyKind::Coroutine(..)) { ControlFlow::Break(()) } else { t.super_visit_with(self) } }
+    }
+    t.visit_with(&mut Find).is_break()
+}
+
 /// `base_db` n'est nommé qu'ici.
 pub mod base_db_crate { pub use base_db::Crate; }
 
@@ -213,6 +274,22 @@ impl<'db> Cx<'db> {
             (hir_def::AssocItemId::FunctionId(g), a) => Some((g, a)),
             _ => None,
         }
+    }
+
+    /// `impl Trait` ou `async fn` d'une méthode de trait : le type vient de l'implémentation, alors que
+    /// rust-analyzer regarde le corps par défaut, qui peut ne pas exister.
+    fn implemented_opaque(&self, ty: Ty<'db>) -> Option<Ty<'db>> {
+        use hir_def::{CallableDefId, ItemContainerId, Lookup};
+        if !matches!(self.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return None; }
+        let TyKind::Alias(a) = ty.kind() else { return None };
+        let rustc_type_ir::AliasTyKind::Opaque { def_id } = a.kind else { return None };
+        let hir_ty::ImplTraitId::ReturnTypeImplTrait(f, _) = def_id.0.loc(self.db) else { return None };
+        let ItemContainerId::TraitId(t) = f.lookup(self.db).container else { return None };
+        let (either::Either::Left(g), args) = self.db.lookup_impl_method(self.env, f, a.args) else { return None };
+        let (g, args) = if g == f { self.parent_impl(t, f, a.args)? } else { (g, args) };
+        if g == f { return None; }
+        let out = |f, args| self.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate(self.it(), args).skip_norm_wip().skip_binder().output();
+        same_place(out(f, a.args), out(g, args), def_id)
     }
 
     /// Même recherche pour un type associé, que rust-analyzer laisse non résolu dans ce cas.

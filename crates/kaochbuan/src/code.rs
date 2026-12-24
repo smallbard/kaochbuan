@@ -8,11 +8,11 @@ use hir_ty::{
     method_resolution::{is_dyn_method, lookup_impl_const},
     next_solver::{ConstKind, GenericArgs, Ty, TyKind},
 };
-use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
+use rustc_type_ir::{ClosureKind, inherent::{GenericArgs as _, IntoKind}};
 
 use base_db::LangCrateOrigin;
 
-use crate::{sync::Shared, fast::{self, K}, opt::Ir, Res, bail, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
+use crate::{sync::Shared, fast::{self, K}, opt::Ir, Res, bail, coroutine::{STATE, UPVARS}, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -173,8 +173,11 @@ pub struct Entry<'db> {
     pub shape: Cell<Option<u64>>,
     /// La même, lue par le code machine ; 0 si inconnue.
     pub digest: Cell<u64>,
+    /// Type du résultat, s'il contient un futur : les appelants dépendent alors du corps de ce futur.
+    pub gives: Cell<Option<Ty<'db>>>,
 }
-impl Entry<'_> {
+impl<'db> Entry<'db> {
+    pub fn new(inst: Inst<'db>) -> Self { Entry { inst, code: Default::default(), shape: Cell::new(None), digest: Cell::new(0), gives: Cell::new(None) } }
     /// Retient la forme de `c`.
     pub fn fix(&self, c: &Code<'_>) { self.shape.set(Some(c.shape())); self.digest.set(c.shape()); }
 }
@@ -228,15 +231,21 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
     let container = f.lookup(cx.db).container;
     if let ItemContainerId::TraitId(t) = container {
         let self_ty = ga.as_slice()[0].expect_ty();
-        let by_value = Some(t) == li.FnOnce;
-        if (by_value || Some(t) == li.FnMut || Some(t) == li.Fn) && matches!(self_ty.kind(), TyKind::Closure(..) | TyKind::FnDef(..) | TyKind::FnPtr(..)) {
+        let by_value = Some(t) == li.FnOnce || Some(t) == li.AsyncFnOnce;
+        let call = by_value || [li.FnMut, li.Fn, li.AsyncFnMut, li.AsyncFn].contains(&Some(t));
+        if call && matches!(self_ty.kind(), TyKind::Closure(..) | TyKind::CoroutineClosure(..) | TyKind::FnDef(..) | TyKind::FnPtr(..)) {
             let args = ga.as_slice()[1].expect_ty();
+            if let TyKind::CoroutineClosure(..) = self_ty.kind() {
+                let kind = if by_value { ClosureKind::FnOnce } else if Some(t) == li.Fn || Some(t) == li.AsyncFn { ClosureKind::Fn } else { ClosureKind::FnMut };
+                return Ok(To::Inst(Inst::CallShim { self_ty, args, ret: crate::coroutine::called(cx, self_ty, kind)?, by_value }));
+            }
             let sig = match self_ty.kind() {
                 TyKind::Closure(_, a) => a.as_closure().sig(),
                 _ => self_ty.callable_sig(cx.it()).ok_or("signature d'appel")?,
             };
             return Ok(To::Inst(Inst::CallShim { self_ty, args, ret: cx.open(sig).output(), by_value }));
         }
+        if Some(f) == li.FuturePoll && let Some((c, m, a)) = crate::coroutine::of(self_ty) { return Ok(To::Inst(Inst::Poll(c, m, a))); }
         let (g, gargs) = cx.db.lookup_impl_method(cx.env, f, ga);
         let (g, gargs) = match g {
             Either::Left(g) if g == f => match cx.parent_impl(t, f, ga) { Some((g, a)) => (Either::Left(g), a), None => (Either::Left(g), gargs) },
@@ -313,7 +322,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
         at += s;
     }
     let caller = matches!(inst, Inst::Fn(f, _) if m.tracked(f)).then(|| { let o = at.next_multiple_of(8); at = o + 8; o as u32 });
-    let owner = match inst { Inst::Fn(f, _) => Some(DefWithBodyId::FunctionId(f).into()), Inst::Const(c, _) => Some(DefWithBodyId::ConstId(c).into()), Inst::Static(s) => Some(DefWithBodyId::StaticId(s).into()), Inst::Inline(o, ..) => Some(o), Inst::Closure(c, _) => Some(c.loc(cx.db).owner), _ => None };
+    let owner = match inst { Inst::Fn(f, _) => Some(DefWithBodyId::FunctionId(f).into()), Inst::Const(c, _) => Some(DefWithBodyId::ConstId(c).into()), Inst::Static(s) => Some(DefWithBodyId::StaticId(s).into()), Inst::Inline(o, ..) => Some(o), Inst::Closure(c, _) => Some(c.loc(cx.db).owner), Inst::Poll(c, ..) => Some(c.loc(cx.db).owner), Inst::Drop(t) => crate::coroutine::of(t).map(|c| c.0.loc(cx.db).owner), _ => None };
     let mut g = Gen { m, cx, ga, tys, offs, ops: vec![], cold: vec![], blocks: body.blocks.len(), caller, owner };
     let mut starts = vec![];
     for b in &body.blocks {
@@ -345,6 +354,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
             _ => {}
         }
     }
+    if crate::ty::has_future(g.tys[0]) { m.entry(inst).gives.set(Some(g.tys[0])); }
     let mut args = (1..=body.args).map(|i| Ok((g.offs[i], cx.size(g.tys[i])?))).collect::<Res<Vec<_>>>()?;
     args.extend(caller.map(|c| (c, 8)));
     let ret = cx.size(g.tys[0])?;
@@ -462,6 +472,16 @@ impl<'db> Gen<'_, 'db> {
             }
             Rvalue::Un(op, a) => { let (a, t) = self.val(a)?; let mut n = self.num(t)?; if t.is_bool() { n.size = 0; } Op::Un { op: *op, t: n, d, a } }
             Rvalue::Cast(k, a) => { let (a, t) = self.val(a)?; return self.cast(*k, d, dt, a, t); }
+            Rvalue::Aggregate(None, os) if crate::coroutine::of(dt).is_some() => {
+                // Un futur jamais lancé : ses captures, et l'état 0.
+                let (up, at) = (self.cx.field_ty(dt, None, UPVARS)?, self.field_off(dt, None, UPVARS)?);
+                for (i, o) in os.iter().enumerate() {
+                    let (s, t) = self.val(o)?;
+                    let n = self.cx.size(t)?;
+                    if n != 0 { self.ops.push(Op::Copy { d: Self::at(&d, at + self.field_off(up, None, i as u32)?), s, n }); }
+                }
+                Op::Copy { d: Self::at(&d, self.field_off(dt, None, STATE)?), s: Val::C(0), n: 4 }
+            }
             Rvalue::Aggregate(v, os) => {
                 let variant = match v { Some(VariantId::EnumVariantId(v)) => Some(v.index(self.cx.db) as u32), _ => None };
                 for (i, o) in os.iter().enumerate() {
@@ -578,6 +598,7 @@ impl<'db> Gen<'_, 'db> {
             }
             Term::Raise(o) => Op::Raise { a: self.val(o)?.0, unwind: NONE },
             Term::Return => Op::Return,
+            Term::Yield { .. } => bail!("suspension hors d'un futur"),
             Term::Resume => Op::Resume,
             Term::Unreachable => Op::Unreachable,
             Term::Drop { place, target, unwind } => {
@@ -692,7 +713,7 @@ impl<'db> Gen<'_, 'db> {
         }
         let name = match check {
             Check::Overflow(b) => match b { Bin::Add => "add_overflow", Bin::Sub => "sub_overflow", Bin::Mul => "mul_overflow", Bin::Div => "div_overflow", Bin::Rem => "rem_overflow", Bin::Shl => "shl_overflow", _ => "shr_overflow" },
-            Check::NegOverflow => "neg_overflow", Check::DivZero => "div_by_zero", Check::RemZero => "rem_by_zero", Check::Bounds(..) => unreachable!(),
+            Check::NegOverflow => "neg_overflow", Check::DivZero => "div_by_zero", Check::RemZero => "rem_by_zero", Check::Resumed => "async_fn_resumed", Check::ResumedPanic => "async_fn_resumed_panic", Check::Bounds(..) => unreachable!(),
         };
         let name = format!("panic_const_{name}");
         let f = crate::find::function(self.cx.db, LangCrateOrigin::Core, &["panicking", "panic_const", &name]).ok_or_else(|| format!("{name} introuvable"))?;

@@ -1,6 +1,6 @@
 //! Corps que Rust ne décrit pas dans une source : glue de destruction, appels de fermetures, `derive`.
-use hir_def::{AdtId, CallableDefId, FunctionId, VariantId};
-use hir_ty::next_solver::{GenericArgs, Ty, TyKind};
+use hir_def::{AdtId, CallableDefId, FunctionId, VariantId, expr_store::ExpressionStore};
+use hir_ty::{InferenceResult, next_solver::{GenericArgs, Ty, TyKind}};
 use rustc_type_ir::{ClosureKind, inherent::{GenericArgs as _, IntoKind, Ty as _}};
 
 use crate::{Res, bail, il::*, ty::{Cx, name}};
@@ -49,6 +49,7 @@ fn variants<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Vec<(Option<u32>, Option<Varia
         },
         TyKind::Tuple(ts) => vec![(None, None, ts.len() as u32)],
         TyKind::Closure(_, a) => vec![(None, None, a.as_closure().upvar_tys().len() as u32)],
+        TyKind::CoroutineClosure(_, a) => vec![(None, None, a.as_coroutine_closure().upvar_tys().len() as u32)],
         k => bail!("structure de {k:?}"),
     })
 }
@@ -63,13 +64,14 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
     };
     let mut b;
     match *inst {
-        Inst::Fn(..) | Inst::Closure(..) | Inst::Const(..) | Inst::Static(_) | Inst::Inline(..) => return Ok(None),
+        Inst::Fn(..) | Inst::Closure(..) | Inst::Poll(..) | Inst::Const(..) | Inst::Static(_) | Inst::Inline(..) => return Ok(None),
         Inst::Ctor(v, ty) => {
             let TyKind::Adt(_, args) = ty.kind() else { bail!("constructeur") };
             let n = cx.field_count(v);
             b = new(ty, &(0..n).map(|i| cx.field_of(v, i, args)).collect::<Vec<_>>());
             b.b.blocks[0] = Bb { stmts: vec![set(RET, Rvalue::Aggregate(Some(v), (1..=n).map(|l| Operand::Move(l.into())).collect()))], term: Term::Return };
         }
+        Inst::Drop(ty) if cx.needs_drop(ty) && crate::coroutine::of(ty).is_some() => return Ok(None),
         Inst::Drop(ty) => {
             b = new(cx.unit(), &[cx.mk_ptr(ty)]);
             let p = Place::from(1).then(Proj::Deref);
@@ -107,7 +109,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                             if cx.db.destructor(a.def_id()).is_some() { user(&mut b, fields, Some(pad))? } else { fields }
                         }
                     }
-                    TyKind::Tuple(_) | TyKind::Closure(..) => {
+                    TyKind::Tuple(_) | TyKind::Closure(..) | TyKind::CoroutineClosure(..) => {
                         let n = variants(cx, ty)?[0].2;
                         b.ladder(&(0..n).map(|i| p.then(Proj::Field(None, i))).collect::<Vec<_>>(), done, Some(resume))
                     }
@@ -154,6 +156,36 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                         all.extend(ops);
                         b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None, at: None };
                     }
+                }
+                TyKind::CoroutineClosure(id, a) => {
+                    // L'appel ne fait que créer le futur : les paramètres, puis ce que son corps prend à la fermeture.
+                    let mut all = ops;
+                    let mut stmts = vec![];
+                    if by_value && a.as_coroutine_closure().kind() != ClosureKind::FnOnce {
+                        all.extend((0..a.as_coroutine_closure().upvar_tys().len() as u32).map(|i| Operand::Move(this.then(Proj::Field(None, i)))));
+                    } else {
+                        let l = id.0.loc(cx.db);
+                        let store = ExpressionStore::of(cx.db, l.owner.expression_store_owner(cx.db));
+                        let (_, caps) = crate::lower::async_captures(store, InferenceResult::of(cx.db, l.owner), ExpressionStore::coroutine_for_closure(l.expr))?;
+                        for (c, parent) in caps {
+                            let Some((k, p, rest)) = parent else { continue };
+                            let mut from = this.then(Proj::Field(None, k as u32));
+                            if p.by_ref { from.proj.push(Proj::Deref); }
+                            let whole = rest.is_empty();
+                            from.proj.extend(rest);
+                            if c.by_ref {
+                                let t = from.proj.iter().try_fold(b.b.locals[from.local as usize], |t, x| cx.proj_ty(t, x))?;
+                                let r = b.local(cx.mk_ref(t));
+                                stmts.push(set(r, Rvalue::Addr(from)));
+                                all.push(Operand::Copy(r.into()));
+                            } else {
+                                if by_value && !p.by_ref && !whole { bail!("fermeture async consommée en partie"); }
+                                all.push(Operand::Move(from));
+                            }
+                        }
+                    }
+                    stmts.push(set(RET, Rvalue::Aggregate(None, all)));
+                    b.b.blocks[0] = Bb { stmts, term: Term::Return };
                 }
                 k => bail!("appel de {k:?}"),
             }

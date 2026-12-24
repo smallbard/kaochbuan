@@ -22,7 +22,10 @@ struct Unknown { file: &'static str, line: u32, col: u32 }
 
 /// Table virtuelle. Les méthodes sont cherchées par type concret au premier appel.
 #[repr(C)]
-pub struct VTable<'db> { pub drop: usize, pub size: usize, pub align: usize, pub ty: Ty<'db> }
+pub struct VTable<'db> { pub drop: usize, pub size: usize, pub align: usize, pub ty: Ty<'db>,
+    /// Après un rechargement qui a changé ce type : les méthodes d'avant.
+    pub old: Cell<Option<&'db Old<'db>>> }
+type Old<'db> = Rc<HashMap<Inst<'db>, &'db Entry<'db>>>;
 
 pub const STACK: usize = 64 << 20;
 const HOT_CALL: u32 = 50;
@@ -69,6 +72,8 @@ pub struct Machine<'db> {
     jit_wait: bool,
     pub compiled: Cell<u32>,
     busy: RefCell<Vec<&'db Entry<'db>>>,
+    /// Constantes en cours d'évaluation.
+    evaluating: RefCell<Vec<Inst<'db>>>,
     /// `KAO_TRACE=1` : écrit chaque entrée de fonction sur la sortie d'erreur.
     trace: bool,
     /// Instructions exécutées par `count`.
@@ -90,7 +95,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
     }
     /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
@@ -156,7 +161,7 @@ impl<'db> Machine<'db> {
     pub fn dump(&self, f: FunctionId) -> String { match &*self.body(Key::Item(DefWithBodyId::FunctionId(f).into())) { Ok(b) => format!("{b:?}"), Err(e) => e.clone() } }
 
     pub fn entry(&self, i: Inst<'db>) -> &'db Entry<'db> {
-        self.entries.borrow_mut().entry(i).or_insert_with(|| Box::leak(Box::new(Entry { inst: i, code: Default::default(), shape: Cell::new(None), digest: Cell::new(0) })))
+        self.entries.borrow_mut().entry(i).or_insert_with(|| Box::leak(Box::new(Entry::new(i))))
     }
     pub fn body(&self, k: Key<'db>) -> Rc<Res<Body<'db>>> {
         if let Some(b) = self.bodies.borrow().get(&k) { return b.clone(); }
@@ -175,7 +180,13 @@ impl<'db> Machine<'db> {
         let ctx = |m: String| format!("{m} [dans {name}]");
         let c = match shims::body(&self.cx, &e.inst).map_err(ctx)? {
             Some(b) => generate(self, e.inst, &b, GenericArgs::empty(), name.clone()),
-            None => {
+            None => if let Inst::Poll(c, m, a) = e.inst {
+                let c = self.cx.coroutine(c, m).map_err(ctx)?;
+                generate(self, e.inst, &c.poll, a, name.clone())
+            } else if let Inst::Drop(t) = e.inst && let Some((c, m, a)) = crate::coroutine::of(t) {
+                let c = self.cx.coroutine(c, m).map_err(ctx)?;
+                generate(self, e.inst, &c.drop, a, name.clone())
+            } else {
                 let (k, ga) = match e.inst {
                     Inst::Fn(f, a) => (Key::Item(DefWithBodyId::FunctionId(f).into()), a),
                     Inst::Closure(c, a) => (Key::Closure(c), a),
@@ -272,10 +283,11 @@ impl<'db> Machine<'db> {
         e.code.set(Some(n));
         n
     }
+    pub fn owner_name(&self, o: InferBodyId<'db>) -> String { match o.as_function() { Some(f) => FunctionSignature::of(self.cx.db, f).name.as_str().to_owned(), None => "{constante}".into() } }
     pub fn name(&self, i: &Inst<'db>) -> String {
         match i {
             Inst::Fn(f, _) => FunctionSignature::of(self.cx.db, *f).name.as_str().to_owned(),
-            Inst::Closure(..) => "{fermeture}".into(), Inst::Const(..) | Inst::Inline(..) => "{constante}".into(), Inst::Static(_) => "{statique}".into(),
+            Inst::Closure(..) => "{fermeture}".into(), Inst::Poll(c, ..) => format!("{}::{{async}}", self.owner_name(c.loc(self.cx.db).owner)), Inst::Const(..) | Inst::Inline(..) => "{constante}".into(), Inst::Static(_) => "{statique}".into(),
             Inst::StartPanic => "__rust_start_panic".into(), Inst::Drop(t) => format!("drop<{t:?}>"), Inst::Ctor(..) => "{constructeur}".into(),
             Inst::CallShim { .. } | Inst::ClosurePtr(_) => "{appel}".into(), Inst::Derive(k, _, t, _) => format!("{k:?}<{t:?}>"),
         }
@@ -334,6 +346,17 @@ impl<'db> Machine<'db> {
         self.locked(|| { let known = self.constants.borrow().get(&i).copied(); known.map_or_else(|| self.evaluate(i), Ok) })
     }
     fn evaluate(&self, i: Inst<'db>) -> Res<*mut u8> {
+        // Une constante mal résolue se demanderait elle-même sans fin.
+        if self.evaluating.borrow().contains(&i) { return Err(format!("la constante {} dépend d'elle-même", self.constant_name(&i))); }
+        self.evaluating.borrow_mut().push(i);
+        let r = self.evaluate_alone(i);
+        self.evaluating.borrow_mut().pop();
+        r
+    }
+    fn constant_name(&self, i: &Inst<'db>) -> String {
+        match i { Inst::Const(c, a) => format!("{}{a:?}", hir_def::signatures::ConstSignature::of(self.cx.db, *c).name.as_ref().map_or("_", |n| n.as_str())), i => self.name(i) }
+    }
+    fn evaluate_alone(&self, i: Inst<'db>) -> Res<*mut u8> {
         let e = self.entry(i);
         let c = self.code(e)?;
         let p = unsafe { std::alloc::alloc_zeroed(layout(c.ret, c.align)) };
@@ -349,7 +372,7 @@ impl<'db> Machine<'db> {
         if let Some(v) = self.vtables.borrow().get(&t) { return Ok(*v); }
         let l = self.cx.layout(t)?;
         let drop = if self.cx.needs_drop(t) { let p = self.cx.mk_ptr(t); self.pointer(self.entry(Inst::Drop(t)), || crate::ffi::Sig::new(&self.cx, &[p], self.cx.unit(), true)) } else { 0 };
-        let v: *const VTable<'db> = Box::leak(Box::new(VTable { drop, size: l.size.bytes_usize(), align: l.align.bytes() as usize, ty: t }));
+        let v: *const VTable<'db> = Box::leak(Box::new(VTable { drop, size: l.size.bytes_usize(), align: l.align.bytes() as usize, ty: t, old: Cell::new(None) }));
         self.vtables.borrow_mut().insert(t, v);
         Ok(v)
     }
@@ -520,7 +543,7 @@ impl<'db> Machine<'db> {
                             None => self.locked(|| {
                                 let ty = (*(vt as *const VTable<'db>)).ty;
                                 let ga = GenericArgs::new_from_iter(y.ga.iter().enumerate().map(|(i, a)| if i == 0 { ty.into() } else { a }));
-                                let e = match resolve(&self.cx, y.f, ga)? { To::Inst(i) => self.entry(i), _ => return Err("cible virtuelle native".to_owned()) };
+                                let e = match resolve(&self.cx, y.f, ga)? { To::Inst(i) => match (*(vt as *const VTable<'db>)).old.get() { Some(o) => self.old_method(o, i), None => self.entry(i) }, _ => return Err("cible virtuelle native".to_owned()) };
                                 y.seen.push(vt, e);
                                 Ok(e)
                             }).map_err(|m| self.trace(m, code, &frames))?,
@@ -536,9 +559,12 @@ impl<'db> Machine<'db> {
                         let (a, m) = lp(p, base);
                         let e = match e { Some(e) => *e, None => { let d = (*(m as *const VTable<'db>)).drop; if d == 0 { pc = *next as usize; continue; } crate::ffi::entry_of(d).ok_or_else(|| Fault::Error("destructeur natif".into()))? } };
                         enter!(e, base, *next, *unwind, None, |nb, nc| {
-                            let s = nb.add(nc.args[0].0 as usize) as *mut usize;
-                            *s = a as usize;
-                            if nc.args[0].1 == 16 { *s.add(1) = m; }
+                            // Un code remplacé par une erreur n'a pas de paramètre.
+                            if let Some(&(o, n)) = nc.args.first() {
+                                let s = nb.add(o as usize) as *mut usize;
+                                *s = a as usize;
+                                if n == 16 { *s.add(1) = m; }
+                            }
                         })
                     }
                     Op::Native { f, args, d, .. } => {
