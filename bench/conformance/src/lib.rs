@@ -381,6 +381,43 @@ cases! {
             for x in [text!("donnees.txt"), concat!("a", include_str!("donnees.txt")), include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/../src/donnees.txt"))] { t.p(x.len() as u64); t.p(x.chars().map(|c| c as u64).sum()); }
         }
         empty_asm => |t| { let mut x = 5u64; unsafe { std::arch::asm!("# {}", in(reg) &x, options(readonly, nostack)); std::arch::asm!("/* {0} */", inout(reg) x); } t.p(x); }
+        alias_captures => |t| {
+            type A = std::borrow::Cow<'static, str>;
+            type R<T> = std::result::Result<T, u64>;
+            fn go(u: &u64, v: Vec<u64>) -> u64 { let c = || { let n = A::Borrowed("abc"); *u + n.len() as u64 }; let d = move || { let r = R::Ok(v.len() as u64); r.unwrap() + v[0] }; c() * 100 + d() }
+            t.p(go(&7, vec![5, 6]));
+            let (mut n, base) = (0u64, 10u64);
+            let mut add = |x: u64| { let k = if x > 1 { R::Err(x) } else { R::<u64>::Ok(1) }; match k { R::Ok(a) => n += a + base, R::Err(e) => n += e * base } };
+            add(1); add(3); t.p(n);
+            let all: Vec<u64> = (0..3).map(|i| { let e = A::Owned(format!("{}", i * 100)); e.len() as u64 + base }).collect(); for x in all { t.p(x); }
+        }
+        inherited_assoc => |t| {
+            let v = vec![vec![1u64, 2], vec![], vec![3, 4, 5]];
+            t.p(v.iter().flatten().find_map(|x| (*x > 3).then_some(*x * 10)).unwrap());
+            for x in v.iter().flat_map(|w| w.iter().map(|x| x + 1)).filter_map(|x| (x % 2 == 0).then_some(x)) { t.p(x); }
+            t.p(v.iter().flatten().try_fold(0u64, |a, x| a.checked_add(*x)).unwrap());
+            t.p(v.iter().flatten().rev().take(2).sum()); t.p(v.iter().flatten().position(|x| *x == 4).unwrap() as u64);
+            let mut f = v[2].iter().fuse(); t.p(f.try_fold(1u64, |a, x| if *x < 5 { Some(a * x) } else { None }).is_none() as u64); t.p(f.next().is_none() as u64);
+            let r: Result<Vec<u64>, u64> = v.iter().flatten().map(|x| if *x == 9 { Err(*x) } else { Ok(*x) }).collect(); t.p(r.unwrap().len() as u64);
+        }
+        newline_after_macro => |t| {
+            use std::fmt::Write;
+            macro_rules! two { ($s:ident, $f:literal) => { writeln!($s, concat!("<", $f, ">")) } }
+            let (mut s, x) = (String::new(), 5);
+            writeln!(s, concat!("a", "{}"), 1).unwrap(); writeln!(s, r"b\n{x}").unwrap(); writeln!(s, r#""{}""#, 2).unwrap(); two!(s, "c").unwrap(); writeln!(s, stringify!(d e)).unwrap(); writeln!(s, concat!("{n}", "{}"), 7, n = 8).unwrap(); writeln!(s, "f{x}").unwrap(); writeln!(s).unwrap();
+            t.p(s.len() as u64); t.p(s.lines().count() as u64); for l in s.lines() { t.p(l.bytes().fold(l.len() as u64, |h, b| h * 31 + b as u64)); }
+        }
+        const_as_argument => |t| {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                use std::arch::x86_64::*;
+                const K: i32 = 3;
+                unsafe fn by<const N: i32>(a: __m128i) -> __m128i { unsafe { _mm_slli_si128(a, N) } }
+                let a = _mm_set_epi32(4, 3, 2, 1);
+                for v in [_mm_shuffle_epi32::<0b00_01_10_11>(a), _mm_shuffle_epi32(a, 2), _mm_shuffle_epi32(a, K * 8 + 1), _mm_slli_si128(a, K), _mm_srli_si128(a, K + 1), by::<5>(a), _mm_shufflelo_epi16(a, 27),
+                    _mm_sad_epu8(_mm_set1_epi8(-3), _mm_setr_epi8(1, -2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))] { let r: [u64; 2] = std::mem::transmute(v); t.p(r[0]); t.p(r[1]); }
+            }
+        }
     }
 }
 

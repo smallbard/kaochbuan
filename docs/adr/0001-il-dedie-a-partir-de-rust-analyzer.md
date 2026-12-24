@@ -151,7 +151,7 @@ petits programmes.
 
 ### Copies corrigées de rust-analyzer
 
-Deux crates de rust-analyzer, `hir-def` et `hir-expand`, sont copiées et corrigées dans `vendor/` : leurs erreurs
+Trois crates de rust-analyzer, `hir-def`, `hir-expand` et `hir-ty`, sont copiées et corrigées dans `vendor/` : leurs erreurs
 faussaient le code avant qu'il n'arrive à la VM. La liste des corrections est dans [`vendor/README.md`](../../vendor/README.md).
 
 ### Rechargement
