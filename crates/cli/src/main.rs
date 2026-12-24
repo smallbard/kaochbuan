@@ -114,7 +114,7 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
                 else { todo.extend(known.keys().filter(|k| k.starts_with(&p) && !k.exists()).cloned()); }
             }
             // Beaucoup d'éditeurs remplacent le fichier : il peut manquer un instant.
-            if todo.iter().any(|p| known.contains_key(p) && !p.exists()) { std::thread::sleep(Duration::from_millis(50)); }
+            if todo.iter().any(|p| known.contains_key(p) && !p.exists()) { std::thread::sleep(Duration::from_millis(20)); }
             let mut files = vec![];
             for p in &todo {
                 let text = std::fs::read_to_string(p);

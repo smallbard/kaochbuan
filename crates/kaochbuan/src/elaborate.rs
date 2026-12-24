@@ -39,9 +39,9 @@ pub fn run<'db>(cx: &Cx<'db>, body: &mut Body<'db>) -> Res<()> {
     let cleanup = e.cleanup_blocks();
     for b in 0..n { e.rewrite(b, cleanup[b])?; }
     let args = e.body.args as Local;
-    let init = e.flags.iter().map(|(p, f)| e.store(*f, p.local != RET && p.local <= args)).collect::<Vec<_>>();
+    let init = e.ordered().into_iter().map(|(p, f)| e.store(f, p.local != RET && p.local <= args)).collect::<Vec<_>>();
     e.body.blocks[0].stmts.splice(0..0, init);
-    let flags: Vec<Local> = e.flags.values().copied().collect();
+    let flags: Vec<Local> = e.ordered().into_iter().map(|f| f.1).collect();
     fold_flags(e.body, &flags);
     Ok(())
 }
@@ -76,11 +76,18 @@ impl<'db> Elab<'_, 'db> {
         }
         Ok(true)
     }
+    /// Drapeaux dans leur ordre de création : le même corps donne toujours le même IL, ce que compare le
+    /// rechargement.
+    fn ordered(&self) -> Vec<(&Place, Local)> {
+        let mut v: Vec<_> = self.flags.iter().map(|(p, f)| (p, *f)).collect();
+        v.sort_by_key(|f| f.1);
+        v
+    }
     fn place_ty(&self, p: &Place) -> Res<Ty<'db>> { p.proj.iter().try_fold(self.body.locals[p.local as usize], |t, x| self.cx.proj_ty(t, x)) }
     fn store(&self, f: Local, v: bool) -> Stmt<'db> { Stmt { dest: f.into(), rv: Rvalue::Use(Operand::Const(Const::Bits(v as u128), self.bool_ty)) } }
     /// Met à jour les drapeaux d'un chemin et de ses parties.
     fn mark(&self, p: &Place, v: bool, out: &mut Vec<Stmt<'db>>) {
-        for (q, f) in &self.flags { if q.local == p.local && q.proj.starts_with(&p.proj) { out.push(self.store(*f, v)); } }
+        for (q, f) in self.ordered() { if q.local == p.local && q.proj.starts_with(&p.proj) { out.push(self.store(f, v)); } }
     }
     fn cleanup_blocks(&self) -> Vec<bool> {
         let mut c = vec![false; self.body.blocks.len()];
@@ -130,7 +137,7 @@ impl<'db> Elab<'_, 'db> {
         let ty = self.place_ty(p)?;
         if !self.cx.needs_drop(ty) { return Ok(target); }
         let Some(&flag) = self.flags.get(p) else { return Ok(self.block(vec![], Term::Drop { place: p.clone(), target, unwind })) };
-        let kids: Vec<Proj> = self.flags.keys().filter(|q| q.local == p.local && q.proj.len() == p.proj.len() + 1 && q.proj.starts_with(&p.proj)).map(|q| *q.proj.last().unwrap()).collect();
+        let kids: Vec<Proj> = self.ordered().into_iter().map(|f| f.0).filter(|q| q.local == p.local && q.proj.len() == p.proj.len() + 1 && q.proj.starts_with(&p.proj)).map(|q| *q.proj.last().unwrap()).collect();
         let whole = |s: &mut Self| s.block(vec![], Term::Drop { place: p.clone(), target, unwind });
         let inner = if kids.is_empty() { whole(self) } else {
             match ty.kind() {

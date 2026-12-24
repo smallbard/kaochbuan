@@ -223,21 +223,24 @@ Terminées le 2026-12-23.
 - **Pont (2) :** appel natif, `dyn Trait` rappelé et panic dans chaque sens passent (`crates/cli/tests/bridge.rs`).
   Comme `std` et les dépendances s'interprètent, le pont ne sert plus qu'à la vitesse. Sur ripgrep il s'applique
   peu : 8 fonctions acceptées, 92 refusées pour `bstr`, `ignore` et `termcolor`.
-- **Rechargement (4) :** 22 à 44 ms sur ripgrep (30 mesures), machine au repos, de la notification du fichier au nouveau code
+- **Rechargement (4) :** 20 à 38 ms pour un corps de fonction de ripgrep, 48 à 91 ms pour un
+  renommage ou un `mod`, machine calme, de la notification du fichier au nouveau code
   actif. Ce délai comprend 5 ms d'attente, car un éditeur écrit en plusieurs fois.
 - **JIT (5) :** il compile sur un thread à part les fonctions déjà optimisées et toujours chaudes. Il rend la main
   à l'interpréteur pour chaque appel : pile, panics et rechargement n'ont ainsi qu'une seule réalisation.
 
 | Modification sur ripgrep | Délai mesuré |
 |---|---|
-| Corps, crate `rg` | 22 à 23 ms (36 à 37 ms au premier rechargement) |
-| Corps, crate `searcher` | 27 à 30 ms |
-| Corps, crate `printer` | 39 à 44 ms |
-| `mod` ajouté ou retiré, fonction renommée, crate `rg` | 120 à 170 ms (3 essais) |
+| Corps, crate `rg` | 20 à 21 ms (47 ms au premier rechargement) |
+| Corps, crate `searcher` | 23 à 27 ms |
+| Corps, crate `printer` | 35 à 38 ms |
+| Fonction renommée, crate `rg` | 48 à 58 ms |
+| Fichier et son `mod` ajoutés, crate `rg` | 68 à 80 ms |
+| Fichier et son `mod` retirés, crate `rg` | 84 à 91 ms |
 
-La dernière ligne dépasse l'objectif : quand la liste des éléments d'une crate change, rust-analyzer réanalyse
-tous ses corps déjà utilisés, et la VM les compare tous. Suivre les éléments disparus ajoute aussi environ 2 ms à
-chaque rechargement, non comptées dans les autres lignes.
+Quatre ou cinq mesures par ligne. Quand la liste des éléments d'une crate change, rust-analyzer réanalyse tous ses corps déjà
+utilisés : la VM répartit ce travail sur 8 threads au plus. Sur une machine très chargée, ces trois derniers cas
+ont pris de 170 à 220 ms. Un fichier supprimé attend 20 ms de plus, car certains éditeurs l'effacent avant de le réécrire.
 
 Le premier lancement reste plus lent : environ 1 s pour charger ripgrep dans rust-analyzer, puis 2 s de
 traduction pour une petite recherche. Une modification de type repasse par là.

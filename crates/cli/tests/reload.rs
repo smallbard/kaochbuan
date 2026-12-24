@@ -108,7 +108,9 @@ impl T for S { fn t(&self) -> u32 { 3 } }
 const fn k() -> u32 { 5 }
 macro_rules! fait { ($n:ident) => { fn $n() -> u32 { 6 } } }
 fait!(m);
-pub fn etape() -> String { fn interne() -> u32 { 7 } let d: &dyn T = &S; suffixe(&[dedans::g(), S.a(), S.b(), d.t(), k(), m(), interne()]) }
+// Beaucoup de drapeaux de destruction : son IL doit être le même à chaque traduction.
+fn temoin(c: bool) -> usize { let (a, b, d) = ((String::new(), String::new()), (vec![1], Some(String::new())), Box::new((String::new(), vec![0]))); if c { drop(a.1); drop(b.0); drop(d.1); } else { drop(a.0); drop(b.1); drop(d.0); } 0 }
+pub fn etape() -> String { temoin(true); fn interne() -> u32 { 7 } let d: &dyn T = &S; suffixe(&[dedans::g(), S.a(), S.b(), d.t(), k(), m(), interne()]) }
 fn suffixe(n: &[u32]) -> String { let f = |x: &u32| x + 0; format!("v1 {:?}", n.iter().map(f).collect::<Vec<_>>()) }
 "#;
     let p = Live::start("fonctions", TOURS, base);
@@ -116,6 +118,7 @@ fn suffixe(n: &[u32]) -> String { let f = |x: &u32| x + 0; format!("v1 {:?}", n.
     // Renommée avec son appelant, fermeture comprise.
     let mut s = base.replace("suffixe", "autre").replace("v1", "v2");
     p.save(&s);
+    p.expect(") : etape");
     p.expect("v2 [4, 1, 2, 3, 5, 6, 7] suite");
     // Méthodes, module, constante, macro et fonction interne.
     for (from, to, seen) in [("S.a()", "S.c()", "v3 ["), ("dedans", "dehors", "v4 ["), ("k()", "kk()", "v5 ["), ("(m)", "(mm)", "v6 ["), ("interne", "locale", "v7 [")] {

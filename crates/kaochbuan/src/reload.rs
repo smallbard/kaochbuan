@@ -2,7 +2,7 @@
 //!
 //! rust-analyzer met sa base à jour, puis on compare l'IL des corps du workspace déjà traduits. Seuls ceux qui
 //! diffèrent changent : leur case de la table est vidée, et le prochain appel prend le nouveau code.
-use std::{cell::Cell, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, panic::{AssertUnwindSafe, catch_unwind}, sync::Once, time::{Duration, Instant}};
+use std::{cell::Cell, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, panic::{AssertUnwindSafe, catch_unwind}, sync::{Once, atomic::{AtomicUsize, Ordering::Relaxed}}, time::{Duration, Instant}};
 
 use base_db::{SourceDatabase, SourceRoot};
 use hir_def::{AdtId, CallableDefId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, HasModule, ItemContainerId, Lookup, ModuleId, expr_store, nameres::crate_def_map, signatures::{FunctionSignature, StaticSignature}};
@@ -167,6 +167,29 @@ fn holds(f: impl FnOnce()) -> bool {
     let r = catch_unwind(AssertUnwindSafe(f)).is_ok();
     QUIET.set(false);
     r
+}
+/// Fait revérifier ces corps par rust-analyzer sur plusieurs threads. Quand la liste des éléments d'une crate
+/// change, il réanalyse tous ses corps : c'est l'essentiel du délai. Les résultats restent dans la base commune.
+fn analyse(db: &RootDatabase, bodies: Vec<InferBodyId<'_>>) {
+    struct Share<T>(T);
+    // Des identifiants, et une poignée de la base par thread : rust-analyzer est prévu pour.
+    unsafe impl<T> Send for Share<T> {}
+    unsafe impl<T> Sync for Share<T> {}
+    let (bodies, next) = (Share(bodies), AtomicUsize::new(0));
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(bodies.0.len() / 16);
+    std::thread::scope(|s| for _ in 0..n {
+        let (db, bodies, next) = (Share(db.clone()), &bodies, &next);
+        std::thread::Builder::new().name("analyse".into()).stack_size(256 << 20).spawn_scoped(s, move || {
+            let db = db;
+            let db = &db.0;
+            hir_ty::attach_db(db, || while let Some(o) = bodies.0.get(next.fetch_add(1, Relaxed)) {
+                // La durée de vie d'un identifiant est celle de la base, que toutes les poignées partagent.
+                let o: InferBodyId<'_> = unsafe { std::mem::transmute(*o) };
+                expr_store::ExpressionStore::of(db, o.expression_store_owner(db));
+                InferenceResult::of(db, o);
+            });
+        }).expect("thread d'analyse");
+    });
 }
 fn owner_crate(m: &Machine<'_>, o: InferBodyId<'_>) -> base_db::Crate { o.expression_store_owner(m.cx.db).krate(m.cx.db) }
 
@@ -342,6 +365,7 @@ impl<'db> Machine<'db> {
 
         // Corps recalculés, puis ceux dont l'IL diffère vraiment.
         let start = Instant::now();
+        unsafe { analyse(&*db, before.keys().filter(|o| !gone.contains(o)).copied().collect()); }
         let touched: HashSet<InferBodyId<'db>> = before.iter().filter(|(o, s)| !gone.contains(o) && self.stamp(**o) != **s).map(|(o, _)| *o).collect();
         let keys: Vec<Key<'db>> = self.bodies.borrow().keys().filter(|k| touched.contains(&self.owner(k))).copied().collect();
         // Un corps modifié entraîne ses closures et ses constantes : leurs numéros n'ont plus le même sens.

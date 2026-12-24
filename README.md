@@ -3,7 +3,7 @@
 # kaochbuan
 
 Machine virtuelle de développement pour Rust : exécuter un projet sans le compiler, et recharger son code à
-chaud à chaque enregistrement. Sur ripgrep, une modification est active en 22 à 44 ms.
+chaud à chaque enregistrement. Sur ripgrep, un corps de fonction modifié est actif en 20 à 38 ms.
 
 État : prototype, Linux x86-64 seulement.
 
