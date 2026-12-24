@@ -165,6 +165,7 @@ retraduit à la demande. Les fonctions du workspace ne sont jamais intégrées c
 | WASM | Pas de types Rust ni de génériques, et mémoire séparée des dépendances natives |
 | IL à pile, comme MSIL | Plus compact, mais plus d'instructions à interpréter |
 | Génériques partagés par dictionnaires, comme la CLR | Complique l'IL pour un gain non démontré |
+| Libérer la mémoire en arrière-plan, comme un GC | Mesuré avant les appels directs : de 2 % plus rapide à 28 % plus lent selon le programme. Ne jamais libérer est aussi plus lent, de 6 à 27 % |
 
 ## Conséquences
 
@@ -231,6 +232,9 @@ Terminées le 2026-12-23 ; appels directs et threads parallèles ajoutés le 202
   prend donc effet à l'appel suivant. Pour un panic, une fonction pas encore compilée ou un arrêt demandé, le code
   machine se retire et l'interpréteur retrouve la pile qu'il aurait eue : panics et rechargement n'ont ainsi qu'une
   seule réalisation.
+- **Allocateur :** le code machine appelle directement `alloc`, `dealloc` et `realloc`, ce qui retire 9 à 41 % du
+  temps des quatre programmes d'allocation. Il ne vérifie plus le `Layout` : un `unsafe` fautif a un comportement
+  indéfini, comme en natif, là où l'interpréteur peut signaler une erreur.
 - **Threads :** le code déjà traduit s'exécute en parallèle, sans verrou. Traduire, optimiser et interroger
   rust-analyzer restent réservés à un thread à la fois. Un rechargement attend que chaque thread atteigne un point de
   passage (appel ou tour de boucle) ; avec 8 threads occupés à calculer, il a pris 7 ms sur un petit programme.
@@ -267,26 +271,33 @@ Limites connues :
 
 ### Vitesse d'exécution
 
-Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Un
-passage, machine peu chargée.
+Quatorze petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Médiane de trois
+passages le 2026-12-24, machine peu chargée.
 
 | Programme | × natif debug | × natif release |
 |---|---|---|
-| Itérateurs et closures | 0,04 | 6 |
-| `for` sur un intervalle | 0,2 | 1 |
+| Itérateurs et closures | 0,04 | 5 |
+| `for` sur un intervalle | 0,1 | 1 |
 | `Vec` : `push` et somme | 0,2 | 4 |
 | Arithmétique | 0,8 | 1 |
-| Tri de `std` | 0,9 | 28 |
-| Matrices de flottants | 1,0 | 21 |
-| Crible (accès indexés) | 1,1 | 4 |
-| Appels virtuels | 1,6 | 2 |
+| Matrices de flottants | 0,9 | 22 |
+| Tri de `std` | 1,0 | 30 |
+| Petits `Vec` gardés puis libérés | 1,0 | 2 |
+| Crible (accès indexés) | 1,1 | 5 |
+| Une `Box` par tour | 1,5 | 5 |
+| Arbre de `Box` | 1,5 | 3 |
+| Appels virtuels | 1,6 | 2 (0,5 selon le binaire natif, qui prend 24 ou 112 µs) |
 | Appels récursifs | 2,2 | 5 |
-| Lecture de texte | 2,9 | 53 |
-| **Moyenne géométrique** | **0,6** | **6** |
+| Lecture de texte | 2,9 | 62 |
+| Chaînes courtes (`to_string`) | 4,2 | 17 |
+| **Moyenne géométrique** | **0,8** | **6** |
 
-Les moyennes étaient de 50 et 530 sans optimisation de l'IL, de 10 et 86 avec l'optimiseur sans JIT, et de 1,0 et 10
-quand chaque appel repassait par l'interpréteur (14 et 29 pour les appels récursifs). Le point faible est maintenant
-le code de `std` sur les octets et le texte, dont beaucoup d'opérations passent par des fonctions d'aide.
+Sans les quatre programmes d'allocation, ajoutés après coup, les moyennes restent de 0,6 et 6.
+
+Sur les dix premiers programmes, les moyennes étaient de 50 et 530 sans optimisation de l'IL, de 10 et 86 avec
+l'optimiseur sans JIT, et de 1,0 et 10 quand chaque appel repassait par l'interpréteur (14 et 29 pour les appels
+récursifs). Le point faible est maintenant le code de `std` sur les octets et le texte, dont beaucoup d'opérations
+passent par des fonctions d'aide.
 
 Avec plusieurs threads, mesuré une ou deux fois sur 16 cœurs partagés avec d'autres programmes :
 

@@ -17,14 +17,14 @@ génération de l'IL et la latence de surveillance des fichiers ne sont pas mesu
 
 ## Vitesse de l'interpréteur
 
-    $X speed conformance          # temps CPU de la VM, comparé au natif debug et release (~40 s)
+    $X speed conformance          # temps CPU de la VM, comparé au natif debug et release (~1 min)
     $X speed conformance arith --il
 
 Les programmes sont dans `conformance/src/speed.rs`. « jit » = fonctions compilées en code machine.
 
 ## Test d'exactitude
 
-    $X exact conformance                 # tout le corpus (174 cas) sur la VM kaochbuan
+    $X exact conformance                 # tout le corpus (185 cas) sur la VM kaochbuan
     $X exact conformance drops:: --il    # filtre par nom, avec notre IL
     $X exact conformance drops:: --ra    # interpréteur MIR de rust-analyzer ; --mir affiche son MIR
     KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # trace des appels sur stderr
