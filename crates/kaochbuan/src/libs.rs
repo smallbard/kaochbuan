@@ -97,7 +97,7 @@ fn load_all(project: &Path, s: &mut State) -> Res<()> {
 }
 
 /// Fichier lu par `include_str!` ou `include_bytes!`.
-pub fn included(p: &Path) -> bool { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).contains(p) }
+pub fn included(p: &Path) -> bool { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&crate::project::logical(p)) }
 
 /// Réunit ces bibliothèques en un objet partagé et le charge, visible de tous les suivants. Rend ses symboles cachés.
 fn load(libs: &[Lib], dirs: &[String]) -> Res<HashMap<String, usize>> {

@@ -18,6 +18,7 @@ mod jit;
 mod layout;
 mod libs;
 mod lower;
+mod macros;
 mod opt;
 pub mod project;
 pub mod reload;
@@ -25,6 +26,7 @@ mod shims;
 mod ty;
 
 pub use interp::{Fault, Machine};
+pub use jit::settle;
 pub use libs::included;
 
 /// Message d'erreur : construction hors du périmètre actuel, ou incohérence interne.

@@ -1,5 +1,11 @@
 //! `kaochbuan run` exécute un projet Cargo sans le compiler ; `kaochbuan watch` recharge aussi ses sources.
+//! Avec `--service`, le programme vient d'un service commun à tous les projets (ADR 0002).
+mod base;
+mod client;
+mod memory;
+mod service;
 mod watch;
+mod wire;
 
 use std::{collections::{BTreeSet, HashMap}, ffi::CString, os::unix::process::CommandExt, path::{Path, PathBuf}, panic::AssertUnwindSafe, sync::{Condvar, Mutex}, time::{Duration, Instant}};
 
@@ -9,24 +15,26 @@ use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
 use kaochbuan::{Fault, Machine, included, project::{Front, load}, reload::{Edit, Report, syntax_error}};
 
-pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
+pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, service: bool, natives: Vec<String> }
 
-fn options() -> anyhow::Result<Options> {
-    let usage = "usage : kaochbuan run|watch [--bin <nom>] [--quiet] [--no-check] [--natif <dépendances>] [<projet>] [-- <arguments>]";
-    let mut a = std::env::args().skip(1);
+fn options(a: &[String]) -> anyhow::Result<Options> {
+    let usage = "usage : kaochbuan run|watch [--bin <nom>] [--quiet] [--no-check] [--service | --natif <dépendances>] [<projet>] [-- <arguments>]\n        kaochbuan list|stop";
+    let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() { Some("run") => false, Some("watch") => true, _ => bail!(usage) };
-    let mut o = Options { project: ".".into(), bin: None, args: vec![], quiet: false, watch, check: true, natives: vec![] };
+    let mut o = Options { project: ".".into(), bin: None, args: vec![], quiet: false, watch, check: true, service: std::env::var_os("KAO_SERVICE").is_some_and(|v| v == "1"), natives: vec![] };
     while let Some(x) = a.next() {
         match x.as_str() {
             "--" => { o.args = a.collect(); break; }
             "--bin" => o.bin = Some(a.next().context(usage)?),
             "--natif" => o.natives = a.next().context(usage)?.split(',').map(str::to_owned).collect(),
+            "--service" => o.service = true,
             "--no-check" => o.check = false,
             "--quiet" => o.quiet = true,
             x if x.starts_with('-') => bail!("option inconnue : {x}\n{usage}"),
             x => o.project = x.into(),
         }
     }
+    if o.service && !o.natives.is_empty() { bail!("--natif ne marche pas encore avec --service"); }
     o.project = std::fs::canonicalize(&o.project).with_context(|| o.project.display().to_string())?;
     Ok(o)
 }
@@ -52,6 +60,8 @@ fn main_of(db: &RootDatabase, bin: Option<&str>) -> anyhow::Result<(hir_def::Fun
 
 /// Rouvre le programme depuis zéro, à la place de ce processus.
 fn restart(why: &str) -> ! {
+    // Dans une session, c'est le client qui redemande le programme.
+    base::again(why);
     eprintln!("[kaochbuan] redémarrage : {why}");
     let e = std::process::Command::new(std::env::current_exe().expect("exécutable courant")).args(std::env::args_os().skip(1)).exec();
     eprintln!("[kaochbuan] redémarrage impossible : {e}");
@@ -59,11 +69,22 @@ fn restart(why: &str) -> ! {
 }
 
 fn main() -> anyhow::Result<()> {
-    let o = options()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("service") => return service::main(),
+        Some("list" | "stop") => std::process::exit(client::ask(&args[0])?),
+        // Lancé par le service.
+        Some("base") => { std::thread::Builder::new().name("main".into()).stack_size(1 << 30).spawn(base::main)?.join().expect("base")?; return Ok(()); }
+        _ => {}
+    }
+    let o = options(&args)?;
+    if o.service { std::process::exit(client::run(&o, &args)?); }
     // rust-analyzer est récursif : grande pile.
     let code = std::thread::Builder::new().name("main".into()).stack_size(1 << 30).spawn(move || run(o))?.join().expect("thread principal")?;
     std::process::exit(code)
 }
+
+fn argv(name: String, o: &Options) -> anyhow::Result<Vec<CString>> { Ok(std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<_, _>>()?) }
 
 fn run(o: Options) -> anyhow::Result<i32> {
     let t = Instant::now();
@@ -73,13 +94,35 @@ fn run(o: Options) -> anyhow::Result<i32> {
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));
     let shared: &'static RootDatabase = unsafe { &*db };
     let (main, krate, name) = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()))?;
-    let args = std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<Vec<_>, _>>()?;
+    let args = argv(name, &o)?;
     let bin = args[0].to_str()?.to_owned();
     let vm = Machine::new(shared, krate.into()).with_libs(&o.project).with_natives(&o.project, &bin, &o.natives).map_err(anyhow::Error::msg)?;
     if !o.watch {
         return match vm.main(main, &args) { Ok(code) => Ok(code), Err(e) => bail!("{e:?}") };
     }
-    watch(&o, db, vfs, vm.live(), main, &args)
+    let mut vfs = vfs;
+    watch(&o, db, &mut vfs, Box::leak(vm.live()), main, &args)
+}
+
+/// Fichier connu ou non, son chemin et son nouveau texte, `None` s'il n'existe plus.
+type File = (Option<vfs::FileId>, PathBuf, Option<String>);
+/// Prépare ces modifications pour la machine, et met à jour les fichiers connus.
+fn edits(vfs: &mut vfs::Vfs, known: &mut HashMap<PathBuf, vfs::FileId>, files: Vec<File>) -> Vec<Edit> {
+    let mut edits = vec![];
+    for (id, p, text) in files {
+        let Some(path) = kaochbuan::project::logical(&p).to_str().map(|p| vfs::VfsPath::new_real_path(p.to_owned())) else { continue };
+        let near = known.iter().max_by_key(|(k, _)| k.components().zip(p.components()).take_while(|(a, b)| a == b).count()).map(|k| *k.1);
+        if id.is_none() || text.is_none() {
+            vfs.set_file_contents(path.clone(), text.as_ref().map(|t| t.clone().into_bytes()));
+            vfs.take_changes();
+        }
+        match (id, text) {
+            (Some(file), None) => { known.remove(&p); edits.push(Edit { file, text: None, new: None }); }
+            (Some(file), text) => edits.push(Edit { file, text, new: None }),
+            (None, text) => if let (Some((file, _)), Some(near)) = (vfs.file_id(&path), near) { known.insert(p, file); edits.push(Edit { file, text, new: Some((path, near)) }); },
+        }
+    }
+    edits
 }
 
 /// Le verrou de la machine protège tout ce qu'elle partage entre threads.
@@ -88,10 +131,10 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 impl Shared { fn vm(&self) -> &Machine<'static> { unsafe { &*self.0 } } }
 
-fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<'static>>, main: hir_def::FunctionId, args: &[CString]) -> anyhow::Result<i32> {
-    let vm = Shared(Box::leak(vm), db);
+fn watch(o: &Options, db: *mut RootDatabase, vfs: &mut vfs::Vfs, vm: *const Machine<'static>, main: hir_def::FunctionId, args: &[CString]) -> anyhow::Result<i32> {
+    let vm = Shared(vm, db);
     let ours = |p: &Path| p.strip_prefix(&o.project).is_ok_and(|p| !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git"))));
-    let mut known: HashMap<PathBuf, vfs::FileId> = vfs.iter().filter_map(|(f, p)| Some((PathBuf::from(p.as_path()?.to_string()), f))).filter(|(p, _)| ours(p)).collect();
+    let mut known: HashMap<PathBuf, vfs::FileId> = vfs.iter().filter_map(|(f, p)| Some((kaochbuan::project::real(p.as_path()?.as_ref()), f))).filter(|(p, f)| ours(p) && vfs.exists(*f)).collect();
     let mut dirs: Vec<PathBuf> = known.keys().filter_map(|p| p.parent().map(Path::to_owned)).collect();
     dirs.extend(std::fs::read_dir(&o.project)?.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !watch::skipped(p)));
     dirs.sort();
@@ -130,20 +173,7 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
             // Fichier à moitié écrit : la version précédente continue, et tout sera repris à la prochaine fois.
             if let Some((p, (line, m))) = files.iter().find_map(|(_, p, t)| Some((p, syntax_error(t.as_deref()?)?))) { eprintln!("[kaochbuan] {}:{line} : {m} ; la version précédente continue", p.display()); continue; }
             todo.clear();
-            let mut edits = vec![];
-            for (id, p, text) in files {
-                let Some(path) = p.to_str().map(|p| vfs::VfsPath::new_real_path(p.to_owned())) else { continue };
-                let near = known.iter().max_by_key(|(k, _)| k.components().zip(p.components()).take_while(|(a, b)| a == b).count()).map(|k| *k.1);
-                if id.is_none() || text.is_none() {
-                    vfs.set_file_contents(path.clone(), text.as_ref().map(|t| t.clone().into_bytes()));
-                    vfs.take_changes();
-                }
-                match (id, text) {
-                    (Some(file), None) => { known.remove(&p); edits.push(Edit { file, text: None, new: None }); }
-                    (Some(file), text) => edits.push(Edit { file, text, new: None }),
-                    (None, text) => if let (Some((file, _)), Some(near)) = (vfs.file_id(&path), near) { known.insert(p, file); edits.push(Edit { file, text, new: Some((path, near)) }); },
-                }
-            }
+            let edits = edits(vfs, &mut known, files);
             if edits.is_empty() { continue; }
             let report = loop {
                 // Un changement que rust-analyzer ou nous n'avons pas su suivre : on repart de zéro.
@@ -162,11 +192,12 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
             state.1.notify_all();
         } })?;
         // Une fois le programme lancé, le chargement laisse beaucoup de mémoire inutile : un tiers sur ripgrep.
-        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || {
-            std::thread::sleep(Duration::from_secs(5));
+        // Une session d'une base préparée n'a rien à rendre, et ce ménage y recopierait de la mémoire commune.
+        if !memory::separated() { std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || {
+            std::thread::sleep(Duration::from_secs(2));
             // Le second passage prend ce que le premier a rendu inutile.
             for _ in 0..2 { while !unsafe { vm.vm().tidy(vm.1) } { std::thread::sleep(Duration::from_millis(100)); } }
-        })?;
+        })?; }
         // Chaque exécution a son thread : ses `thread_local!` repartent de zéro.
         for turn in 0.. {
             let start = Instant::now();
@@ -177,6 +208,7 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
                 Err(Fault::Panic(m) | Fault::Error(m)) => eprintln!("[kaochbuan] arrêt : {m}"),
                 Err(Fault::Exit(c)) => eprintln!("[kaochbuan] code de sortie {c}"),
             })?.join().expect("programme");
+            base::note_profile();
             if !o.quiet { eprintln!("[kaochbuan] exécution {} terminée en {:.1?} ; en attente d'une modification", turn + 1, start.elapsed()); }
             let mut st = state.0.lock().unwrap();
             st.1 = false;

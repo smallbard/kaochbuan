@@ -9,9 +9,30 @@
 
 pub use intern;
 
-/// kaochbuan : fichiers lus par `include_str!` et `include_bytes!` hors du suivi de rust-analyzer.
-pub static INCLUDED: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// kaochbuan : fichiers lus par `include_str!` et `include_bytes!` hors du suivi de rust-analyzer,
+/// et l'empreinte de ce qui y a été lu.
+pub static INCLUDED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// kaochbuan : empreinte d'un contenu.
+pub fn digest(b: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(b);
+    h.finish()
+}
+/// kaochbuan : quand un worktree est analysé comme une modification d'un autre, le dossier de celui-ci puis le vrai.
+pub static REAL: std::sync::RwLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::RwLock::new(None);
+/// kaochbuan : `p` vu depuis `to` au lieu de `from`, sans barre finale pour `from` lui-même.
+pub fn moved(p: &std::path::Path, from: &std::path::Path, to: &std::path::Path) -> Option<std::path::PathBuf> {
+    let rest = p.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_owned() } else { to.join(rest) })
+}
+/// Le vrai chemin d'un fichier connu sous celui-ci.
+pub fn real(p: &std::path::Path) -> std::path::PathBuf {
+    let r = REAL.read().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|(from, to)| moved(p, from, to)).unwrap_or_else(|| p.to_owned())
+}
 
 pub mod attrs;
 pub mod builtin;

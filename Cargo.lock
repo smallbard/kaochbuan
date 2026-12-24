@@ -812,7 +812,10 @@ dependencies = [
  "ra-ap-rustc_abi",
  "ra-ap-rustc_index",
  "ra-ap-rustc_type_ir",
+ "rayon",
+ "rustc-hash 2.1.5",
  "salsa",
+ "semver",
  "serde_json",
  "span",
  "syntax",
@@ -825,6 +828,7 @@ name = "kaochbuan-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base-db",
  "hir",
  "hir-def",
  "ide-db",

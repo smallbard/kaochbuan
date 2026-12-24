@@ -893,9 +893,10 @@ fn read_included(
     let file = root.path_for_file(&from).and_then(|p| p.parent()?.join(path));
     let file = file.as_ref().and_then(|p| p.as_path()).map(|p| std::path::PathBuf::from(p.to_string()));
     let file = file.ok_or_else(|| ExpandError::other(span, format!("failed to load file `{path}`")))?;
+    let file = crate::real(&file);
     let read = std::fs::read(&file)
         .map_err(|e| ExpandError::other(span, format!("failed to load file `{path}`: {e}")));
-    crate::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).insert(file);
+    crate::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).insert(file, crate::digest(read.as_deref().unwrap_or_default()));
     read
 }
 

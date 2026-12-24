@@ -10,6 +10,10 @@ chaud à chaque enregistrement. Sur ripgrep, un corps de fonction modifié est a
     cargo build --release
     target/release/kaochbuan run   [--bin <nom>] [<projet>] [-- <arguments>]
     target/release/kaochbuan watch [--bin <nom>] [<projet>] [-- <arguments>]
+    target/release/kaochbuan list | stop
+
+Avec `--service`, `run` et `watch` passent par un service commun, qui garde les projets en mémoire et les partage entre
+leurs worktrees ([ADR 0002](docs/adr/0002-service-central-et-sessions-par-fork.md)). Il démarre tout seul.
 
 `watch` recharge les fonctions modifiées pendant que le programme tourne, ou relance `main` s'il est terminé.
 Le code C compilé par les `build.rs` des dépendances est chargé à la demande (il faut une commande `cc`).

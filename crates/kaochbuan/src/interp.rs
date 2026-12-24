@@ -305,6 +305,18 @@ impl<'db> Machine<'db> {
         }
         Ok(())
     }
+    /// Donne aux positions déjà lues le vrai nom de leur fichier. Aucun programme ne doit tourner.
+    pub fn relocate(&self) {
+        for p in self.locations.borrow().values() {
+            let p = *p as *mut Location<'db>;
+            unsafe {
+                if (*p).file.is_null() { continue; }
+                let old = std::str::from_utf8_unchecked(std::slice::from_raw_parts((*p).file, (*p).len));
+                let new = hir_expand::real(old.as_ref()).to_string_lossy().into_owned();
+                if new != old { ((*p).file, (*p).len) = (self.leak(new.as_bytes()), new.len()); }
+            }
+        }
+    }
     /// Recalcule en place les positions déjà lues des corps déplacés, et fige celles des corps remplacés.
     pub fn move_locations(&self, moved: &std::collections::HashSet<InferBodyId<'db>>, changed: &std::collections::HashSet<InferBodyId<'db>>) {
         self.locations.borrow_mut().retain(|(o, _), p| unsafe {
@@ -327,7 +339,7 @@ impl<'db> Machine<'db> {
         let before = &text[..usize::from(at.range.start())];
         let path = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).path_for_file(&file)?.to_string();
         let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
-        Some((path, line, before.rsplit('\n').next()?.chars().count() as u32 + 1))
+        Some((hir_expand::real(path.as_ref()).to_string_lossy().into_owned(), line, before.rsplit('\n').next()?.chars().count() as u32 + 1))
     }
     /// Évalue une constante une seule fois ; son adresse ne change plus.
     pub fn constant(&self, i: Inst<'db>) -> Res<*mut u8> {

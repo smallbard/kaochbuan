@@ -60,18 +60,31 @@ fn compile(f: ir::Function) -> Option<usize> {
 }
 /// Confie la compilation à un thread à part : le programme continue pendant ce temps.
 fn submit(f: ir::Function) -> Slot {
-    static QUEUE: OnceLock<std::sync::Mutex<Sender<(ir::Function, Slot)>>> = OnceLock::new();
-    let q = QUEUE.get_or_init(|| {
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // Après un `fork`, le thread est resté dans l'autre processus.
+    let me = std::process::id();
+    if q.as_ref().is_some_and(|q| q.0 != me) { std::mem::forget(q.take()); }
+    let (_, q) = q.get_or_insert_with(|| {
         let (tx, rx) = channel::<(ir::Function, Slot)>();
         std::thread::Builder::new().name("jit".into()).stack_size(64 << 20).spawn(move || for (f, s) in rx {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(f))).ok().flatten();
             s.store(r.unwrap_or(FAILED), Release);
+            WAITING.fetch_sub(1, Release);
         }).expect("thread de compilation");
-        std::sync::Mutex::new(tx)
+        (me, tx)
     });
     let slot = Slot::default();
-    if q.lock().unwrap().send((f, slot.clone())).is_err() { slot.store(FAILED, Release); }
+    WAITING.fetch_add(1, Release);
+    if q.send((f, slot.clone())).is_err() { slot.store(FAILED, Release); WAITING.fetch_sub(1, Release); }
     slot
+}
+type Queue = (u32, Sender<(ir::Function, Slot)>);
+static QUEUE: std::sync::Mutex<Option<Queue>> = std::sync::Mutex::new(None);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// Attend les compilations demandées : un `fork` les perdrait. Ferme aussi leur thread.
+pub fn settle() {
+    while WAITING.load(Acquire) != 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 thread_local! { static ERROR: RefCell<Option<String>> = const { RefCell::new(None) }; }

@@ -1,0 +1,3 @@
+[build]
+# rust-analyzer détruit ses arbres sur place, et non dans des threads qu'une session créée par `fork` n'aurait pas.
+rustflags = ["--cfg", "no_salsa_async_drops"]

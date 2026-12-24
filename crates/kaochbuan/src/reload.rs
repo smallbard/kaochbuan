@@ -313,8 +313,7 @@ impl<'db> Machine<'db> {
     /// Comme `reload`.
     pub unsafe fn tidy(&self, db: *mut RootDatabase) -> bool {
         let done = self.alone(|| unsafe { salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW); self.cx.refresh(); }).is_some();
-        // Les arbres syntaxiques sont détruits par un autre thread.
-        if done { std::thread::sleep(std::time::Duration::from_millis(100)); unsafe { libc::malloc_trim(0); } }
+        if done { unsafe { libc::malloc_trim(0); } }
         done
     }
     unsafe fn reload_alone(&self, db: *mut RootDatabase, files: &[Edit]) -> Report {
@@ -357,10 +356,11 @@ impl<'db> Machine<'db> {
         }
         self.version.set(self.version.get() + 1);
         self.cx.refresh();
-        // Corps disparus : interroger rust-analyzer à leur sujet le ferait paniquer.
+        // Corps disparus : interroger rust-analyzer à leur sujet le ferait paniquer. Une dépendance ne perd rien, et le
+        // vérifier referait l'arbre de tous ses fichiers.
         let mut modules: HashMap<base_db::Crate, HashSet<ModuleId>> = HashMap::new();
         let mut nodes: HashMap<(HirFileId, span::ErasedFileAstId), bool> = HashMap::new();
-        let mut lost = |p: &Place| !modules.entry(p.krate).or_insert_with(|| crate_def_map(self.cx.db, p.krate).modules().map(|m| m.0).collect()).contains(&p.module) || !p.nodes.iter().rev().all(|n| *nodes.entry(*n).or_insert_with(|| self.node_exists(n.0, n.1)));
+        let mut lost = |p: &Place| self.is_local(p.krate) && (!modules.entry(p.krate).or_insert_with(|| crate_def_map(self.cx.db, p.krate).modules().map(|m| m.0).collect()).contains(&p.module) || !p.nodes.iter().rev().all(|n| *nodes.entry(*n).or_insert_with(|| self.node_exists(n.0, n.1))));
         let mut known = self.known.borrow_mut();
         if known.types.values().any(&mut lost) { r.restart = Some("un type utilisé a disparu".into()); return r; }
         let gone: HashSet<InferBodyId<'db>> = known.bodies.iter().filter(|(_, p)| lost(p)).map(|p| *p.0).collect();
@@ -476,7 +476,7 @@ impl<'db> Machine<'db> {
     /// Passe à un autre projet chargé dans la même base. Seul reste ce qui ne dépend que des crates de `kept`, que les
     /// deux projets voient de la même façon. Aucun programme ne doit tourner.
     pub fn switch(&mut self, project: &std::path::Path, krate: base_db::Crate, kept: &HashSet<base_db::Crate>) {
-        self.libs = crate::libs::Libs::of(project);
+        self.set_libs(Some(project));
         let layouts = std::mem::take(&mut self.cx.layouts);
         self.cx = crate::ty::Cx::new(self.cx.db, crate::ty::Cx::env_empty(krate), false);
         self.cx.layouts = layouts;
@@ -486,10 +486,55 @@ impl<'db> Machine<'db> {
         *self.known.borrow_mut() = Default::default();
         self.tracked.borrow_mut().clear();
         self.bodies.borrow_mut().retain(|k, _| kept.contains(&owner_crate(self, self.owner(k))));
+        self.locations.borrow_mut().retain(|(o, _), _| kept.contains(&owner_crate(self, *o)));
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
+    }
+    /// Reconnaît une fonction d'un processus à l'autre, quels que soient ses paramètres génériques. `None` pour ce que
+    /// le compilateur ajoute, qui suit le reste.
+    fn footprint(&self, i: &Inst<'db>) -> Option<u64> {
+        let db = self.cx.db;
+        let o = match *i { Inst::Fn(f, _) => InferBodyId::from(f), Inst::Closure(c, _) => c.loc(db).owner, _ => return None };
+        let (file, id) = *self.place(o)?.nodes.first()?;
+        let file = file.original_file(db).file_id(db);
+        let path = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).path_for_file(&file)?.to_string();
+        Some(crate::project::digest(format!("{path} {}", id.into_raw()).as_bytes()))
+    }
+    /// Fonctions traduites, donc appelées au moins une fois ou préparées, pour `prepare`.
+    pub fn used(&self) -> Vec<u64> {
+        self.locked(|| {
+            let mut v: Vec<u64> = self.entries.borrow().values().filter(|e| e.code.get().is_some()).filter_map(|e| self.footprint(&e.inst)).collect();
+            v.sort();
+            v.dedup();
+            v
+        })
+    }
+    /// Change de projet pour les bibliothèques C.
+    pub fn set_libs(&mut self, project: Option<&std::path::Path>) { self.libs = project.map(crate::libs::Libs::of).unwrap_or_default(); }
+    /// Traduit d'avance les fonctions de `wanted`, pendant environ `budget`. Vrai quand il ne reste rien.
+    /// N'exécute que des constantes. `tried` : ce qui a déjà été vu, y compris les échecs, qui seront retentés à l'appel.
+    pub fn prepare(&self, main: FunctionId, budget: std::time::Duration, wanted: &HashSet<u64>, tried: &mut HashSet<usize>) -> bool {
+        let end = Instant::now() + budget;
+        self.locked(|| {
+            let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]);
+            if let Some(f) = start {
+                let ret = self.cx.norm(self.cx.open(self.cx.db.callable_item_signature(CallableDefId::FunctionId(main)).instantiate_identity().skip_norm_wip()).output());
+                self.entry(Inst::Fn(main, hir_ty::next_solver::GenericArgs::empty()));
+                self.entry(Inst::Fn(f, hir_ty::next_solver::GenericArgs::new_from_slice(&[ret.into()])));
+            }
+            loop {
+                let todo: Vec<_> = self.entries.borrow().values().copied().filter(|e| e.code.get().is_none() && !tried.contains(&(*e as *const _ as usize))).collect();
+                if todo.is_empty() { return true; }
+                for e in todo {
+                    if Instant::now() > end { return false; }
+                    tried.insert(e as *const _ as usize);
+                    if self.footprint(&e.inst).is_some_and(|t| !wanted.contains(&t)) { continue; }
+                    let _ = self.code(e);
+                }
+            }
+        })
     }
     /// Ajoute ou retire un fichier de la racine de son paquet, sans toucher aux autres racines.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {
