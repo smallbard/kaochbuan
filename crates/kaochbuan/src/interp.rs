@@ -375,10 +375,21 @@ impl<'db> Machine<'db> {
     }
     fn evaluate_alone(&self, i: Inst<'db>) -> Res<*mut u8> {
         let e = self.entry(i);
+        // Une statique a son adresse avant d'être traduite : son corps peut la contenir, ou nommer une autre statique qui la contient.
+        let early = if let Inst::Static(s) = i {
+            let b = self.body(Key::Item(DefWithBodyId::StaticId(s).into()));
+            let l = self.cx.layout(b.as_ref().as_ref().map_err(Clone::clone)?.locals[RET as usize])?;
+            let p = unsafe { std::alloc::alloc_zeroed(layout(l.size.bytes_usize(), (l.align.bytes() as usize).max(16))) };
+            self.constants.borrow_mut().insert(i, p);
+            Some(p)
+        } else { None };
+        let r = self.fill(i, e, early);
+        if r.is_err() && early.is_some() { self.constants.borrow_mut().remove(&i); }
+        r
+    }
+    fn fill(&self, i: Inst<'db>, e: &'db Entry<'db>, early: Option<*mut u8>) -> Res<*mut u8> {
         let c = self.code(e)?;
-        let p = unsafe { std::alloc::alloc_zeroed(layout(c.ret, c.align)) };
-        // Posée avant l'évaluation : une statique peut contenir sa propre adresse.
-        if let Inst::Static(_) = i { self.constants.borrow_mut().insert(i, p); }
+        let p = early.unwrap_or_else(|| unsafe { std::alloc::alloc_zeroed(layout(c.ret, c.align)) });
         let frame = c.keep.then(|| unsafe { std::alloc::alloc_zeroed(layout(c.frame, c.align)) });
         self.exec_in(e, &[], p, frame).map_err(|f| match f { Fault::Panic(m) => format!("panique dans une constante : {m}"), Fault::Error(m) => m, Fault::Exit(_) => "sortie pendant une constante".into() })?;
         if self.live && let Inst::Static(_) = i { self.initial.borrow_mut().push((p, unsafe { std::slice::from_raw_parts(p, c.ret) }.into())); }

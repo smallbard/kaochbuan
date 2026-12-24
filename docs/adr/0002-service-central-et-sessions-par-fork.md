@@ -88,8 +88,11 @@ Mémoire privée d'une session après une exécution, mesurée le 2026-12-24. La
 | projet-backend (`projet-backend --help`), mémoire | 1 720 Mo | 1 712 Mo | 88 à 238 Mo | 235 Mo | 1 150 à 1 190 Mo |
 | projet-backend, prêt puis exécuté | 17 s | | moins de 1 s | 6 s | 8 à 10 s |
 
-Les cinq worktrees réels d'projet-backend occupent 5,7 Go au lieu d'environ 8,6 Go. Cette seconde valeur est estimée à partir
-d'un seul processus mesuré. Avec cinq worktrees proches de `main`, ce serait environ 2,7 Go.
+Le binaire principal, `projet-backend --help`, s'exécute depuis que la VM accepte `async` (ADR 0003) : 58 s sans service et au
+premier lancement avec service, 1 s ensuite. La base occupe alors 2,8 Go, et une session du même worktree 162 Mo.
+
+Les cinq worktrees réels d'projet-backend, mesurés avec `projet-backend`, occupent 5,7 Go au lieu d'environ 8,6 Go. Cette seconde
+valeur est estimée à partir d'un seul processus mesuré. Avec cinq worktrees proches de `main`, ce serait environ 2,7 Go.
 
 Le point d'arrêt prévu est donc passé, nettement pour les worktrees proches, et d'un tiers seulement pour les anciens :
 quand une dépendance commune y change d'options, rust-analyzer revérifie tout ce qui en découle.
@@ -105,12 +108,12 @@ Ce que ces mesures ont appris :
 
 ## Limites connues
 
-- Le `main` asynchrone d'projet-backend ne s'exécute pas encore, avec ou sans service : les mesures portent sur `projet-backend`.
-- `--natif` n'est pas accepté avec `--service`.
+- `--natif` et `--eco` ne sont pas acceptés avec `--service`.
 - Le programme n'a pas de terminal de contrôle : il lit et écrit bien le terminal, mais ne peut pas ouvrir `/dev/tty`.
 - Un worktree partage les sorties des scripts de construction de la base si leurs entrées sont identiques. Un script qui
   lit autre chose, comme le numéro du commit, donnera la valeur de la base.
-- Une modification faite dans les deux premières secondes d'un programme peut demander 190 ms.
+- Le premier rechargement d'un programme lancé sans service demande environ 200 ms s'il vient avant le premier ménage,
+  au moins 5 s après le lancement. Les suivants prennent de 20 à 40 ms sur ripgrep.
 
 ## Points d'attention
 
