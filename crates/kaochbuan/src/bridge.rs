@@ -428,7 +428,7 @@ impl<'db> Bridge<'db> {
         sizes.extend([1, 16]);
         let Some(resume) = crate::find::function(m.cx.db, base_db::LangCrateOrigin::Std, &["panic", "resume_unwind"]) else { return };
         let ops = vec![
-            Op::Native { f: std::rc::Rc::new(call), args: args.into(), sizes: sizes.into(), d: slot(0), ret },
+            Op::Native { f: std::rc::Rc::new(call), args: args.into(), sizes: sizes.into(), d: slot(0), ret, direct: None },
             Op::Switch { a: Val::P(slot(state)), t: Num { kind: Kind::U, size: 1 }, cases: [(0, 2), (1, 3)].into(), other: 4 },
             Op::Return,
             // Un panic natif est nouveau pour le programme ; l'autre, déjà compté, poursuit son chemin.

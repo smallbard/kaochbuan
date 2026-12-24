@@ -10,7 +10,7 @@ use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock, atomic::{A
 use cranelift_codegen::{Context, control::ControlPlane, ir::{self, AbiParam, InstBuilder, MemFlagsData, Type, Value, condcodes::{FloatCC, IntCC}, types::*}, isa::{CallConv, OwnedTargetIsa}, settings::{self, Configurable}};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 
-use crate::{sync::{Rec, Thread}, code::*, il::{Bin, Un}, interp::pure, opt::{A, Ir, accesses, at, base_reads, is_end, lp_of, targets}};
+use crate::{sync::{Rec, Thread}, code::*, il::{Bin, Un}, interp::pure, intrinsics::Direct, opt::{A, Ir, accesses, at, base_reads, is_end, lp_of, targets}};
 
 /// Adresse du code une fois prêt ; 0 en attente, 1 si la compilation a échoué.
 pub type Slot = Arc<AtomicUsize>;
@@ -696,6 +696,11 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
                     let bad = blocks[*fail as usize];
                     if *expected { g.b.ins().brif(x, ok, &[], bad, &[]); } else { g.b.ins().brif(x, bad, &[], ok, &[]); }
                     g.b.switch_to_block(ok);
+                }
+                Op::Native { direct: Some(Direct::Nop), .. } => {}
+                Op::Native { direct: Some(Direct::Call(f, ret)), args, sizes, d, .. } if sizes.iter().all(|n| *n == 8) => {
+                    let args: Vec<Value> = args.iter().map(|a| g.val(a, 8)).collect();
+                    if let Some(r) = g.call(*f, &args, ret.then_some(I64)) { g.write(d, 8, r); }
                 }
                 Op::Native { .. } => {
                     let failed = g.helped(op, native_op as *const () as usize, Some(I8)).unwrap();

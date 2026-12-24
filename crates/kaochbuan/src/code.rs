@@ -93,7 +93,8 @@ pub enum Op<'db> {
         seen: std::rc::Rc<Shared<Option<&'db Entry<'db>>>> },
     CallDyn(Box<Dyn<'db>>),
     DropAt { e: Option<&'db Entry<'db>>, p: Lp, next: u32, unwind: u32 },
-    Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize },
+    Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, /// Pour le code machine, qui évite alors `f`.
+        direct: Option<intrinsics::Direct> },
     Catch { args: Box<[Val]>, d: Lp, next: u32 },
     Raise { a: Val, unwind: u32 },
     Return, Resume, Unreachable,
@@ -446,7 +447,7 @@ impl<'db> Gen<'_, 'db> {
             let l = self.cx.layout(self.cx.deref_ty(dt)?)?;
             let l = std::alloc::Layout::from_size_align(l.size.bytes_usize().max(1), l.align.bytes() as usize).map_err(|e| e.to_string())?;
             let m = crate::interp::Handle::new(self.m);
-            self.ops.push(Op::Native { f: std::rc::Rc::new(move |_, d| unsafe { *(d as *mut *mut u8) = m.get().local(p, l); Ok(()) }), args: [].into(), sizes: [].into(), d, ret: 8 });
+            self.ops.push(Op::Native { f: std::rc::Rc::new(move |_, d| unsafe { *(d as *mut *mut u8) = m.get().local(p, l); Ok(()) }), args: [].into(), sizes: [].into(), d, ret: 8, direct: None });
             return Ok(());
         }
         let op = match &s.rv {
@@ -636,7 +637,7 @@ impl<'db> Gen<'_, 'db> {
                             "caller_location" => {
                                 let m = crate::interp::Handle::new(self.m);
                                 let f: NativeFn = std::rc::Rc::new(move |a, d| m.get().fill_location(a[0], d));
-                                self.ops.push(Op::Native { f, args: [self.location(*at)].into(), sizes: [8].into(), d, ret });
+                                self.ops.push(Op::Native { f, args: [self.location(*at)].into(), sizes: [8].into(), d, ret, direct: None });
                                 self.ops.push(Op::Jump(next));
                                 return Ok(());
                             }
@@ -650,13 +651,13 @@ impl<'db> Gen<'_, 'db> {
                         }
                         if let Some(ops) = intrinsics::simple(self.m, &n, ga, &args, &tys, &d, dt)? { self.ops.extend(ops); self.ops.push(Op::Jump(next)); return Ok(()); }
                         match intrinsics::native(self.m, &n, ga, &tys, dt)? {
-                            Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret }); Op::Jump(next) }
+                            Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(&n) }); Op::Jump(next) }
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
                             None => {
                                 let target = self.symbol(f)?;
                                 let s = crate::ffi::Sig::new(self.cx, &tys, dt, false)?;
                                 let m = crate::interp::Handle::new(self.m);
-                                self.ops.push(Op::Native { f: std::rc::Rc::new(move |a, d| unsafe { s.call(m, target, a, d) }), args, sizes, d, ret });
+                                self.ops.push(Op::Native { f: std::rc::Rc::new(move |a, d| unsafe { s.call(m, target, a, d) }), args, sizes, d, ret, direct: None });
                                 Op::Jump(next)
                             }
                         }

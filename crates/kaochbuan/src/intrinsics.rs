@@ -9,6 +9,29 @@ use crate::{Res, code::{Kind, Lp, Op, Step, Val, discriminants, num, tag_of}, il
 /// Reçoit l'adresse de chaque argument et celle du résultat.
 pub type NativeFn = std::rc::Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
 
+/// Fonction que le code machine appelle sans intermédiaire : chaque argument tient dans un registre de 8 octets,
+/// et elle n'échoue pas.
+#[derive(Clone, Copy)]
+pub enum Direct { Nop, /// Adresse, et si elle rend une valeur.
+    Call(usize, bool) }
+
+/// Fonctions de l'allocateur. La taille et l'alignement sont valides : la bibliothèque standard s'en est assurée.
+pub fn direct(name: &str) -> Option<Direct> {
+    use std::alloc::Layout;
+    unsafe extern "C" fn alloc(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(n, a)) } }
+    unsafe extern "C" fn zeroed(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(n, a)) } }
+    unsafe extern "C" fn dealloc(p: *mut u8, n: usize, a: usize) { unsafe { std::alloc::dealloc(p, Layout::from_size_align_unchecked(n, a)) } }
+    unsafe extern "C" fn realloc(p: *mut u8, n: usize, a: usize, new: usize) -> *mut u8 { unsafe { std::alloc::realloc(p, Layout::from_size_align_unchecked(n, a), new) } }
+    Some(match name {
+        "__rust_alloc" => Direct::Call(alloc as *const () as usize, true),
+        "__rust_alloc_zeroed" => Direct::Call(zeroed as *const () as usize, true),
+        "__rust_dealloc" => Direct::Call(dealloc as *const () as usize, false),
+        "__rust_realloc" => Direct::Call(realloc as *const () as usize, true),
+        "__rust_no_alloc_shim_is_unstable_v2" => Direct::Nop,
+        _ => return None,
+    })
+}
+
 /// `None` : pas d'implémentation ici, le corps de secours de la bibliothèque sert.
 pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<NativeFn>> {
     let cx = &m.cx;
