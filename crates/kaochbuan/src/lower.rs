@@ -8,7 +8,7 @@ use hir_def::{
     AdtId, CallableDefId, ExpressionStoreOwnerId, HasModule, VariantId,
     expr_store::{Body as HirBody, ExpressionStore},
     hir::{
-        ArithOp, Array, BinaryOp, BindingAnnotation, BindingId, Expr, ExprId, LabelId, Literal, Pat, PatId, RecordSpread, Statement, UnaryOp,
+        ArithOp, Array, AsmOperand, BinaryOp, BindingAnnotation, BindingId, Expr, ExprId, LabelId, Literal, Pat, PatId, RecordSpread, Statement, UnaryOp,
     },
     item_tree::FieldsShape,
     resolver::{HasResolver, Resolver, ValueNs},
@@ -567,7 +567,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let fty = self.ty_adj(*callee);
                 match fty.kind() {
                     TyKind::FnDef(def, ga) => {
-                        let ops = args.iter().map(|a| self.operand(*a)).collect::<Res<Vec<_>>>()?;
+                        // `_mm_slli_si128(a, 2)` : le 2 est un paramètre générique, déjà dans `ga`.
+                        let sig = if let CallableDefId::FunctionId(f) = def.0 { Some((f, hir_def::signatures::FunctionSignature::of(self.cx.db, f))) } else { None };
+                        let consts = sig.filter(|(_, s)| args.len() > s.params.len() && !s.is_varargs()).and_then(|(f, s)| s.legacy_const_generics_indices(self.cx.db, f)).unwrap_or_default();
+                        let ops = args.iter().enumerate().filter(|(i, _)| !consts.contains(&(*i as u32))).map(|(_, a)| self.operand(*a)).collect::<Res<Vec<_>>>()?;
                         match def.0 {
                             CallableDefId::FunctionId(f) => self.call(Callee::Fn(f, ga), ops, dest)?,
                             CallableDefId::StructId(s) => self.set(d, Rvalue::Aggregate(Some(s.into()), ops)),
@@ -680,6 +683,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let o = self.take(&p);
                 self.set(d, Rvalue::Use(o));
             }
+            // Barrière d'optimisation : un texte sans instruction ne change que ce que rustc suppose.
+            Expr::InlineAsm(a) if self.empty_asm(e) && a.operands.iter().all(|(_, o)| matches!(o, AsmOperand::In { .. } | AsmOperand::InOut { .. })) => {
+                for (_, o) in &a.operands { if let AsmOperand::In { expr, .. } = o { self.to_temp(*expr, self.adj(*expr))?; } }
+            }
             other => bail!("expression non prise en charge : {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
         Ok(())
@@ -701,6 +708,15 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "étiquette inconnue".into())
     }
 
+    /// `asm!` dont le texte est vide ou en commentaire.
+    fn empty_asm(&self, e: ExprId) -> bool {
+        let text = || {
+            let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
+            let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
+            asm.template().map(|t| match t { ast::Expr::Literal(l) => match l.kind() { ast::LiteralKind::String(s) => Some(s.value().ok()?.into_owned()), _ => None }, _ => None }).collect::<Option<Vec<_>>>()
+        };
+        text().is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
+    }
     /// Texte de l'appel de macro non résolu à l'origine d'une expression manquante.
     fn missing_macro(&self, e: ExprId) -> Option<String> {
         let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;

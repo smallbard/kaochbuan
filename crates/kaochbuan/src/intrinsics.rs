@@ -243,6 +243,12 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "__rust_realloc" => Rc::new(|a, d| unsafe { us_w(d, std::alloc::realloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?, us!(a[3])) as usize); Ok(()) }),
         // Aucune extension du processeur annoncée : les crates gardent leur version de base (SSE2).
         "__cpuid" | "__cpuid_count" | "_xgetbv" => { let n = cx.size(ret)?; Rc::new(move |_, d| unsafe { std::ptr::write_bytes(d, 0, n); Ok(()) }) }
+        // Somme des écarts, sur chaque moitié (`_mm_sad_epu8`).
+        "llvm.x86.sse2.psad.bw" => Rc::new(|a, d| unsafe {
+            let sum = |h: usize| (h..h + 8).map(|i| (*a[0].add(i)).abs_diff(*a[1].add(i)) as u64).sum::<u64>();
+            let r = [sum(0), sum(8)];
+            std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, d, 16); Ok(())
+        }),
         // L'interpréteur a besoin de plus de pile que le programme n'en demande.
         "pthread_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe { *(d as *mut i32) = crate::sync::create(h, a); Ok(()) }) }
         "pthread_key_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe {

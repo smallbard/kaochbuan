@@ -9,7 +9,7 @@ use hir_ty::{InferBodyId, db::HirDatabase, mir::{MirEvalError, interpret_mir}};
 
 use kaochbuan::{Fault, Machine};
 
-use crate::ra_bench::{functions, load};
+use crate::ra_bench::{Front, functions, load};
 
 pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
     let filter = rest.iter().find(|a| !a.starts_with("--")).map_or("", |s| s);
@@ -21,7 +21,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
     let native = String::from_utf8(out.stdout)?;
     let native: Vec<(&str, &str)> = native.lines().map(|l| l.split_once(' ').context("ligne")).collect::<Result<_, _>>()?;
 
-    let (db, _vfs, _pm) = load(project)?;
+    let Front { db, .. } = load(project)?;
     let mut verdicts: HashMap<&str, usize> = HashMap::new();
     let mut compiled = 0;
     hir::attach_db(&db, || -> anyhow::Result<()> {

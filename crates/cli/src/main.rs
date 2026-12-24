@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use hir::{Crate, DefWithBody, ModuleDef};
 use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
-use kaochbuan::{Fault, Machine, project::load, reload::{Edit, Report, syntax_error}};
+use kaochbuan::{Fault, Machine, included, project::{Front, load}, reload::{Edit, Report, syntax_error}};
 
 pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
 
@@ -67,11 +67,10 @@ fn main() -> anyhow::Result<()> {
 
 fn run(o: Options) -> anyhow::Result<i32> {
     let t = Instant::now();
-    let (db, vfs, macros) = load(&o.project)?;
+    let Front { db, vfs, .. } = load(&o.project)?;
     if !o.quiet { eprintln!("[kaochbuan] projet chargé en {:.1?}", t.elapsed()); }
     // La base vit autant que le processus, et ne change que par `Machine::reload`.
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));
-    std::mem::forget(macros);
     let shared: &'static RootDatabase = unsafe { &*db };
     let (main, krate, name) = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()))?;
     let args = std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<Vec<_>, _>>()?;
@@ -106,9 +105,9 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
         let (vm, state) = (&vm, &state);
         std::thread::Builder::new().name("rechargement".into()).stack_size(1 << 30).spawn_scoped(s, move || { let mut todo = BTreeSet::new(); loop {
             let is = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
-            let (paths, seen) = sources.next(|p| ours(p) && !(p.is_dir() && watch::skipped(p)) && (is_c(p) || is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
+            let (paths, seen) = sources.next(|p| ours(p) && !(p.is_dir() && watch::skipped(p)) && (is_c(p) || included(p) || is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
             // Cargo refera la bibliothèque au prochain chargement ; celle qui est chargée ne se remplace pas.
-            if let Some(p) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p) || is_c(p) && vm.vm().uses_c()) { restart(&format!("{} a changé", p.display())); }
+            if let Some(p) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p) || is_c(p) && vm.vm().uses_c() || included(p)) { restart(&format!("{} a changé", p.display())); }
             for p in paths {
                 // Un dossier créé, déplacé ou supprimé ne signale pas toujours ses fichiers.
                 if p.is_dir() { sources_in(&p, &mut |f| if ours(&f) && !known.contains_key(&f) { todo.insert(f); }); }
@@ -162,6 +161,12 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
             st.0 += 1;
             state.1.notify_all();
         } })?;
+        // Une fois le programme lancé, le chargement laisse beaucoup de mémoire inutile : un tiers sur ripgrep.
+        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || {
+            std::thread::sleep(Duration::from_secs(5));
+            // Le second passage prend ce que le premier a rendu inutile.
+            for _ in 0..2 { while !unsafe { vm.vm().tidy(vm.1) } { std::thread::sleep(Duration::from_millis(100)); } }
+        })?;
         // Chaque exécution a son thread : ses `thread_local!` repartent de zéro.
         for turn in 0.. {
             let start = Instant::now();

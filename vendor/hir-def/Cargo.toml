@@ -1,0 +1,47 @@
+# Copie de `crates/hir-def` de rust-analyzer 2026-12-21, sans les tests. Voir ../README.md.
+[package]
+name = "hir-def"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+arrayvec = { version = "0.7.6" }
+bitflags = { version = "2.9.1" }
+cov-mark = { version = "2.0.0" }
+drop_bomb = { version = "0.1.5" }
+either = { version = "1.15.0" }
+fst = { version = "0.4.7", default-features = false }
+indexmap = { version = "2.9.0", features = ["serde"] }
+itertools = { version = "0.15.0" }
+la-arena = { version = "0.3.1" }
+rustc-hash = { version = "2.1.1" }
+tracing = { version = "0.1.41", default-features = false, features = ["std", "attributes"] }
+smallvec = { version = "1.15.1", features = ["const_new", "union", "const_generics"] }
+triomphe = { version = "0.1.14", default-features = false, features = ["std"] }
+rustc_apfloat = { version = "0.2.3" }
+salsa = { version = "0.28.6", default-features = false, features = ["rayon", "salsa_unstable", "macros", "inventory", "triomphe"] }
+ra-ap-rustc_parse_format = { version = "0.180", default-features = false }
+ra-ap-rustc_abi = { version = "0.170.1", default-features = false }
+ra-ap-rustc_type_ir = { version = "0.170.1", default-features = false }
+stdx = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+intern = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-expand = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+cfg = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21", features = ["tt", "syntax"] }
+tt = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+thin-vec = { version = "0.2.16", features = ["const_new"] }
+syntax-bridge = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+
+[features]
+in-rust-tree = ["hir-expand/in-rust-tree"]
+
+[lints.rust]
+unexpected_cfgs = "allow"

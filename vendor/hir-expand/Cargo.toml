@@ -1,0 +1,38 @@
+# Copie de `crates/hir-expand` de rust-analyzer 2026-12-21. Voir ../README.md.
+[package]
+name = "hir-expand"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+cov-mark = { version = "2.0.0" }
+tracing = { version = "0.1.41", default-features = false, features = ["std"] }
+either = { version = "1.15.0" }
+rustc-hash = { version = "2.1.1" }
+itertools = { version = "0.15.0" }
+smallvec = { version = "1.15.1", features = ["const_new", "union", "const_generics"] }
+triomphe = { version = "0.1.14", default-features = false, features = ["std"] }
+salsa = { version = "0.28.6", default-features = false, features = ["rayon", "salsa_unstable", "macros", "inventory", "triomphe"] }
+thin-vec = { version = "0.2.16", features = ["const_new"] }
+stdx = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+intern = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+cfg = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21", features = ["tt", "syntax"] }
+syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+tt = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+mbe = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+parser = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+syntax-bridge = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+
+[features]
+in-rust-tree = ["syntax/in-rust-tree"]
+
+[lints.rust]
+unexpected_cfgs = "allow"

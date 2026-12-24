@@ -274,7 +274,7 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
     let sig = FunctionSignature::of(cx.db, f);
     if FunctionSignature::is_intrinsic(cx.db, f) || matches!(container, ItemContainerId::ExternBlockId(_)) || !sig.has_body() { return Ok(To::Native(f, ga)); }
     // Fonctions créées par `syscall!`, ou qui utilisent `dlsym!` : rust-analyzer perd les macros imbriquées.
-    if is_core() && (fname == "min_stack_size" || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
+    if is_core() && (matches!(fname.as_str(), "min_stack_size" | "__cpuid" | "__cpuid_count" | "_xgetbv") || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
     Ok(To::Inst(Inst::Fn(f, ga)))
 }
 
@@ -674,6 +674,12 @@ impl<'db> Gen<'_, 'db> {
                         match intrinsics::native(self.m, &n, ga, &tys, dt)? {
                             Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(self.cx, &n, ga)? }); Op::Jump(next) }
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
+                            // Instruction du processeur : seul son `link_name` la désigne.
+                            None if let name = crate::find::symbol(self.cx.db, f, &n) && name.starts_with("llvm.") => {
+                                let Some(f) = intrinsics::native(self.m, &name, ga, &tys, dt)? else { bail!("instruction {name} non prise en charge") };
+                                self.ops.push(Op::Native { f, args, sizes, d, ret, direct: None });
+                                Op::Jump(next)
+                            }
                             None => {
                                 let target = self.symbol(f)?;
                                 let s = crate::ffi::Sig::new(self.cx, &tys, dt, false)?;

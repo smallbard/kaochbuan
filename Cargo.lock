@@ -547,7 +547,6 @@ dependencies = [
 [[package]]
 name = "hir-def"
 version = "0.0.0"
-source = "git+https://github.com/rust-lang/rust-analyzer?tag=2026-12-21#93f48034d8e96a3428438ad77da548025550bf84"
 dependencies = [
  "arrayvec",
  "base-db",
@@ -582,7 +581,6 @@ dependencies = [
 [[package]]
 name = "hir-expand"
 version = "0.0.0"
-source = "git+https://github.com/rust-lang/rust-analyzer?tag=2026-12-21#93f48034d8e96a3428438ad77da548025550bf84"
 dependencies = [
  "base-db",
  "cfg",
@@ -640,7 +638,6 @@ dependencies = [
 [[package]]
 name = "hir-ty"
 version = "0.0.0"
-source = "git+https://github.com/rust-lang/rust-analyzer?tag=2026-12-21#93f48034d8e96a3428438ad77da548025550bf84"
 dependencies = [
  "arrayvec",
  "base-db",
@@ -810,6 +807,7 @@ dependencies = [
  "la-arena",
  "libc",
  "load-cargo",
+ "proc-macro-api",
  "project-model",
  "ra-ap-rustc_abi",
  "ra-ap-rustc_index",

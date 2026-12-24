@@ -1,4 +1,4 @@
-# ADR 0002 : `async` devient une machine à états dans l'IL
+# ADR 0003 : `async` devient une machine à états dans l'IL
 
 - **Statut :** proposé
 - **Date :** 2026-12-24

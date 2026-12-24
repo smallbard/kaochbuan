@@ -1,5 +1,5 @@
 //! Corps `async` : l'IL d'un corps qui contient des `yield` devient deux fonctions ordinaires, `poll` et la
-//! destruction du futur (ADR 0002).
+//! destruction du futur (ADR 0003).
 //!
 //! Un futur contient son état, ses captures, et les registres qui survivent à une suspension. Les accès à ces
 //! registres visent directement le futur, jamais une copie : leur adresse est stable une fois le futur épinglé.
