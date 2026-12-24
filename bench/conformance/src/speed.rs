@@ -47,5 +47,23 @@ pub fn dynamic() -> u64 {
 /// Découpage et lecture de texte.
 pub fn text() -> u64 { let mut s = 0; for _ in 0..50 { s += bb("12,7,340,5,88,1234,9").split(',').map(|x| x.parse::<u64>().unwrap()).sum::<u64>(); } s }
 
+/// Une boîte par tour, libérée aussitôt.
+pub fn alloc_box() -> u64 { let (n, mut i, mut s) = (bb(20_000u64), 0, 0u64); while i < n { let b = bb(Box::new(i)); s ^= *b; i += 1; } s }
+/// Arbre de boîtes construit, parcouru puis détruit.
+pub fn alloc_tree() -> u64 {
+    struct Node { l: Option<Box<Node>>, r: Option<Box<Node>>, v: u64 }
+    fn tree(d: u64) -> Option<Box<Node>> { if d == 0 { None } else { Some(Box::new(Node { l: tree(d - 1), r: tree(d - 1), v: d })) } }
+    fn total(n: &Option<Box<Node>>) -> u64 { match n { None => 0, Some(n) => n.v + total(&n.l) + total(&n.r) } }
+    total(&tree(bb(13)))
+}
+/// Chaînes courtes, libérées aussitôt.
+pub fn alloc_text() -> u64 { let (n, mut i, mut s) = (bb(3_000u64), 0, 0u64); while i < n { let t = i.to_string(); s += t.len() as u64; i += 1; } s }
+/// Petits vecteurs gardés, puis libérés ensemble.
+pub fn alloc_vecs() -> u64 {
+    let (n, mut i, mut v) = (bb(5_000u64), 0, Vec::new());
+    while i < n { let mut w = Vec::with_capacity(4); w.push(i); v.push(w); i += 1; }
+    v.iter().map(|w: &Vec<u64>| w[0]).sum()
+}
+
 macro_rules! all { ($($n:ident)*) => { pub const ALL: &[(&str, fn() -> u64)] = &[$((stringify!($n), $n)),*]; } }
-all! { arith calls range iterators sieve matrix vec sort dynamic text }
+all! { arith calls range iterators sieve matrix vec sort dynamic text alloc_box alloc_tree alloc_text alloc_vecs }
