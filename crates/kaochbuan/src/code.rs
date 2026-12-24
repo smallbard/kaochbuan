@@ -668,11 +668,7 @@ impl<'db> Gen<'_, 'db> {
         self.ops.push(op);
         Ok(())
     }
-    fn symbol(&self, f: FunctionId) -> Res<usize> {
-        let n = FunctionSignature::of(self.cx.db, f).name.as_str().to_owned();
-        let s = crate::find::symbol(self.cx.db, f, &n);
-        crate::ffi::symbol(&s).ok_or_else(|| format!("fonction native {s} introuvable"))
-    }
+    fn symbol(&self, f: FunctionId) -> Res<usize> { self.m.extern_fn(f) }
     /// Position donnée à un appel : celle de notre appelant si nous sommes `#[track_caller]`.
     fn location(&self, at: At) -> Val {
         match (self.caller, self.owner, at) {

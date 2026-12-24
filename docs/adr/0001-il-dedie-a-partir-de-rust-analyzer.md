@@ -133,6 +133,21 @@ l'alignement de chaque type avec les siens et refuse les fonctions qui diffèren
 - **Restent interprétés :** les génériques instanciés avec un type ou une closure du workspace, et les fonctions
   dont un type permet d'atteindre un `dyn` ou un pointeur de fonction.
 
+### Code C du projet
+
+Cargo compile le C des dépendances en lançant leurs `build.rs`, ce qui a lieu de toute façon au chargement. Au
+premier symbole absent du processus, la VM demande à Cargo quelles bibliothèques lier, les réunit en un objet partagé
+dans `target/kaochbuan/c` et le charge. Les `#[link(name = …)]` sont suivis de la même façon. Un programme sans C ne
+paie rien ; les autres, environ 65 ms par lancement.
+
+- **Symboles cachés :** beaucoup d'archives cachent leurs symboles aux autres objets. La VM les lit dans la table
+  complète de l'objet réuni, sans les confondre avec les fonctions `static` du C.
+- **`--natif` :** une fonction qui appelle directement ce C reste interprétée, car le pont en lierait une deuxième copie.
+- **Modification :** un fichier C ou un `build.rs` modifié redémarre le programme.
+
+Essayé avec SQLite (`rusqlite`), zlib, `pcre2` et son JIT, `libgit2`, `stacker` et `ring` : même sortie qu'en natif sur de
+petits programmes. Dans `ring`, AES échoue, car rust-analyzer n'y trouve pas le type d'un appel.
+
 ### Rechargement
 
 Les appels passent par la table des fonctions. Les entrées modifiées changent ensemble ; les frames actives
@@ -153,7 +168,7 @@ retraduit à la demande. Les fonctions du workspace ne sont jamais intégrées c
 | Erreur de syntaxe | La version précédente continue, l'erreur est affichée |
 | Fonction supprimée ou renommée | Retirée ; l'ancien code qui l'appelle encore garde l'ancienne version |
 | Fichier ajouté, supprimé ou renommé | Pris en compte si un `mod` y mène, ignoré sinon |
-| `Cargo.toml`, dépendance native | Redémarrage |
+| `Cargo.toml`, `build.rs`, fichier C, dépendance native | Redémarrage |
 
 ## Alternatives écartées
 
@@ -270,6 +285,8 @@ Limites connues :
   thread, si celui-ci appelle cette même fonction à cet instant. Cas non rencontré.
 - Un panic qui traverse une fonction `extern "C"` devient une erreur, et les gestionnaires de signaux ne sont pas
   pris en charge.
+- `#[global_allocator]` est ignoré : la VM garde son allocateur.
+- Les options de lien des `build.rs` (`rustc-link-arg`) sont ignorées, et le C demande une commande `cc`.
 - `#[target_feature]` : les processeurs sont vus comme limités à SSE2.
 
 ### Vitesse d'exécution

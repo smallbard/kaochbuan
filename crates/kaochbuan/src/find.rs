@@ -1,8 +1,11 @@
 //! Recherche d'éléments précis de la bibliothèque standard, et lecture d'attributs dans la syntaxe.
+use std::ops::ControlFlow;
+
 use base_db::{Crate, CrateOrigin, LangCrateOrigin, all_crates};
-use hir_def::{AdtId, FunctionId, HasModule, Lookup, ModuleDefId, StaticId, nameres::crate_def_map, src::HasSource};
+use hir_def::{AdtId, FunctionId, HasModule, Lookup, ModuleDefId, ModuleId, StaticId, nameres::{MacroSubNs, crate_def_map}, resolver::HasResolver, src::HasSource};
+use hir_expand::{AstId, ExpandTo, HirFileId, InFile, mod_path::ModPath};
 use hir_ty::{db::HirDatabase, method_resolution::InherentImpls, next_solver::SimplifiedType};
-use syntax::{AstNode, ast::HasAttrs};
+use syntax::{AstNode, ast::{self, HasAttrs}};
 
 use crate::ty::name;
 
@@ -37,7 +40,7 @@ pub fn inherent(db: &dyn HirDatabase, adt: AdtId, method: &str) -> Option<Functi
 /// Attributs actifs, `cfg_attr` compris.
 fn attrs(db: &dyn HirDatabase, k: Crate, n: &impl HasAttrs) -> Vec<String> {
     let mut v = vec![];
-    hir_expand::attrs::expand_cfg_attr(n.attrs(), || k.cfg_options(db), |m, _| { v.push(m.syntax().text().to_string()); std::ops::ControlFlow::<()>::Continue(()) });
+    hir_expand::attrs::expand_cfg_attr(n.attrs(), || k.cfg_options(db), |m, _| { v.push(m.syntax().text().to_string()); ControlFlow::<()>::Continue(()) });
     v
 }
 fn has(v: &[String], attr: &str) -> bool { v.iter().any(|a| a.split(|c: char| !(c.is_alphanumeric() || c == '_')).next() == Some(attr)) }
@@ -46,13 +49,51 @@ fn value(v: &[String], attr: &str) -> Option<String> {
 }
 pub fn is_track_caller(db: &dyn HirDatabase, f: FunctionId) -> bool { has(&attrs(db, f.krate(db), &f.lookup(db).source(db).value), "track_caller") }
 /// Nom du symbole d'une fonction externe.
-pub fn symbol(db: &dyn HirDatabase, f: FunctionId, plain: &str) -> String { value(&attrs(db, f.krate(db), &f.lookup(db).source(db).value), "link_name").unwrap_or_else(|| plain.to_owned()) }
+pub fn symbol(db: &dyn HirDatabase, f: FunctionId, plain: &str) -> String { link_name(db, f.module(db), f.lookup(db).source(db)).unwrap_or_else(|| plain.to_owned()) }
+/// Valeur de `#[link_name = …]`, qui peut être calculée par des macros du programme.
+fn link_name(db: &dyn HirDatabase, m: ModuleId, src: InFile<impl HasAttrs>) -> Option<String> {
+    let e = hir_expand::attrs::expand_cfg_attr(src.value.attrs(), || m.krate(db).cfg_options(db), |a, _| match a {
+        ast::Meta::KeyValueMeta(a) if a.path().is_some_and(|p| p.syntax().text() == "link_name") => ControlFlow::Break(a.expr()),
+        _ => ControlFlow::Continue(()),
+    })??;
+    text(db, m, src.file_id, e)
+}
+/// Texte que donne une expression d'attribut, macros développées : même procédé que rust-analyzer pour `#[doc]`.
+fn text(db: &dyn HirDatabase, m: ModuleId, file: HirFileId, e: ast::Expr) -> Option<String> {
+    let call = match e {
+        ast::Expr::ParenExpr(e) => return text(db, m, file, e.expr()?),
+        ast::Expr::Literal(l) => return match l.kind() { ast::LiteralKind::String(s) => s.value().ok().map(Into::into), _ => None },
+        ast::Expr::MacroExpr(e) => e.macro_call()?,
+        _ => return None,
+    };
+    let (spans, resolver) = (file.span_map(db), m.resolver(db));
+    let (limit, depth) = (resolver.top_level_def_map().recursion_limit(), file.macro_expansion_depth(db));
+    if depth >= limit { return None; }
+    let path = ModPath::from_src(db, call.path()?, &mut |r| spans.span_for_range(r).ctx)?;
+    let id = AstId::new(file, file.ast_id_map(db).ast_id(&call));
+    let at = spans.span_for_range(call.syntax().text_range()).ctx;
+    let find = |p: &ModPath| resolver.resolve_path_as_macro_def(db, p, Some(MacroSubNs::Bang));
+    let made = hir_def::macro_call_as_call_id(db, id, &path, at, ExpandTo::Expr, m.krate(db), depth + 1, limit, find, &mut |_, _| ()).ok()?.value?;
+    let e = made.parse_macro_expansion(db).value.0.clone().cast::<ast::Expr>()?.tree();
+    text(db, m, made.into(), e)
+}
+
+/// Bibliothèques nommées par les `#[link]` du bloc `extern` qui déclare un élément.
+pub fn links(db: &dyn HirDatabase, c: hir_def::ItemContainerId, k: Crate) -> Vec<crate::libs::Lib> {
+    let hir_def::ItemContainerId::ExternBlockId(b) = c else { return vec![] };
+    attrs(db, k, &b.lookup(db).source(db).value).iter().filter_map(|a| {
+        let list = a.strip_prefix("link")?.trim().strip_prefix('(')?.strip_suffix(')')?;
+        let get = |key: &str| list.split(',').find_map(|p| { let (n, v) = p.split_once('=')?; (n.trim() == key).then(|| v.trim().trim_matches('"').to_owned()) });
+        Some(crate::libs::Lib { name: get("name")?, fixed: get("kind").is_some_and(|k| k == "static"), verbatim: list.contains("+verbatim") })
+    }).collect()
+}
 
 pub struct StaticInfo { pub thread_local: bool, pub symbol: String, pub weak: bool }
 pub fn static_info(db: &dyn HirDatabase, s: StaticId) -> StaticInfo {
-    let v = attrs(db, s.krate(db), &s.lookup(db).source(db).value);
+    let src = s.lookup(db).source(db);
+    let v = attrs(db, s.krate(db), &src.value);
     let plain = hir_def::signatures::StaticSignature::of(db, s).name.as_str().to_owned();
-    StaticInfo { thread_local: has(&v, "thread_local"), weak: value(&v, "linkage").is_some_and(|l| l.contains("weak")), symbol: value(&v, "link_name").unwrap_or(plain) }
+    StaticInfo { thread_local: has(&v, "thread_local"), weak: value(&v, "linkage").is_some_and(|l| l.contains("weak")), symbol: link_name(db, s.module(db), src).unwrap_or(plain) }
 }
 /// Variante marquée `#[default]`.
 pub fn default_variant(db: &dyn HirDatabase, e: hir_def::EnumId) -> Option<u32> {

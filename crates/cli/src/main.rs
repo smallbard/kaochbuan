@@ -76,7 +76,7 @@ fn run(o: Options) -> anyhow::Result<i32> {
     let (main, krate, name) = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()))?;
     let args = std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<Vec<_>, _>>()?;
     let bin = args[0].to_str()?.to_owned();
-    let vm = Machine::new(shared, krate.into()).with_natives(&o.project, &bin, &o.natives).map_err(anyhow::Error::msg)?;
+    let vm = Machine::new(shared, krate.into()).with_libs(&o.project).with_natives(&o.project, &bin, &o.natives).map_err(anyhow::Error::msg)?;
     if !o.watch {
         return match vm.main(main, &args) { Ok(code) => Ok(code), Err(e) => bail!("{e:?}") };
     }
@@ -94,7 +94,7 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
     let ours = |p: &Path| p.strip_prefix(&o.project).is_ok_and(|p| !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git"))));
     let mut known: HashMap<PathBuf, vfs::FileId> = vfs.iter().filter_map(|(f, p)| Some((PathBuf::from(p.as_path()?.to_string()), f))).filter(|(p, _)| ours(p)).collect();
     let mut dirs: Vec<PathBuf> = known.keys().filter_map(|p| p.parent().map(Path::to_owned)).collect();
-    dirs.push(o.project.clone());
+    dirs.extend(std::fs::read_dir(&o.project)?.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !watch::skipped(p)));
     dirs.sort();
     // Un dossier est surveillé avec ses sous-dossiers.
     let dirs = dirs.into_iter().fold(vec![], |mut v: Vec<PathBuf>, d| { if d != o.project && v.last().is_none_or(|l| !d.starts_with(l)) { v.push(d); } v });
@@ -106,7 +106,9 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
         let (vm, state) = (&vm, &state);
         std::thread::Builder::new().name("rechargement".into()).stack_size(1 << 30).spawn_scoped(s, move || { let mut todo = BTreeSet::new(); loop {
             let is = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
-            let (paths, seen) = sources.next(|p| ours(p) && (is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
+            let (paths, seen) = sources.next(|p| ours(p) && !(p.is_dir() && watch::skipped(p)) && (is_c(p) || is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
+            // Cargo refera la bibliothèque au prochain chargement ; celle qui est chargée ne se remplace pas.
+            if let Some(p) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p) || is_c(p) && vm.vm().uses_c()) { restart(&format!("{} a changé", p.display())); }
             for p in paths {
                 // Un dossier créé, déplacé ou supprimé ne signale pas toujours ses fichiers.
                 if p.is_dir() { sources_in(&p, &mut |f| if ours(&f) && !known.contains_key(&f) { todo.insert(f); }); }
@@ -180,6 +182,8 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
         unreachable!()
     })
 }
+
+fn is_c(p: &Path) -> bool { p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "S" | "s" | "asm")) }
 
 /// Fichiers Rust d'un dossier et de ses sous-dossiers.
 fn sources_in(dir: &Path, f: &mut dyn FnMut(PathBuf)) {

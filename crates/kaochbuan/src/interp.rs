@@ -2,7 +2,7 @@
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 use base_db::Crate;
-use hir_def::{DefWithBodyId, FunctionId, signatures::FunctionSignature};
+use hir_def::{DefWithBodyId, FunctionId, HasModule, Lookup, signatures::FunctionSignature};
 use hir_def::hir::ExprId;
 use hir_ty::{InferBodyId, db::HirDatabase, next_solver::{GenericArgs, Ty}};
 
@@ -54,6 +54,8 @@ pub struct Machine<'db> {
     pub version: Cell<u32>,
     /// État initial des statiques, pour relancer `main`.
     initial: RefCell<Vec<(*mut u8, Box<[u8]>)>>,
+    /// Bibliothèques C du projet.
+    pub libs: crate::libs::Libs,
     /// Dépendances exécutées en natif.
     pub bridge: Option<Box<crate::bridge::Bridge<'db>>>,
     /// Thread qui exécute `main`, et nombre d'autres threads du programme.
@@ -88,12 +90,14 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
     }
     /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
     /// Permet le rechargement et les exécutions successives.
     pub fn live(mut self: Box<Self>) -> Box<Self> { self.live = true; self }
+    /// Donne accès aux bibliothèques C que ce projet compile ou demande (voir `libs`).
+    pub fn with_libs(mut self: Box<Self>, project: &std::path::Path) -> Box<Self> { self.libs = crate::libs::Libs::of(project); self }
     /// Exécute en natif les dépendances nommées (voir `bridge`).
     pub fn with_natives(mut self: Box<Self>, project: &std::path::Path, bin: &str, natives: &[String]) -> Res<Box<Self>> {
         if !natives.is_empty() { self.bridge = Some(hir_ty::attach_db(self.cx.db, || crate::bridge::Bridge::open(&self, project, bin, natives))?); }
@@ -357,11 +361,19 @@ impl<'db> Machine<'db> {
         let old = failed.take();
         failed.set(Some(old.unwrap_or(f)));
     }
+    /// Le programme utilise du C compilé avec lui.
+    pub fn uses_c(&self) -> bool { self.locked(|| self.libs.used()) }
+    /// Adresse d'une fonction d'un bloc `extern`.
+    pub fn extern_fn(&self, f: FunctionId) -> Res<usize> {
+        let db = self.cx.db;
+        let name = crate::find::symbol(db, f, FunctionSignature::of(db, f).name.as_str());
+        self.libs.find(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("fonction native {name} introuvable"))
+    }
     /// Statique d'un bloc `extern`.
     pub fn extern_static(&self, s: hir_def::StaticId) -> Res<*mut u8> {
         let i = crate::find::static_info(self.cx.db, s);
-        let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else { crate::ffi::symbol(&i.symbol) };
         // Liaison faible : la statique contient l'adresse du symbole, ou zéro.
+        let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else if i.weak { crate::ffi::symbol(&i.symbol) } else { self.libs.find(&i.symbol, || crate::find::links(self.cx.db, s.lookup(self.cx.db).container, s.krate(self.cx.db)))? };
         if i.weak { return Ok(Box::leak(Box::new(p.unwrap_or(0))) as *mut usize as *mut u8); }
         p.map(|p| p as *mut u8).ok_or_else(|| format!("symbole {} introuvable", i.symbol))
     }

@@ -16,6 +16,7 @@ mod interp;
 mod intrinsics;
 mod jit;
 mod layout;
+mod libs;
 mod lower;
 mod opt;
 pub mod project;

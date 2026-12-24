@@ -8,7 +8,10 @@ const QUIET: Duration = Duration::from_millis(5);
 /// Pause sans modification avant `cargo check`.
 const CHECK: Duration = Duration::from_millis(500);
 
-pub struct Sources { events: Receiver<PathBuf>, _watcher: notify::RecommendedWatcher, check: Option<Check> }
+/// Dossier de la racine à ne pas surveiller : trop gros, et sans source.
+pub fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.') || matches!(n, "target" | "node_modules")) }
+
+pub struct Sources { project: PathBuf, events: Receiver<PathBuf>, watcher: notify::RecommendedWatcher, check: Option<Check> }
 
 /// `cargo check`, relancé après chaque pause ; une nouvelle modification annule le passage en cours.
 struct Check { project: PathBuf, due: Option<Instant>, running: Option<Child> }
@@ -47,8 +50,10 @@ impl Sources {
             if matches!(e.kind, EventKind::Access(_)) { return; }
             for p in e.paths { let _ = tx.send(p); }
         })?;
+        // La racine sans ses sous-dossiers, à cause de `target`.
+        w.watch(project, RecursiveMode::NonRecursive)?;
         for d in dirs { w.watch(d, RecursiveMode::Recursive)?; }
-        Ok(Sources { events, _watcher: w, check: check.then(|| Check { project: project.to_owned(), due: None, running: None }) })
+        Ok(Sources { project: project.to_owned(), events, watcher: w, check: check.then(|| Check { project: project.to_owned(), due: None, running: None }) })
     }
     /// Attend la prochaine salve de modifications.
     pub fn next(&mut self, wanted: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, Instant) {
@@ -65,6 +70,8 @@ impl Sources {
         while let Ok(p) = self.events.recv_timeout(QUIET) { if wanted(&p) { all.push(p); } }
         all.sort();
         all.dedup();
+        // Nouveau dossier à la racine.
+        for d in all.iter().filter(|p| p.parent() == Some(&*self.project) && p.is_dir() && !skipped(p)) { let _ = self.watcher.watch(d, RecursiveMode::Recursive); }
         if let Some(c) = &mut self.check { c.cancel(); }
         (all, seen)
     }

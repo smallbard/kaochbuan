@@ -12,6 +12,7 @@ chaud à chaque enregistrement. Sur ripgrep, un corps de fonction modifié est a
     target/release/kaochbuan watch [--bin <nom>] [<projet>] [-- <arguments>]
 
 `watch` recharge les fonctions modifiées pendant que le programme tourne, ou relance `main` s'il est terminé.
+Le code C compilé par les `build.rs` des dépendances est chargé à la demande (il faut une commande `cc`).
 
 | Option | Effet |
 |---|---|

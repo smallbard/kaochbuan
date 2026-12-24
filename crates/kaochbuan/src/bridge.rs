@@ -285,7 +285,7 @@ impl<'db> Bridge<'db> {
         let body = m.body(Key::Item(DefWithBodyId::FunctionId(f).into()));
         let body = (*body).as_ref().map_err(|e| e.clone())?;
         if m.tracked(f) { bail!("dépend de la position de l'appelant"); }
-        if !self.forced.contains(&f.krate(db)) && let Some(s) = self.private_state(m, f)? { bail!("utilise la statique modifiable {s}"); }
+        if !self.forced.contains(&f.krate(db)) && let Some(s) = self.private_state(m, f)? { bail!("utilise {s}"); }
         let tys: Vec<Ty<'db>> = body.locals[..=body.args].iter().map(|t| cx.subst(*t, ga)).collect();
         let mut proxies = vec![];
         let (mut reads, mut pass, mut table, mut sizes) = (String::new(), vec![], String::new(), vec![]);
@@ -375,7 +375,8 @@ impl<'db> Bridge<'db> {
         Ok(())
     }
 
-    /// Statique modifiable atteinte par `f` à l'intérieur de sa crate.
+    /// Ce que le pont aurait en double : statique modifiable atteinte par `f` à l'intérieur de sa crate, ou code C du
+    /// projet, dont le pont lierait sa propre copie.
     fn private_state(&self, m: &Machine<'db>, f: FunctionId) -> Res<Option<String>> {
         let db = m.cx.db;
         let home = f.krate(db);
@@ -389,10 +390,11 @@ impl<'db> Bridge<'db> {
             let body = m.body(k);
             let Ok(body) = &*body else { bail!("une fonction appelée ne se traduit pas") };
             let mut found = None;
-            let mut visit = |c: &Const<'db>| match c { Const::Static(s) if mutable(*s) => found = Some(StaticSignature::of(db, *s).name.as_str().to_owned()), Const::Promoted(o, e) => { let k = Key::Inline(*o, *e, true); if seen.insert(k) { todo.push(k); } } _ => {} };
+            let mut visit = |c: &Const<'db>| match c { Const::Static(s) if mutable(*s) => found = Some(format!("la statique modifiable {}", StaticSignature::of(db, *s).name.as_str())), Const::Promoted(o, e) => { let k = Key::Inline(*o, *e, true); if seen.insert(k) { todo.push(k); } } _ => {} };
             for b in &body.blocks { b.constants(&mut visit); }
             if found.is_some() { return Ok(found); }
             for b in &body.blocks {
+                if let Term::Call { func: Callee::Fn(g, _), .. } = &b.term && matches!(g.lookup(db).container, ItemContainerId::ExternBlockId(_)) && m.extern_fn(*g).is_ok_and(|p| m.libs.owns(p)) { return Ok(Some(format!("le code C {}", FunctionSignature::of(db, *g).name.as_str()))); }
                 if let Term::Call { func: Callee::Fn(g, _), .. } = &b.term && g.krate(db) == home && FunctionSignature::of(db, *g).has_body() { let k = Key::Item(DefWithBodyId::FunctionId(*g).into()); if seen.insert(k) { todo.push(k); } }
             }
         }
