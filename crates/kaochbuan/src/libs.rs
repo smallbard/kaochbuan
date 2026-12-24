@@ -70,9 +70,10 @@ fn dir() -> std::path::PathBuf { crate::project::cache().join("c") }
 
 /// Charge tout ce que les scripts de construction du projet ont demandé de lier.
 fn load_all(project: &Path, s: &mut State) -> Res<()> {
-    // Même commande que rust-analyzer, pour retrouver les mêmes scripts avec les mêmes options.
+    // Même commande et mêmes variables que rust-analyzer, pour retrouver les mêmes scripts avec les mêmes options.
+    // Depuis Rust 1.101, cargo refait tout si `RUSTC_BOOTSTRAP` change d'un appel à l'autre.
     let ask = |more: &[&str]| Command::new("cargo").args(["check", "--quiet", "--workspace", "--message-format=json", "--offline", "--keep-going"]).args(more)
-        .arg("--target-dir").arg(crate::project::cargo_dir()).env("RUSTC_BOOTSTRAP", "1").current_dir(project).stdin(Stdio::null()).output().map_err(|e| format!("cargo check : {e}"));
+        .arg("--target-dir").arg(crate::project::cargo_dir()).env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS", "nightly").current_dir(project).stdin(Stdio::null()).output().map_err(|e| format!("cargo check : {e}"));
     let mut out = ask(&["-Zunstable-options", "--compile-time-deps", "--all-targets"])?;
     if !out.status.success() && out.stdout.is_empty() { out = ask(&[])?; }
     let mut libs = vec![];
