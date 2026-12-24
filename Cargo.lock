@@ -638,7 +638,6 @@ dependencies = [
 [[package]]
 name = "hir-ty"
 version = "0.0.0"
-source = "git+https://github.com/rust-lang/rust-analyzer?tag=2026-12-21#93f48034d8e96a3428438ad77da548025550bf84"
 dependencies = [
  "arrayvec",
  "base-db",

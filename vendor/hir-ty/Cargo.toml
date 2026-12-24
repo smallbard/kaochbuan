@@ -1,0 +1,55 @@
+# Copie de `crates/hir-ty` de rust-analyzer 2026-12-21, sans les tests. Voir ../README.md.
+[package]
+name = "hir-ty"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rust-lang/rust-analyzer"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+cov-mark = { version = "2.0.0" }
+itertools = { version = "0.15.0" }
+arrayvec = { version = "0.7.6" }
+smallvec = { version = "1.15.1", features = ["const_new", "union", "const_generics"] }
+ena = { version = "0.14.3" }
+serde = { version = "1.0.219" }
+serde_derive = { version = "1.0.219" }
+either = { version = "1.15.0" }
+oorandom = { version = "11.1.5" }
+tracing = { version = "0.1.41", default-features = false, features = ["std", "attributes"] }
+rustc-hash = { version = "2.1.1" }
+la-arena = { version = "0.3.1" }
+triomphe = { version = "0.1.14", default-features = false, features = ["std"] }
+indexmap = { version = "2.9.0", features = ["serde"] }
+rustc_apfloat = { version = "0.2.3" }
+salsa = { version = "0.28.6", default-features = false, features = ["rayon", "salsa_unstable", "macros", "inventory", "triomphe"] }
+bitflags = { version = "2.9.1" }
+ra-ap-rustc_abi = { version = "0.170.1", default-features = false }
+ra-ap-rustc_index = { version = "0.170.1", default-features = false }
+ra-ap-rustc_ast_ir = { version = "0.170.1", default-features = false }
+ra-ap-rustc_type_ir = { version = "0.170.1", default-features = false }
+ra-ap-rustc_next_trait_solver = { version = "0.170.1", default-features = false }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry", "fmt", "local-time", "std", "time", "tracing-log"] }
+tracing-tree = { version = "0.4.0" }
+stdx = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21", features = ["salsa"] }
+macros = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+intern = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-def = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+hir-expand = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+thin-vec = { version = "0.2.16" }
+
+[features]
+in-rust-tree = ["hir-expand/in-rust-tree"]
+
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = "allow"
