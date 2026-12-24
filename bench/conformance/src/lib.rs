@@ -372,5 +372,27 @@ cases! {
                 let mut s = (1u64, [k; 29], 2u64); s.1[28] = 9; let p = Box::new((s, [s.1[0]; 50])); t.p(p.0.0 + p.0.2 + sum(&p.0.1) % 1000 + sum(&p.1) % 1000); out.p(h.0.get());
             }
         }
+        constructor_visibility => |t| { t.p(super::outer::inner::direct(3)); t.p(super::outer::inner::mapped(4)); }
+        included_files => |t| {
+            static B: &[u8] = include_bytes!("donnees.bin");
+            const N: usize = include_bytes!("donnees.bin").len();
+            macro_rules! text { ($p:expr) => { include_str!($p) }; }
+            t.p(N as u64); for b in B { t.p(*b as u64); }
+            for x in [text!("donnees.txt"), concat!("a", include_str!("donnees.txt")), include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/../src/donnees.txt"))] { t.p(x.len() as u64); t.p(x.chars().map(|c| c as u64).sum()); }
+        }
+        empty_asm => |t| { let mut x = 5u64; unsafe { std::arch::asm!("# {}", in(reg) &x, options(readonly, nostack)); std::arch::asm!("/* {0} */", inout(reg) x); } t.p(x); }
+    }
+}
+
+/// Structure et champ réservés à deux modules différents : le constructeur suit le plus étroit.
+mod outer {
+    pub mod inner {
+        mod deep {
+            pub(in super::super) struct Count(pub(super) u64);
+            impl Count { pub fn get(&self) -> u64 { self.0 } }
+        }
+        pub(super) use deep::Count;
+        pub fn direct(n: u64) -> u64 { let Count(x) = Count(n); Count(x + 1).get() }
+        pub fn mapped(n: u64) -> u64 { [n, n].map(Count).iter().map(Count::get).sum() }
     }
 }

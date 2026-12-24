@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use hir::{Crate, DefWithBody, ModuleDef};
 use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
-use kaochbuan::{Fault, Machine, project::load, reload::{Edit, Report, syntax_error}};
+use kaochbuan::{Fault, Machine, included, project::load, reload::{Edit, Report, syntax_error}};
 
 pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
 
@@ -106,9 +106,9 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
         let (vm, state) = (&vm, &state);
         std::thread::Builder::new().name("rechargement".into()).stack_size(1 << 30).spawn_scoped(s, move || { let mut todo = BTreeSet::new(); loop {
             let is = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
-            let (paths, seen) = sources.next(|p| ours(p) && !(p.is_dir() && watch::skipped(p)) && (is_c(p) || is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
+            let (paths, seen) = sources.next(|p| ours(p) && !(p.is_dir() && watch::skipped(p)) && (is_c(p) || included(p) || is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
             // Cargo refera la bibliothèque au prochain chargement ; celle qui est chargée ne se remplace pas.
-            if let Some(p) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p) || is_c(p) && vm.vm().uses_c()) { restart(&format!("{} a changé", p.display())); }
+            if let Some(p) = paths.iter().find(|p| p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p) || is_c(p) && vm.vm().uses_c() || included(p)) { restart(&format!("{} a changé", p.display())); }
             for p in paths {
                 // Un dossier créé, déplacé ou supprimé ne signale pas toujours ses fichiers.
                 if p.is_dir() { sources_in(&p, &mut |f| if ours(&f) && !known.contains_key(&f) { todo.insert(f); }); }

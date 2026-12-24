@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use hir_def::{
     AdtId, CallableDefId, ExpressionStoreOwnerId, HasModule, VariantId,
     expr_store::{Body as HirBody, ExpressionStore},
-    hir::{
+    hir::{AsmOperand, 
         ArithOp, Array, BinaryOp, BindingId, Expr, ExprId, LabelId, Literal, Pat, PatId, RecordSpread, Statement, UnaryOp,
     },
     item_tree::FieldsShape,
@@ -21,7 +21,7 @@ use hir_ty::{
     next_solver::{GenericArgs, Ty, TyKind},
 };
 use rustc_type_ir::{ClosureKind, inherent::{GenericArgs as _, IntoKind}};
-use syntax::{Edition, ast::{CmpOp, LogicOp, Ordering, RangeOp}};
+use syntax::{AstNode, Edition, ast::{self, CmpOp, LogicOp, Ordering, RangeOp}};
 
 use crate::find::Sources;
 use crate::{Res, bail, il::*, ty::Cx};
@@ -551,6 +551,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let o = self.take(&p);
                 self.set(d, Rvalue::Use(o));
             }
+            // Barrière d'optimisation : un texte sans instruction ne change que ce que rustc suppose.
+            Expr::InlineAsm(a) if self.empty_asm(e) && a.operands.iter().all(|(_, o)| matches!(o, AsmOperand::In { .. } | AsmOperand::InOut { .. })) => {
+                for (_, o) in &a.operands { if let AsmOperand::In { expr, .. } = o { self.to_temp(*expr, self.adj(*expr))?; } }
+            }
             other => bail!("expression non prise en charge : {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
         Ok(())
@@ -572,6 +576,15 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "étiquette inconnue".into())
     }
 
+    /// `asm!` dont le texte est vide ou en commentaire.
+    fn empty_asm(&self, e: ExprId) -> bool {
+        let text = || {
+            let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
+            let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
+            asm.template().map(|t| match t { ast::Expr::Literal(l) => match l.kind() { ast::LiteralKind::String(s) => Some(s.value().ok()?.into_owned()), _ => None }, _ => None }).collect::<Option<Vec<_>>>()
+        };
+        text().is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
+    }
     /// Texte de l'appel de macro non résolu à l'origine d'une expression manquante.
     fn missing_macro(&self, e: ExprId) -> Option<String> {
         let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;

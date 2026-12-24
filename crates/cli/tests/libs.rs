@@ -71,7 +71,7 @@ fn main() {
         let n = AtomicI64::new(0);
         let p = &n as *const _ as *mut c_void;
         println!("{} {} {}", applique(ajoute, p, 2000), en_threads(ajoute, p), n.load(Ordering::Relaxed));
-        println!("version {}", version());
+        println!("version {}{}", version(), include_str!("suffixe.txt"));
     }
     while std::env::args().len() > 1 { std::thread::sleep(std::time::Duration::from_millis(20)); }
 }
@@ -81,7 +81,7 @@ fn project(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     for d in ["src", "c"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
-    for (f, t) in [("Cargo.toml", "[package]\nname = \"avec-c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"), ("build.rs", BUILD), ("src/main.rs", MAIN), ("c/un.c", UN), ("c/deux.c", DEUX), ("c/partage.c", PARTAGE)] { std::fs::write(dir.join(f), t).unwrap(); }
+    for (f, t) in [("Cargo.toml", "[package]\nname = \"avec-c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"), ("build.rs", BUILD), ("src/main.rs", MAIN), ("src/suffixe.txt", ""), ("c/un.c", UN), ("c/deux.c", DEUX), ("c/partage.c", PARTAGE)] { std::fs::write(dir.join(f), t).unwrap(); }
     dir
 }
 fn vm(dir: &Path) -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")); c.args(["run", "--quiet"]).arg(dir); c }
@@ -120,7 +120,10 @@ fn changed_c_code_restarts() {
     let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
     std::fs::write(dir.join("Cargo.toml"), toml + "# fin\n").unwrap();
     let fourth = third && wait("version 25");
+    // Un fichier inclus aussi.
+    std::fs::write(dir.join("src/suffixe.txt"), " bis").unwrap();
+    let fifth = fourth && wait("version 25 bis");
     let _ = child.kill();
     let _ = child.wait();
-    assert!(fourth, "départ : {first}, C : {second}, build.rs : {third}, Cargo.toml : {fourth}");
+    assert!(fifth, "départ : {first}, C : {second}, build.rs : {third}, Cargo.toml : {fourth}, fichier inclus : {fifth}");
 }

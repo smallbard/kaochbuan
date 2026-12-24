@@ -145,8 +145,14 @@ paie rien ; les autres, environ 65 ms par lancement.
 - **`--natif` :** une fonction qui appelle directement ce C reste interprétée, car le pont en lierait une deuxième copie.
 - **Modification :** un fichier C ou un `build.rs` modifié redémarre le programme.
 
-Essayé avec SQLite (`rusqlite`), zlib, `pcre2` et son JIT, `libgit2`, `stacker` et `ring` : même sortie qu'en natif sur de
-petits programmes. Dans `ring`, AES échoue, car rust-analyzer n'y trouve pas le type d'un appel.
+Essayé avec SQLite (`rusqlite`), zlib, `pcre2` et son JIT, `libgit2`, `stacker`, `ring` (AES-GCM,
+ChaCha20, ECDSA, Ed25519) et des connexions TLS 1.2 et 1.3 en mémoire avec `rustls` : même sortie qu'en natif sur de
+petits programmes.
+
+### Copies corrigées de rust-analyzer
+
+Deux crates de rust-analyzer, `hir-def` et `hir-expand`, sont copiées et corrigées dans `vendor/` : leurs erreurs
+faussaient le code avant qu'il n'arrive à la VM. La liste des corrections est dans [`vendor/README.md`](../../vendor/README.md).
 
 ### Rechargement
 
@@ -168,7 +174,7 @@ retraduit à la demande. Les fonctions du workspace ne sont jamais intégrées c
 | Erreur de syntaxe | La version précédente continue, l'erreur est affichée |
 | Fonction supprimée ou renommée | Retirée ; l'ancien code qui l'appelle encore garde l'ancienne version |
 | Fichier ajouté, supprimé ou renommé | Pris en compte si un `mod` y mène, ignoré sinon |
-| `Cargo.toml`, `build.rs`, fichier C, dépendance native | Redémarrage |
+| `Cargo.toml`, `build.rs`, fichier C, fichier inclus par `include_str!` ou `include_bytes!`, dépendance native | Redémarrage |
 
 ## Alternatives écartées
 
@@ -285,6 +291,7 @@ Limites connues :
   thread, si celui-ci appelle cette même fonction à cet instant. Cas non rencontré.
 - Un panic qui traverse une fonction `extern "C"` devient une erreur, et les gestionnaires de signaux ne sont pas
   pris en charge.
+- `asm!` n'est accepté que sans instruction, comme barrière d'optimisation.
 - `#[global_allocator]` est ignoré : la VM garde son allocateur.
 - Les options de lien des `build.rs` (`rustc-link-arg`) sont ignorées, et le C demande une commande `cc`.
 - `#[target_feature]` : les processeurs sont vus comme limités à SSE2.

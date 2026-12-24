@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["bench", "crates/cli", "crates/kaochbuan"]
-exclude = ["bench/conformance"]
+exclude = ["bench/conformance", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,11 @@ project-model = { git = "https://github.com/rust-lang/rust-analyzer", tag = "202
 span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 vfs = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+
+# Copies corrigées, voir vendor/README.md.
+[patch."https://github.com/rust-lang/rust-analyzer"]
+hir-def = { path = "vendor/hir-def" }
+hir-expand = { path = "vendor/hir-expand" }
 
 [profile.release]
 debug = 0

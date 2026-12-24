@@ -25,6 +25,7 @@ mod shims;
 mod ty;
 
 pub use interp::{Fault, Machine};
+pub use libs::included;
 
 /// Message d'erreur : construction hors du périmètre actuel, ou incohérence interne.
 pub type Res<T> = Result<T, String>;
