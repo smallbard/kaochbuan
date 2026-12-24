@@ -232,7 +232,8 @@ impl Sig {
                     std::ptr::copy(s, d.add(p.off as usize), p.size as usize);
                 }
             }
-            match m.get().failed.take() { Some(Fault::Error(e)) => Err(e), Some(Fault::Panic(p)) => Err(format!("panique à travers une fonction C : {p}")), Some(Fault::Exit(c)) => { m.get().exiting.set(Some(c)); Err("sortie".into()) } None => Ok(()) }
+            let t = m.get().thread();
+            match t.failed.take() { Some(Fault::Error(e)) => Err(e), Some(Fault::Panic(p)) => Err(format!("panique à travers une fonction C : {p}")), Some(Fault::Exit(c)) => { t.exiting.set(Some(c)); Err("sortie".into()) } None => Ok(()) }
         }
     }
 }
@@ -316,6 +317,9 @@ fn trap(c: &'static Callback) -> usize {
     t.used += 1;
     code + slot * 16
 }
+/// Pour que le code machine fasse lui-même le travail de `entry_of` : début et taille de la zone, distance
+/// jusqu'à la donnée, place de la fonction dans celle-ci.
+pub fn decoder() -> [usize; 4] { [traps().0, REGION, HALF, std::mem::offset_of!(Callback, entry)] }
 /// Fonction de la machine derrière une adresse de code, s'il s'agit d'une trappe.
 #[inline]
 pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {

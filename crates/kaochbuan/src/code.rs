@@ -12,7 +12,7 @@ use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
 
 use base_db::LangCrateOrigin;
 
-use crate::{fast::{self, K}, opt::Ir, Res, bail, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
+use crate::{sync::Shared, fast::{self, K}, opt::Ir, Res, bail, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -70,9 +70,13 @@ pub enum Op<'db> {
     Tick(u32),
     /// Code machine, par l'une de ses entrées ; il rend le numéro de l'instruction à exécuter ensuite.
     Jit { f: usize, entry: u32 },
+    /// Lecture et écriture atomiques de `n` octets à l'adresse `p`, dans l'ordre le plus
+    /// strict : rust-analyzer ne dit pas lequel le programme demande.
+    Load { d: Lp, p: Val, n: u8 },
+    Store { p: Val, s: Val, n: u8 },
     /// Une fonction native appelée par le code machine a échoué.
     Failed,
-    /// Laisse passer un autre thread s'il attend : placé avant les lectures atomiques.
+    /// Point de passage du code machine : laisse faire un rechargement.
     Yield,
     /// Opérations spécialisées par l'optimiseur.
     Fast { f: fast::F, k: K },
@@ -85,7 +89,8 @@ pub enum Op<'db> {
     Assert { a: Val, expected: bool, fail: u32 },
     Call { e: &'db Entry<'db>, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32 },
     CallPtr { f: Val, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32, /// Pour une cible native.
-        sig: std::rc::Rc<Res<crate::ffi::Sig>> },
+        sig: std::rc::Rc<Res<crate::ffi::Sig>>, /// Dernière cible de la machine, dont le code machine suit la forme.
+        seen: std::rc::Rc<Shared<Option<&'db Entry<'db>>>> },
     CallDyn(Box<Dyn<'db>>),
     DropAt { e: Option<&'db Entry<'db>>, p: Lp, next: u32, unwind: u32 },
     Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize },
@@ -99,7 +104,24 @@ pub enum Op<'db> {
 pub struct Dyn<'db> {
     pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub sizes: Box<[u32]>, pub ret: usize, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
     /// Cibles déjà vues à ce site d'appel, par vtable.
-    pub seen: RefCell<Vec<(usize, &'db Entry<'db>)>>,
+    pub seen: std::rc::Rc<Seen<'db>>,
+}
+
+/// Liste de cibles virtuelles qui ne fait que s'allonger : lue sans verrou, allongée sous le verrou de traduction.
+#[derive(Default)]
+pub struct Seen<'db>(Shared<Option<&'db Target<'db>>>);
+pub struct Target<'db> { vtable: usize, entry: &'db Entry<'db>, next: Seen<'db> }
+impl<'db> Seen<'db> {
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &'db Entry<'db>)> { std::iter::successors(self.0.get(), |t| t.next.0.get()).map(|t| (t.vtable, t.entry)) }
+    #[inline(always)]
+    pub fn find(&self, vtable: usize) -> Option<&'db Entry<'db>> { self.iter().find(|t| t.0 == vtable).map(|t| t.1) }
+    pub fn push(&self, vtable: usize, entry: &'db Entry<'db>) {
+        let mut at = &self.0;
+        while let Some(t) = at.get() { if t.vtable == vtable { return; } at = &t.next.0; }
+        at.set(Some(Box::leak(Box::new(Target { vtable, entry, next: Default::default() }))));
+    }
+    /// Seulement quand tous les threads sont arrêtés.
+    pub fn clear(&self) { self.0.set(None); }
 }
 
 pub struct Code<'db> { /// Le cadre doit survivre à l'appel.
@@ -108,16 +130,18 @@ pub struct Code<'db> { /// Le cadre doit survivre à l'appel.
     /// Début de chaque bloc et registres (position, taille), pour l'optimiseur.
     pub starts: Vec<u32>, pub locals: Vec<(u32, u32)>,
     /// Appels et tours de boucle depuis la traduction.
-    pub hits: Cell<u32>,
+    pub hits: Shared<u32>,
     /// Remplacé par un rechargement : les cadres actifs finissent dessus, sans l'optimiser.
-    pub stale: Cell<bool>,
-    pub entry: Cell<Option<&'db Entry<'db>>>,
+    pub stale: Shared<bool>,
+    pub entry: Shared<Option<&'db Entry<'db>>>,
     /// Forme optimisée avant choix des instructions, pour l'intégrer ailleurs. Absente : code de base.
     pub opt: Option<Box<Ir<'db>>>,
     /// Où reprendre une boucle du code de base.
     pub osr: Vec<(u32, u32)>,
     /// Où reprendre une boucle du code optimisé, dans le code machine.
     pub heads: Vec<(u32, u32)>,
+    /// Code machine que d'autres fonctions compilées peuvent appeler directement, ou 0.
+    pub addr: Shared<usize>,
     pub jit: RefCell<Jit<'db>>,
     /// Fonctions intégrées : ce code est périmé si l'une d'elles change.
     pub inlined: Vec<&'db Entry<'db>>,
@@ -129,16 +153,30 @@ pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>), /// F
     Done }
 
 impl Code<'_> {
+    /// Résumé de la place des arguments et du résultat dans le cadre.
+    pub fn shape(&self) -> u64 { shape(&self.args, self.ret) }
     /// Code d'une fonction qui ne se traduit pas : l'erreur, si on l'appelle.
     pub fn trap(name: String, m: String) -> Self {
-        Code { keep: false, ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, args: vec![], ret: 0, name, starts: vec![0, 1], locals: vec![], hits: Cell::new(0), stale: Cell::new(true), heads: vec![], jit: Default::default(), entry: Cell::new(None), opt: None, osr: vec![], inlined: vec![] }
+        Code { keep: false, ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, args: vec![], ret: 0, name, starts: vec![0, 1], locals: vec![], hits: Shared::new(0), stale: Shared::new(true), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![] }
     }
     /// Oublie les méthodes trouvées par table virtuelle.
-    pub fn forget_targets(&self) { for op in &self.ops { if let Op::CallDyn(d) = op { d.seen.borrow_mut().clear(); } } }
+    pub fn forget_targets(&self) { for op in &self.ops { if let Op::CallDyn(d) = op { d.seen.clear(); } } }
 }
 
+pub fn shape(args: &[(u32, usize)], ret: usize) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); (args, ret).hash(&mut h); h.finish() }
+
 /// Case de la table des fonctions : l'appelant garde l'adresse, le code derrière peut changer.
-pub struct Entry<'db> { pub inst: Inst<'db>, pub code: Cell<Option<&'db Code<'db>>> }
+pub struct Entry<'db> {
+    pub inst: Inst<'db>, pub code: Shared<Option<&'db Code<'db>>>,
+    /// Place des arguments et du résultat, supposée fixe par le code machine de ses appelants.
+    pub shape: Cell<Option<u64>>,
+    /// La même, lue par le code machine ; 0 si inconnue.
+    pub digest: Cell<u64>,
+}
+impl Entry<'_> {
+    /// Retient la forme de `c`.
+    pub fn fix(&self, c: &Code<'_>) { self.shape.set(Some(c.shape())); self.digest.set(c.shape()); }
+}
 
 pub enum To<'db> { Inst(Inst<'db>), Dyn, Native(FunctionId, GenericArgs<'db>), Panic(&'static str) }
 
@@ -312,7 +350,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
     let mut locals: Vec<(u32, u32)> = g.offs.iter().enumerate().filter_map(|(i, o)| { let e = g.offs.get(i + 1).copied().or(caller).unwrap_or(at as u32); (e > *o).then_some((*o, e - o)) }).collect();
     locals.extend(caller.map(|c| (c, 8)));
     locals.sort();
-    Ok(Code { keep: body.keep, starts, locals, hits: Cell::new(0), stale: Cell::new(false), heads: vec![], jit: Default::default(), entry: Cell::new(None), opt: None, osr: vec![], inlined: vec![],
+    Ok(Code { keep: body.keep, starts, locals, hits: Shared::new(0), stale: Shared::new(false), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![],
          ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
 }
 
@@ -557,7 +595,7 @@ impl<'db> Gen<'_, 'db> {
                 let ret = self.cx.size(dt).unwrap_or(0);
                 let (next, unwind) = (*target, u(unwind));
                 let to = match func {
-                    Callee::Ptr(f) => { let (f, t) = self.val(f)?; let sig = std::rc::Rc::new(crate::ffi::sig_of(self.cx, t)); self.ops.push(Op::CallPtr { f, args, sizes, ret, d, next, unwind, sig }); return Ok(()); }
+                    Callee::Ptr(f) => { let (f, t) = self.val(f)?; let sig = std::rc::Rc::new(crate::ffi::sig_of(self.cx, t)); self.ops.push(Op::CallPtr { f, seen: Default::default(), args, sizes, ret, d, next, unwind, sig }); return Ok(()); }
                     Callee::Inst(i) => To::Inst(self.inst(i)),
                     Callee::Fn(f, ga) => { let ga = self.cx.subst(*ga, self.ga); match resolve(self.cx, *f, ga)? {
                         To::Dyn => {
@@ -687,6 +725,8 @@ impl std::fmt::Debug for Op<'_> {
             Op::Checked { op, d, f, a, b, .. } => write!(o, "{d:?}, {f:?} = {op:?}? {a:?}, {b:?}"),
             Op::BytesEq { d, a, b, .. } => write!(o, "{d:?} = octets {a:?} == {b:?}"),
             Op::Yield => write!(o, "cède"),
+            Op::Load { d, p, n } => write!(o, "{d:?} = atomique *{p:?} ({n})"),
+            Op::Store { p, s, n } => write!(o, "atomique *{p:?} = {s:?} ({n})"),
             Op::Un { op, d, a, .. } => write!(o, "{d:?} = {op:?} {a:?}"),
             Op::Conv { d, a, from, to } => write!(o, "{d:?} = {a:?} {from:?} -> {to:?}"),
             Op::Fatten { d, s, meta } => write!(o, "{d:?} = {s:?}, {meta}"),

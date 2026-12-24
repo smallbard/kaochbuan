@@ -215,9 +215,9 @@ Pas encore fait : le vérificateur d'IL du mode debug.
 
 ### Résultats des étapes 2 à 5
 
-Terminées le 2026-12-23.
+Terminées le 2026-12-23 ; appels directs et threads parallèles ajoutés le 2026-12-24.
 
-- **`std` et génériques (3) :** 174 cas du corpus sur 174 sont identiques au natif, avec et sans optimiseur ou JIT.
+- **`std` et génériques (3) :** 185 cas du corpus sur 185 sont identiques au natif, avec et sans optimiseur ou JIT.
   Threads, canaux, `HashMap`, fichiers et `catch_unwind` compris, avec le vrai code de panic de `std`. ripgrep
   s'exécute entièrement dans la VM ; ses recherches donnent les mêmes lignes qu'en natif sur les essais faits.
 - **Pont (2) :** appel natif, `dyn Trait` rappelé et panic dans chaque sens passent (`crates/cli/tests/bridge.rs`).
@@ -226,8 +226,14 @@ Terminées le 2026-12-23.
 - **Rechargement (4) :** 20 à 38 ms pour un corps de fonction de ripgrep, 48 à 91 ms pour un
   renommage ou un `mod`, machine calme, de la notification du fichier au nouveau code
   actif. Ce délai comprend 5 ms d'attente, car un éditeur écrit en plusieurs fois.
-- **JIT (5) :** il compile sur un thread à part les fonctions déjà optimisées et toujours chaudes. Il rend la main
-  à l'interpréteur pour chaque appel : pile, panics et rechargement n'ont ainsi qu'une seule réalisation.
+- **JIT (5) :** il compile sur un thread à part les fonctions déjà optimisées et toujours chaudes. Elles
+  s'appellent directement entre elles, en lisant le code courant dans la table des fonctions : un rechargement
+  prend donc effet à l'appel suivant. Pour un panic, une fonction pas encore compilée ou un arrêt demandé, le code
+  machine se retire et l'interpréteur retrouve la pile qu'il aurait eue : panics et rechargement n'ont ainsi qu'une
+  seule réalisation.
+- **Threads :** le code déjà traduit s'exécute en parallèle, sans verrou. Traduire, optimiser et interroger
+  rust-analyzer restent réservés à un thread à la fois. Un rechargement attend que chaque thread atteigne un point de
+  passage (appel ou tour de boucle) ; avec 8 threads occupés à calculer, il a pris 7 ms sur un petit programme.
 
 | Modification sur ripgrep | Délai mesuré |
 |---|---|
@@ -251,32 +257,43 @@ Autres défauts de rust-analyzer contournés : `format_args!` prolonge mal ses t
 Limites connues :
 
 - Linux x86-64 seulement.
-- Un seul thread du programme s'exécute à la fois dans la VM ; les appels natifs sont parallèles.
+- Toutes les opérations atomiques prennent l'ordre le plus strict : rust-analyzer ne donne pas celui du programme. Un
+  ordre trop faible dans le programme peut donc passer inaperçu.
+- Une statique dont l'initialisation appelle une fonction qui la mentionne pourrait être vue incomplète par un autre
+  thread, si celui-ci appelle cette même fonction à cet instant. Cas non rencontré.
 - Un panic qui traverse une fonction `extern "C"` devient une erreur, et les gestionnaires de signaux ne sont pas
   pris en charge.
 - `#[target_feature]` : les processeurs sont vus comme limités à SSE2.
 
 ### Vitesse d'exécution
 
-Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Meilleur temps
-de deux à cinq passages, machine peu chargée.
+Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Un
+passage, machine peu chargée.
 
 | Programme | × natif debug | × natif release |
 |---|---|---|
 | Itérateurs et closures | 0,04 | 6 |
-| `for` sur un intervalle | 0,1 | 1 |
+| `for` sur un intervalle | 0,2 | 1 |
 | `Vec` : `push` et somme | 0,2 | 4 |
 | Arithmétique | 0,8 | 1 |
-| Matrices de flottants | 1,1 | 25 |
-| Crible (accès indexés) | 1,2 | 5 |
-| Tri de `std` | 1,4 | 42 |
-| Lecture de texte | 4,4 | 93 |
-| Appels virtuels | 11 | 15 |
-| Appels récursifs | 14 | 29 |
-| **Moyenne géométrique** | **1,0** | **10** |
+| Tri de `std` | 0,9 | 28 |
+| Matrices de flottants | 1,0 | 21 |
+| Crible (accès indexés) | 1,1 | 4 |
+| Appels virtuels | 1,6 | 2 |
+| Appels récursifs | 2,2 | 5 |
+| Lecture de texte | 2,9 | 53 |
+| **Moyenne géométrique** | **0,6** | **6** |
 
-Les moyennes étaient de 50 et 530 sans optimisation de l'IL, et de 10 et 86 avec l'optimiseur sans JIT. Les appels
-sont maintenant le point faible, puisqu'ils repassent par l'interpréteur.
+Les moyennes étaient de 50 et 530 sans optimisation de l'IL, de 10 et 86 avec l'optimiseur sans JIT, et de 1,0 et 10
+quand chaque appel repassait par l'interpréteur (14 et 29 pour les appels récursifs). Le point faible est maintenant
+le code de `std` sur les octets et le texte, dont beaucoup d'opérations passent par des fonctions d'aide.
+
+Avec plusieurs threads, mesuré une ou deux fois sur 16 cœurs partagés avec d'autres programmes :
+
+| Programme | 1 thread | 8 threads |
+|---|---|---|
+| Tables de hachage et tri, 48 tâches | 2,5 s | 0,39 s (× 6,4 ; natif × 7,8) |
+| ripgrep, 44 000 fichiers Rust, chargement compris | 45 s | 12 s (46 s avec l'ancien verrou global) |
 
 Cette décision est à revoir si :
 
@@ -289,7 +306,6 @@ Cette décision est à revoir si :
 - Un `TypeId` calculé par la VM peut-il être identique à celui de rustc ? Sinon `Any` échoue à la frontière.
 - D'où viennent les 6 résultats faux non expliqués ? Au moins un (`for` sur un tableau) vient de l'erreur de
   layout décrite plus haut.
-- Des appels directs entre fonctions compilées valent-ils la complexité ajoutée au rechargement et aux panics ?
 - Les gains tiennent-ils sur un gros projet avec beaucoup de proc-macros ?
 
 Mesures reproductibles avec [`bench/`](../../bench/README.md).

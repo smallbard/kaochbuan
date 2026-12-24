@@ -141,7 +141,7 @@ impl Builder {
                 Ok(v)
             });
             match done {
-                Ok(v) => { let m = self.machine.get(); m.inside(|| if let Some(b) = &m.bridge { for (w, (f, sizes)) in wants.iter().zip(v) { b.install(m, w.id, f, &sizes); } }); }
+                Ok(v) => { let m = self.machine.get(); m.locked(|| if let Some(b) = &m.bridge { for (w, (f, sizes)) in wants.iter().zip(v) { b.install(m, w.id, f, &sizes); } }); }
                 Err(e) => if std::env::var_os("KAO_PONT_LOG").is_some() { eprintln!("[kaochbuan] {e}") },
             }
         }
@@ -162,10 +162,13 @@ unsafe extern "C" fn callback(m: usize, vt: usize, method: usize, args: *const *
             if v.size != 0 { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(v.size, v.align)); }
             r
         } else {
-            let f = b.methods.borrow()[&method];
-            resolve(&m.cx, f, GenericArgs::new_from_slice(&[v.ty.into()])).map_err(Fault::Error).and_then(|t| match t {
-                To::Inst(i) => { let e = m.entry(i); let n = m.code(e).map_err(Fault::Error)?.args.len(); let a: Vec<*const u8> = (0..n.min(8)).map(|i| *args.add(i) as *const u8).collect(); m.exec(e, &a, ret) }
-                _ => Err(Fault::Error("méthode native derrière un mandataire".into())),
+            let target = m.locked(|| {
+                let f = b.methods.borrow()[&method];
+                match resolve(&m.cx, f, GenericArgs::new_from_slice(&[v.ty.into()]))? { To::Inst(i) => { let e = m.entry(i); Ok((e, m.code(e)?.args.len())) } _ => Err("méthode native derrière un mandataire".to_owned()) }
+            });
+            target.map_err(Fault::Error).and_then(|(e, n)| {
+                let a: Vec<*const u8> = (0..n.min(8)).map(|i| *args.add(i) as *const u8).collect();
+                m.exec(e, &a, ret)
             })
         };
         match r { Ok(()) => 0, Err(f) => { if !matches!(f, Fault::Panic(_)) { m.fail(f); } 1 } }
@@ -409,11 +412,12 @@ impl<'db> Bridge<'db> {
             let m = h.get();
             let (mut text, mut status) = ([0usize; 3], 0);
             m.outside(|| status = unsafe { f(a.as_ptr(), d, &mut text) });
-            match m.failed.take() { Some(Fault::Exit(c)) => { m.exiting.set(Some(c)); return Err("sortie".into()); } Some(Fault::Error(e) | Fault::Panic(e)) => return Err(e), None => {} }
+            let t = m.thread();
+            match t.failed.take() { Some(Fault::Exit(c)) => { t.exiting.set(Some(c)); return Err("sortie".into()); } Some(Fault::Error(e) | Fault::Panic(e)) => return Err(e), None => {} }
             unsafe {
                 *a[count] = status;
                 let payload = a[count + 1] as *mut [usize; 2];
-                if status == 2 { *payload = m.unwound.get(); }
+                if status == 2 { *payload = t.unwound.get(); }
                 if status == 1 { *payload = m.text_payload(std::str::from_utf8_unchecked(std::slice::from_raw_parts(text[0] as *const u8, text[1])), text[2] == 1)?; }
             }
             Ok(())
@@ -432,7 +436,7 @@ impl<'db> Bridge<'db> {
             Op::Raise { a: Val::P(slot(state + 16)), unwind: crate::code::NONE },
             Op::Unreachable,
         ];
-        let n: &'db Code<'db> = Box::leak(Box::new(Code { keep: false, ops, frame: state as usize + 32, align: c.align, args: c.args.clone(), ret, name: c.name.clone(), starts: vec![], locals: vec![], hits: Default::default(), stale: Cell::new(true), entry: Cell::new(Some(e)), opt: None, osr: vec![], heads: vec![], jit: Default::default(), inlined: vec![] }));
+        let n: &'db Code<'db> = Box::leak(Box::new(Code { keep: false, ops, frame: state as usize + 32, align: c.align, args: c.args.clone(), ret, name: c.name.clone(), starts: vec![], locals: vec![], hits: Default::default(), stale: crate::sync::Shared::new(true), entry: crate::sync::Shared::new(Some(e)), opt: None, osr: vec![], addr: Default::default(), heads: vec![], jit: Default::default(), inlined: vec![] }));
         c.stale.set(true);
         e.code.set(Some(n));
         self.installed.set(self.installed.get() + 1);

@@ -12,7 +12,7 @@ use ide_db::{ChangeWithProcMacros, RootDatabase};
 use rustc_type_ir::{TypeSuperVisitable, TypeVisitable, TypeVisitor, inherent::IntoKind};
 use syntax::{AstNode, Edition, SourceFile, SyntaxNode, WalkEvent, ast::{self, HasName}};
 
-use crate::{code::Code, interp::{Key, Machine}, il::Inst};
+use crate::{code::{Code, Op}, interp::{Key, Machine}, il::Inst};
 
 /// Modification d'un fichier source.
 pub struct Edit {
@@ -301,7 +301,7 @@ impl<'db> Machine<'db> {
     /// `db` doit être la base de cette machine, sans autre poignée ; aucun autre code ne doit s'en servir
     /// en dehors de la machine.
     pub unsafe fn reload(&self, db: *mut RootDatabase, files: &[Edit]) -> Option<Report> {
-        self.inside(|| (self.translating.get() == 0).then(|| unsafe { self.reload_alone(db, files) }))
+        self.alone(|| unsafe { self.reload_alone(db, files) })
     }
     unsafe fn reload_alone(&self, db: *mut RootDatabase, files: &[Edit]) -> Report {
         let mut r = Report::default();
@@ -400,6 +400,7 @@ impl<'db> Machine<'db> {
                 _ => r.wide = true,
             }
         }
+        if r.wide { self.epoch.set(self.epoch.get() + 1); }
         // Un type qui dépend d'une constante ou d'un `impl` peut avoir bougé sans que sa définition change.
         if r.wide {
             let lost = |d: Def<'db>| match d { Def::Fn(f) => gone.contains(&InferBodyId::from(f)), Def::Closure(o) | Def::Item(o) => gone.contains(&o), Def::Type(_) => false };
@@ -423,8 +424,12 @@ impl<'db> Machine<'db> {
                 if self.inst_mentions(i, &retire) { out.push(*i); continue; }
                 let hit = matches!(i, Inst::Fn(f, _) if changed.contains(&InferBodyId::from(*f)));
                 if hit || r.wide && self.inst_mentions(i, &workspace) {
-                    if let Some(c) = e.code.take() { c.stale.set(true); if hit { again.push(*e); } }
-                } else if r.wide && let Some(c) = e.code.get() { c.forget_targets(); }
+                    if let Some(c) = e.code.replace(None) { c.stale.set(true); if hit { again.push(*e); } }
+                } else if r.wide && let Some(c) = e.code.get() {
+                    c.forget_targets();
+                    // Le code machine contient ses cibles virtuelles : les prochains appels en auront un neuf.
+                    if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) { e.code.set(None); c.stale.set(true); }
+                }
             }
             for i in out {
                 let Some(e) = entries.remove(&i) else { continue };

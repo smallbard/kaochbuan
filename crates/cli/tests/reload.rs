@@ -182,3 +182,32 @@ fn files_come_and_go() {
     p.save("mod nouveau; pub fn etape() -> String { format!(\"v6 {}\", nouveau::n()) }");
     p.expect("v6 6 suite");
 }
+
+/// Des récursions compilées en code machine, en cours dans quatre threads au moment des rechargements.
+#[test]
+fn compiled_calls_are_replaced() {
+    let main = r#"
+mod jeu;
+fn main() {
+    for _ in 0..3 { std::thread::spawn(|| loop { std::hint::black_box(jeu::etape()); }); }
+    loop { println!("{}", jeu::etape()); std::thread::sleep(std::time::Duration::from_millis(5)); }
+}
+"#;
+    let jeu = |v: u32, k: u64| format!(r#"
+trait Q {{ fn q(&self, n: u64) -> u64; }}
+struct A; struct B;
+impl Q for A {{ fn q(&self, n: u64) -> u64 {{ feuille(n) }} }}
+impl Q for B {{ fn q(&self, n: u64) -> u64 {{ feuille(n) + {k} - {k} }} }}
+fn feuille(n: u64) -> u64 {{ let mut s = 0; let mut i = 0; while i < n % 3 + 1 {{ s += {k}; i += 1; }} s / (n % 3 + 1) }}
+fn arbre(n: u64, q: &[&dyn Q; 2]) -> u64 {{ if n == 0 {{ q[0].q(n) }} else {{ let a = arbre(n - 1, q); let b = arbre(n - 1, q); if n % 2 == 0 {{ a.max(b) }} else {{ q[(n % 2) as usize].q(n) }} }} }}
+pub fn etape() -> String {{ format!("v{v} {{}}", arbre(9, &[&A, &B])) }}
+"#);
+    let p = Live::start("appels", main, &jeu(1, 1));
+    p.expect("v1 1");
+    for i in 2..12u32 {
+        // Le temps que le code machine soit en place.
+        std::thread::sleep(Duration::from_millis(150));
+        p.save(&jeu(i, i as u64 * 7));
+        p.expect(&format!("v{i} {}", i * 7));
+    }
+}

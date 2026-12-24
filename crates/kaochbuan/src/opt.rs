@@ -65,6 +65,8 @@ pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
         Op::DropAt { p, .. } => vec![Escape(p)],
         Op::Catch { args, d, .. } => args.iter_mut().map(|a| Read(a, 8)).chain([Write(d, 4)]).collect(),
         Op::Raise { a, .. } => vec![Read(a, 16)],
+        Op::Load { d, p, n } => vec![Read(p, 8), Write(d, *n as usize)],
+        Op::Store { p, s, n, .. } => vec![Read(p, 8), Read(s, *n as usize)],
         Op::Jump(_) | Op::Yield | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) => vec![],
         Op::Fast { .. } | Op::FastBr { .. } | Op::FastOv { .. } | Op::FastAssert { .. } | Op::Tick(_) | Op::Jit { .. } | Op::Failed => unreachable!("produit par `emit`"),
     }
@@ -719,7 +721,7 @@ impl<'db> Ir<'db> {
         let osr = self.roots.iter().map(|(pc, b)| (*pc, starts[*b as usize])).collect();
         Code { keep: false,
             ops, frame: self.frame.next_multiple_of(16), align: old.align, args: old.args.clone(), ret: old.ret, name: old.name.clone(),
-            starts: vec![], locals: vec![], hits: Default::default(), stale: Default::default(), heads: vec![], jit: Default::default(), entry: Default::default(), osr, inlined: self.inlined, opt: Some(Box::new(kept)),
+            starts: vec![], locals: vec![], hits: Default::default(), stale: Default::default(), heads: vec![], addr: Default::default(), jit: Default::default(), entry: Default::default(), osr, inlined: self.inlined, opt: Some(Box::new(kept)),
         }
     }
 }
