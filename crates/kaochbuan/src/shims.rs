@@ -297,9 +297,13 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                 if fields.is_empty() {
                     b.block(vec![], Term::Call { func: Callee::Fn(method("write_str")?, GenericArgs::empty()), args: vec![Operand::Copy(2.into()), text(&title, str_ref)], dest: RET.into(), target: done, unwind: None, at: None })
                 } else {
-                    let f = method(if tuple { "debug_tuple_fields_finish" } else { "debug_struct_fields_finish" })?;
+                    // Depuis Rust 1.101, une seule fonction, où les noms des champs suivent le titre : "Point x y".
+                    let old = method("debug_tuple_fields_finish");
+                    let split = !tuple && old.is_ok();
+                    let title = if tuple || split { title } else { format!("{title} {}", names.join(" ")) };
+                    let f = match old { Ok(f) if tuple => f, _ => method("debug_struct_fields_finish")? };
                     let fsig = cx.open(cx.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip());
-                    let TyKind::Ref(_, values, _) = fsig.inputs()[if tuple { 2 } else { 3 }].kind() else { bail!("signature de {title}") };
+                    let TyKind::Ref(_, values, _) = fsig.inputs()[if split { 3 } else { 2 }].kind() else { bail!("signature de {title}") };
                     let TyKind::Slice(dynamic) = values.kind() else { bail!("signature de {title}") };
                     let array = |t: Ty<'db>| Ty::new_array(it, t, fields.len() as u64);
                     let mut stmts = vec![];
@@ -316,7 +320,7 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                         Operand::Copy(s.into())
                     };
                     let mut args = vec![Operand::Copy(2.into()), text(&title, str_ref)];
-                    if !tuple { args.push(slice(&mut b, str_ref, names.iter().map(|n| text(n, str_ref)).collect())); }
+                    if split { args.push(slice(&mut b, str_ref, names.iter().map(|n| text(n, str_ref)).collect())); }
                     args.push(slice(&mut b, dynamic, items));
                     b.block(stmts, Term::Call { func: Callee::Fn(f, GenericArgs::empty()), args, dest: RET.into(), target: done, unwind: None, at: None })
                 }
