@@ -4,10 +4,10 @@ use std::path::Path;
 use hir::{Crate, DefWithBody};
 use hir_def::{DefWithBodyId, expr_store::{Body, ExpressionStoreDiagnostics}};
 
-use crate::ra_bench::{functions, load};
+use crate::ra_bench::{Front, functions, load};
 
 pub fn run(project: &Path) -> anyhow::Result<()> {
-    let (db, _vfs, _pm) = load(project)?;
+    let Front { db, .. } = load(project)?;
     hir::attach_db(&db, || {
         for krate in Crate::all(&db) {
             for m in krate.modules(&db) {

@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use hir::{Crate, DefWithBody, ModuleDef};
 use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
-use kaochbuan::{Fault, Machine, included, project::load, reload::{Edit, Report, syntax_error}};
+use kaochbuan::{Fault, Machine, included, project::{Front, load}, reload::{Edit, Report, syntax_error}};
 
 pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
 
@@ -67,11 +67,10 @@ fn main() -> anyhow::Result<()> {
 
 fn run(o: Options) -> anyhow::Result<i32> {
     let t = Instant::now();
-    let (db, vfs, macros) = load(&o.project)?;
+    let Front { db, vfs, .. } = load(&o.project)?;
     if !o.quiet { eprintln!("[kaochbuan] projet chargé en {:.1?}", t.elapsed()); }
     // La base vit autant que le processus, et ne change que par `Machine::reload`.
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));
-    std::mem::forget(macros);
     let shared: &'static RootDatabase = unsafe { &*db };
     let (main, krate, name) = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()))?;
     let args = std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<Vec<_>, _>>()?;
@@ -162,6 +161,12 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
             st.0 += 1;
             state.1.notify_all();
         } })?;
+        // Une fois le programme lancé, le chargement laisse beaucoup de mémoire inutile : un tiers sur ripgrep.
+        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || {
+            std::thread::sleep(Duration::from_secs(5));
+            // Le second passage prend ce que le premier a rendu inutile.
+            for _ in 0..2 { while !unsafe { vm.vm().tidy(vm.1) } { std::thread::sleep(Duration::from_millis(100)); } }
+        })?;
         // Chaque exécution a son thread : ses `thread_local!` repartent de zéro.
         for turn in 0.. {
             let start = Instant::now();

@@ -6,7 +6,7 @@ use hir::Crate;
 use hir_def::DefWithBodyId;
 use kaochbuan::Machine;
 
-use crate::ra_bench::{functions, load};
+use crate::ra_bench::{Front, functions, load};
 
 fn native(project: &Path, profile: &str) -> anyhow::Result<Vec<(String, u64, f64)>> {
     let out = Command::new("cargo").args(["run", "-q", "--profile", profile, "--", "speed"]).current_dir(project).output()?;
@@ -28,7 +28,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
     let filter = rest.iter().find(|a| !a.starts_with("--")).map_or("", |s| s);
     let show_il = rest.iter().any(|a| a == "--il");
     let (dev, release) = (native(project, "dev")?, native(project, "release")?);
-    let (db, _vfs, _pm) = load(project)?;
+    let Front { db, .. } = load(project)?;
     hir::attach_db(&db, || -> anyhow::Result<()> {
         let mut fns = HashMap::new();
         for krate in Crate::all(&db).into_iter().filter(|k| k.origin(&db).is_local()) {

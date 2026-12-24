@@ -19,6 +19,7 @@ hir-expand = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-1
 hir-ty = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 ide-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 load-cargo = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
+proc-macro-api = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 project-model = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }

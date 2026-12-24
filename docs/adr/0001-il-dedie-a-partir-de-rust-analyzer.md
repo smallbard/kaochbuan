@@ -137,7 +137,7 @@ l'alignement de chaque type avec les siens et refuse les fonctions qui diffèren
 
 Cargo compile le C des dépendances en lançant leurs `build.rs`, ce qui a lieu de toute façon au chargement. Au
 premier symbole absent du processus, la VM demande à Cargo quelles bibliothèques lier, les réunit en un objet partagé
-dans `target/kaochbuan/c` et le charge. Les `#[link(name = …)]` sont suivis de la même façon. Un programme sans C ne
+dans `~/.cache/kaochbuan/c` et le charge. Les `#[link(name = …)]` sont suivis de la même façon. Un programme sans C ne
 paie rien ; les autres, environ 65 ms par lancement.
 
 - **Symboles cachés :** beaucoup d'archives cachent leurs symboles aux autres objets. La VM les lit dans la table

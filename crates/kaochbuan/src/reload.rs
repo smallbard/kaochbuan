@@ -210,7 +210,10 @@ impl<'db> Machine<'db> {
         }
     }
     fn in_workspace(&self, d: Def<'db>) -> bool {
-        self.is_local(match d { Def::Fn(f) => f.krate(self.cx.db), Def::Closure(o) | Def::Item(o) => owner_crate(self, o), Def::Type(a) => a.module(self.cx.db).krate(self.cx.db) })
+        self.is_local(self.def_crate(d))
+    }
+    fn def_crate(&self, d: Def<'db>) -> base_db::Crate {
+        match d { Def::Fn(f) => f.krate(self.cx.db), Def::Closure(o) | Def::Item(o) => owner_crate(self, o), Def::Type(a) => a.module(self.cx.db).krate(self.cx.db) }
     }
     /// Vrai pour le code que l'utilisateur peut modifier : il ne doit pas être recopié chez ses appelants.
     pub fn editable(&self, i: &Inst<'db>) -> bool { self.live && matches!(*i, Inst::Fn(f, _) if self.is_local(f.krate(self.cx.db))) }
@@ -302,6 +305,17 @@ impl<'db> Machine<'db> {
     /// en dehors de la machine.
     pub unsafe fn reload(&self, db: *mut RootDatabase, files: &[Edit]) -> Option<Report> {
         self.alone(|| unsafe { self.reload_alone(db, files) })
+    }
+    /// Rend au système la mémoire de l'analyse qui ne sert plus. rust-analyzer n'oublie ses résultats en trop qu'à
+    /// la modification suivante : on lui en simule une. Faux si une traduction est en cours : à retenter.
+    ///
+    /// # Safety
+    /// Comme `reload`.
+    pub unsafe fn tidy(&self, db: *mut RootDatabase) -> bool {
+        let done = self.alone(|| unsafe { salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW); self.cx.refresh(); }).is_some();
+        // Les arbres syntaxiques sont détruits par un autre thread.
+        if done { std::thread::sleep(std::time::Duration::from_millis(100)); unsafe { libc::malloc_trim(0); } }
+        done
     }
     unsafe fn reload_alone(&self, db: *mut RootDatabase, files: &[Edit]) -> Report {
         let mut r = Report::default();
@@ -458,6 +472,24 @@ impl<'db> Machine<'db> {
         r.changed.sort();
         r.times[2] = start.elapsed();
         r
+    }
+    /// Passe à un autre projet chargé dans la même base. Seul reste ce qui ne dépend que des crates de `kept`, que les
+    /// deux projets voient de la même façon. Aucun programme ne doit tourner.
+    pub fn switch(&mut self, project: &std::path::Path, krate: base_db::Crate, kept: &HashSet<base_db::Crate>) {
+        self.libs = crate::libs::Libs::of(project);
+        let layouts = std::mem::take(&mut self.cx.layouts);
+        self.cx = crate::ty::Cx::new(self.cx.db, crate::ty::Cx::env_empty(krate), false);
+        self.cx.layouts = layouts;
+        self.version.set(self.version.get() + 1);
+        self.epoch.set(self.epoch.get() + 1);
+        let lost = |d: Def<'db>| !kept.contains(&self.def_crate(d));
+        *self.known.borrow_mut() = Default::default();
+        self.tracked.borrow_mut().clear();
+        self.bodies.borrow_mut().retain(|k, _| kept.contains(&owner_crate(self, self.owner(k))));
+        self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
+        self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
+        self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
+        self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
     }
     /// Ajoute ou retire un fichier de la racine de son paquet, sans toucher aux autres racines.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {

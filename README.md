@@ -21,4 +21,5 @@ Le code C compilé par les `build.rs` des dépendances est chargé à la demande
 | `--quiet` | Masque les messages de chargement |
 
 - [`docs/adr/`](docs/adr/) : décisions d'architecture
+- Cache commun à tous les projets : `~/.cache/kaochbuan`, ou le dossier donné par `KAO_CACHE`
 - [`bench/`](bench/) : mesures de vitesse et test d'exactitude

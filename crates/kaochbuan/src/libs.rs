@@ -44,7 +44,7 @@ impl Libs {
     /// L'adresse est-elle dans un objet que nous avons réuni ? Du code compilé à part en aurait une autre copie.
     pub fn owns(&self, p: usize) -> bool {
         let mut i: libc::Dl_info = unsafe { std::mem::zeroed() };
-        unsafe { libc::dladdr(p as *const _, &mut i) != 0 && !i.dli_fname.is_null() && CStr::from_ptr(i.dli_fname).to_string_lossy().contains("/target/kaochbuan/c/") }
+        unsafe { libc::dladdr(p as *const _, &mut i) != 0 && !i.dli_fname.is_null() && Path::new(CStr::from_ptr(i.dli_fname).to_string_lossy().as_ref()).starts_with(dir()) }
     }
     /// Adresse d'un symbole. `link` : bibliothèques nommées par les attributs de son bloc `extern`.
     pub fn find(&self, name: &str, link: impl FnOnce() -> Vec<Lib>) -> Res<Option<usize>> {
@@ -55,7 +55,7 @@ impl Libs {
         if let Some(p) = s.symbol(name) { return Ok(Some(p)); }
         let new: Vec<Lib> = link().into_iter().filter(|l| !s.loaded.iter().any(|o| o.name == l.name)).collect();
         if !new.is_empty() {
-            let h = load(project, &new, &s.dirs)?;
+            let h = load(&new, &s.dirs)?;
             s.hidden.extend(h);
             s.loaded.extend(new);
             if let Some(p) = s.symbol(name) { return Ok(Some(p)); }
@@ -65,11 +65,14 @@ impl Libs {
     }
 }
 
+/// Bibliothèques réunies, nommées par leur contenu : deux projets qui lient les mêmes partagent le fichier.
+fn dir() -> std::path::PathBuf { crate::project::cache().join("c") }
+
 /// Charge tout ce que les scripts de construction du projet ont demandé de lier.
 fn load_all(project: &Path, s: &mut State) -> Res<()> {
     // Même commande que rust-analyzer, pour retrouver les mêmes scripts avec les mêmes options.
     let ask = |more: &[&str]| Command::new("cargo").args(["check", "--quiet", "--workspace", "--message-format=json", "--offline", "--keep-going"]).args(more)
-        .env("RUSTC_BOOTSTRAP", "1").current_dir(project).stdin(Stdio::null()).output().map_err(|e| format!("cargo check : {e}"));
+        .arg("--target-dir").arg(crate::project::cargo_dir()).env("RUSTC_BOOTSTRAP", "1").current_dir(project).stdin(Stdio::null()).output().map_err(|e| format!("cargo check : {e}"));
     let mut out = ask(&["-Zunstable-options", "--compile-time-deps", "--all-targets"])?;
     if !out.status.success() && out.stdout.is_empty() { out = ask(&[])?; }
     let mut libs = vec![];
@@ -88,7 +91,7 @@ fn load_all(project: &Path, s: &mut State) -> Res<()> {
         }
     }
     if libs.is_empty() { return Ok(()); }
-    s.hidden = load(project, &libs, &s.dirs)?;
+    s.hidden = load(&libs, &s.dirs)?;
     s.loaded.extend(libs);
     Ok(())
 }
@@ -97,11 +100,11 @@ fn load_all(project: &Path, s: &mut State) -> Res<()> {
 pub fn included(p: &Path) -> bool { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).contains(p) }
 
 /// Réunit ces bibliothèques en un objet partagé et le charge, visible de tous les suivants. Rend ses symboles cachés.
-fn load(project: &Path, libs: &[Lib], dirs: &[String]) -> Res<HashMap<String, usize>> {
+fn load(libs: &[Lib], dirs: &[String]) -> Res<HashMap<String, usize>> {
     let mut h = std::hash::DefaultHasher::new();
     (libs, dirs).hash(&mut h);
     for p in libs.iter().filter_map(|l| l.archive(dirs)) { if let Ok(m) = p.metadata() { (m.len(), m.modified().ok()).hash(&mut h); } }
-    let dir = project.join("target/kaochbuan/c");
+    let dir = dir();
     let so = dir.join(format!("{:016x}.so", h.finish()));
     if !so.exists() {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;

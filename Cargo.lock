@@ -807,6 +807,7 @@ dependencies = [
  "la-arena",
  "libc",
  "load-cargo",
+ "proc-macro-api",
  "project-model",
  "ra-ap-rustc_abi",
  "ra-ap-rustc_index",

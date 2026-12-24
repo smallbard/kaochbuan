@@ -84,7 +84,7 @@ fn project(name: &str) -> PathBuf {
     for (f, t) in [("Cargo.toml", "[package]\nname = \"avec-c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"), ("build.rs", BUILD), ("src/main.rs", MAIN), ("src/suffixe.txt", ""), ("c/un.c", UN), ("c/deux.c", DEUX), ("c/partage.c", PARTAGE)] { std::fs::write(dir.join(f), t).unwrap(); }
     dir
 }
-fn vm(dir: &Path) -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")); c.args(["run", "--quiet"]).arg(dir); c }
+fn vm(dir: &Path) -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")); c.args(["run", "--quiet"]).arg(dir).env("KAO_CACHE", dir.join("cache")); c }
 
 #[test]
 fn c_code_of_the_project() {
@@ -95,7 +95,7 @@ fn c_code_of_the_project() {
     for turn in 0..2 {
         let r = vm(&dir).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&native.stdout), "passage {turn} : {}", String::from_utf8_lossy(&r.stderr));
-        assert_eq!(std::fs::read_dir(dir.join("target/kaochbuan/c")).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.join("cache/c")).unwrap().count(), 2);
     }
     // Bibliothèque absente : la raison est donnée.
     std::fs::write(dir.join("src/main.rs"), "#[link(name = \"nulle_part\")] unsafe extern \"C\" { fn rien(); }\nfn main() { unsafe { rien() } }").unwrap();
@@ -106,7 +106,7 @@ fn c_code_of_the_project() {
 #[test]
 fn changed_c_code_restarts() {
     let dir = project("libs-watch");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["watch", "--no-check"]).arg(&dir).args(["--", "reste"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["watch", "--no-check"]).arg(&dir).args(["--", "reste"]).env("KAO_CACHE", dir.join("cache")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let out = child.stdout.take().unwrap();
     let (tx, rx) = channel();
     std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| { let _ = tx.send(l); }));

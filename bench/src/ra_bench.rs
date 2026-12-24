@@ -13,7 +13,7 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     let with_deps = rest.iter().any(|a| a == "--deps");
 
     let t = Instant::now();
-    let (mut db, vfs, _proc_macros) = load(project)?;
+    let Front { mut db, vfs, .. } = load(project)?;
     println!("== rust-analyzer\n  chargement du projet        : {:.1?}", t.elapsed());
 
     let t = Instant::now();
@@ -59,7 +59,7 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     Ok(())
 }
 
-pub use kaochbuan::project::load;
+pub use kaochbuan::project::{Front, load};
 
 /// Le texte du MIR sert à vérifier qu'on mesure bien la nouvelle version.
 fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyhow::Result<String> {
