@@ -7,5 +7,9 @@ reprendre à chaque changement de version ; `grep -rn "kaochbuan :" vendor` mont
 |---|---|
 | `hir-def` | Le constructeur d'une structure tuple disparaissait quand elle et ses champs étaient réservés à deux modules différents (`pub(in super::super) struct S(pub(super) u8)`) |
 | `hir-expand` | `include_bytes!` ne lisait pas le fichier, et `include_str!` rendait une chaîne vide pour tout fichier autre que Rust |
+| `hir-expand` | `println!`, `eprintln!` et `writeln!` perdaient le saut de ligne quand leur format était une chaîne brute ou une macro (`println!(concat!(…))`) |
+| `hir-ty` | Une variante écrite par un alias de type (`type A = Cow<str>; A::Borrowed("")`) faisait perdre les captures de la fermeture |
+| `hir-ty` | Un type associé hérité de l'implémentation spécialisée (`Fuse<I>` pour `I: FusedIterator`) restait inconnu |
+| `hir-ty` | Un paramètre générique constant passé comme argument (`_mm_slli_si128(a, 2)`) n'avait pas de valeur |
 
 Si une version de rust-analyzer corrige un de ces points, supprimer la copie et sa ligne dans `[patch]`.

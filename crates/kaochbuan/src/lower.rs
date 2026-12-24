@@ -257,9 +257,14 @@ impl<'a, 'db> Lower<'a, 'db> {
             if c.is_by_ref() { to.push(Proj::Deref); }
             caps.push((l, self.capture_projs(&c.place)?, to));
         }
+        // Variables d'une fonction englobante : absentes des captures, elles seraient lues sans avoir été écrites.
+        let outer: HashMap<Local, String> = self.bindings.iter().filter(|(b, _)| self.store.binding_owner(**b) != Some(e)).map(|(b, l)| (*l, self.store[*b].name.as_str().to_owned())).collect();
         let mut err = None;
         for_places(&mut self.body, |p| {
-            if !caps.iter().any(|c| c.0 == p.local) { return; }
+            if !caps.iter().any(|c| c.0 == p.local) {
+                if let Some(n) = outer.get(&p.local) { err = Some(format!("la fermeture utilise {n} sans que rust-analyzer l'ait capturée")); }
+                return;
+            }
             match caps.iter().find(|(l, from, _)| *l == p.local && p.proj.starts_with(from)) {
                 Some((_, from, to)) => { let rest = p.proj[from.len()..].to_vec(); p.local = this; p.proj = to.iter().copied().chain(rest).collect(); }
                 None => err = Some(format!("capture introuvable pour {p:?}")),
@@ -439,7 +444,10 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let fty = self.ty_adj(*callee);
                 match fty.kind() {
                     TyKind::FnDef(def, ga) => {
-                        let ops = args.iter().map(|a| self.operand(*a)).collect::<Res<Vec<_>>>()?;
+                        // `_mm_slli_si128(a, 2)` : le 2 est un paramètre générique, déjà dans `ga`.
+                        let sig = if let CallableDefId::FunctionId(f) = def.0 { Some((f, hir_def::signatures::FunctionSignature::of(self.cx.db, f))) } else { None };
+                        let consts = sig.filter(|(_, s)| args.len() > s.params.len() && !s.is_varargs()).and_then(|(f, s)| s.legacy_const_generics_indices(self.cx.db, f)).unwrap_or_default();
+                        let ops = args.iter().enumerate().filter(|(i, _)| !consts.contains(&(*i as u32))).map(|(_, a)| self.operand(*a)).collect::<Res<Vec<_>>>()?;
                         match def.0 {
                             CallableDefId::FunctionId(f) => self.call(Callee::Fn(f, ga), ops, dest)?,
                             CallableDefId::StructId(s) => self.set(d, Rvalue::Aggregate(Some(s.into()), ops)),

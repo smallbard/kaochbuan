@@ -1,9 +1,12 @@
 //! Defining `SolverContext` for next-trait-solver.
 
+use either::Either;
 use hir_def::{
-    AssocItemId,
+    AssocItemId, HasModule, ImplId, ItemContainerId, Lookup, TypeAliasId,
     signatures::{ConstSignature, TypeAliasSignature},
+    src::HasSource,
 };
+use hir_expand::name::Name;
 use rustc_next_trait_solver::delegate::SolverDelegate;
 use rustc_type_ir::{
     AliasTyKind, GenericArgKind, InferCtxtLike, InferTy, Interner, PredicatePolarity, TypeFlags,
@@ -17,6 +20,7 @@ use tracing::debug;
 use crate::{
     ParamEnvAndCrate, Span,
     db::GeneralConstId,
+    method_resolution::TraitImpls,
     next_solver::{
         AliasTy, AnyImplId, CanonicalVarKind, Clause, ClauseKind, CoercePredicate, ErrorGuaranteed,
         FreeConstAliasId, GeneralConstIdWrapper, GenericArgs, ImplOrTraitAssocTermId,
@@ -36,6 +40,44 @@ pub type Goal<'db, P> = rustc_type_ir::solve::Goal<DbInterner<'db>, P>;
 
 #[repr(transparent)]
 pub(crate) struct SolverContext<'db>(pub(crate) InferCtxt<'db>);
+
+impl<'db> SolverContext<'db> {
+    /// kaochbuan : type associé fourni par l'implémentation la plus précise que `impl_id` spécialise.
+    fn inherited_type(
+        &self,
+        impl_id: ImplId,
+        trait_assoc_id: TypeAliasId,
+        name: &Name,
+    ) -> Option<TypeAliasId> {
+        let db = self.0.interner.db;
+        let ItemContainerId::TraitId(trait_) = trait_assoc_id.loc(db).container else {
+            return None;
+        };
+        let mut parents = vec![];
+        for impls in TraitImpls::for_crate_and_deps_for_trait(db, impl_id.krate(db), trait_) {
+            impls.for_trait(trait_, |ids| {
+                let Either::Left(ids) = ids else { return };
+                for &id in ids.iter().filter(|&&id| id != impl_id) {
+                    let found = id.impl_items(db).items.iter().find_map(|(n, item)| match *item {
+                        AssocItemId::TypeAliasId(ty) if n == name => Some(ty),
+                        _ => None,
+                    });
+                    if let Some(ty) = found
+                        && db.specializes(impl_id, id)
+                    {
+                        parents.push((id, ty));
+                    }
+                }
+            });
+        }
+        let &(_, ty) = parents
+            .iter()
+            .find(|p| !parents.iter().any(|q| q.0 != p.0 && db.specializes(q.0, p.0)))?;
+        // Un `default type` reste opaque pendant le typage : une autre implémentation peut le remplacer.
+        let is_default = || ty.lookup(db).source(db).value.default_token().is_some();
+        (matches!(self.typing_mode_raw(), TypingMode::PostAnalysis) || !is_default()).then_some(ty)
+    }
+}
 
 impl<'a, 'db> From<&'a InferCtxt<'db>> for &'a SolverContext<'db> {
     fn from(infcx: &'a InferCtxt<'db>) -> Self {
@@ -201,6 +243,9 @@ impl<'db> SolverDelegate for SolverContext<'db> {
                             None
                         }
                     })
+                    // kaochbuan : type que l'implémentation hérite de celle qu'elle spécialise (`Fuse<I>`). Resté
+                    // inconnu, il rendait faux le typage du corps de ses fonctions.
+                    .or_else(|| self.inherited_type(impl_id, trait_assoc_id, &trait_assoc_data.name))
                     .or_else(|| {
                         if trait_assoc_data.ty.is_some() { Some(trait_assoc_id) } else { None }
                     })

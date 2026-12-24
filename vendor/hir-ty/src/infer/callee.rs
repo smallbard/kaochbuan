@@ -398,26 +398,22 @@ impl<'db> InferenceContext<'db> {
                 continue;
             }
 
+            // kaochbuan : la valeur était remplacée par une erreur (`_mm_slli_si128(a, 2)`).
+            let arg = args[arg_idx as usize];
+            let Some(&const_param) = const_params.get(const_idx) else {
+                self.infer_expr(arg, &Expectation::None, ExprIsRead::Yes);
+                continue;
+            };
+            let value = self.create_anon_const(arg, self.db.const_param_ty(const_param));
             if let Some(const_arg) = fn_generic_args.get(const_idx).and_then(|it| it.konst())
                 && let ConstKind::Infer(_) = const_arg.kind()
             {
-                // Instantiate the generic arg with an error type, to prevent errors from it.
-                // FIXME: Actually lower the expression as const.
                 _ = self
                     .table
                     .at(&ObligationCause::dummy())
-                    .eq(self.types.consts.error, const_arg)
+                    .eq(value, const_arg)
                     .map(|infer_ok| self.table.register_infer_ok(infer_ok));
             }
-
-            let expected = if let Some(&const_param) = const_params.get(const_idx) {
-                Expectation::has_type(self.db.const_param_ty(const_param))
-            } else {
-                Expectation::None
-            };
-
-            self.infer_expr(args[arg_idx as usize], &expected, ExprIsRead::Yes);
-            // FIXME: evaluate and unify with the const
         }
         legacy_const_generics_indices.sort_unstable();
         legacy_const_generics_indices

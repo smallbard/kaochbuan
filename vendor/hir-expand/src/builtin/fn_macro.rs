@@ -288,6 +288,13 @@ fn format_args_nl_expand(
         let (text, suffix) = lit.text_and_suffix();
         lit.text_and_suffix = Symbol::intern(&format_smolstr!("{text}\\n{suffix}"));
         tt.set_token(1, lit.into());
+    } else {
+        // kaochbuan : chaîne brute ou macro (`println!(concat!(…))`). Le saut de ligne était perdu.
+        let inner = kw.clone();
+        let nl = tt::Literal::new("{}\\n", span, tt::LitKind::Str, "");
+        return ExpandResult::ok(quote! {span =>
+            #kw ( #nl , #inner #tt )
+        });
     }
     ExpandResult::ok(quote! {span =>
         #kw #tt
