@@ -211,3 +211,70 @@ pub fn etape() -> String {{ format!("v{v} {{}}", arbre(9, &[&A, &B])) }}
         p.expect(&format!("v{i} {}", i * 7));
     }
 }
+
+/// Une tâche qui dure, et un futur neuf à chaque tour.
+const ASYNC: &str = r#"
+mod jeu;
+use std::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+fn step<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> { match f.poll(&mut Context::from_waker(Waker::noop())) { Poll::Ready(v) => Some(v), Poll::Pending => None } }
+fn run<F: Future>(f: F) -> F::Output { let mut f = pin!(f); loop { if let Some(v) = step(f.as_mut()) { return v; } } }
+fn main() {
+    let mut tache = Box::pin(jeu::tache());
+    let mut objet: Pin<Box<dyn Future<Output = u32>>> = Box::pin(jeu::objet());
+    let mut suspendu = Some(Box::pin(jeu::etape(0)));
+    let _ = step(suspendu.as_mut().unwrap().as_mut());
+    let _ = step(objet.as_mut());
+    for n in 0.. {
+        let _ = step(tache.as_mut()); let _ = step(objet.as_mut());
+        let r = std::panic::catch_unwind(|| run(jeu::etape(n))).unwrap_or("panique".into());
+        println!("{r} | {}", if n > 20 { "suite" } else { "debut" });
+        if n == 60 { let mut f = suspendu.take().unwrap(); while let Some(()) = None { } println!("ancien {}", loop { if let Some(v) = step(f.as_mut()) { break v; } }); }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+const ASYNC_JEU: &str = r#"
+use std::{future::Future, pin::Pin, task::{Context, Poll}};
+pub struct Cede(bool);
+impl Future for Cede { type Output = (); fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> { if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending } } }
+pub fn cede() -> Cede { Cede(false) }
+struct Fin(&'static str);
+impl Drop for Fin { fn drop(&mut self) { if self.0.len() > 100 { println!("{}", self.0); } } }
+pub async fn tache() { let _f = Fin("t"); let mut n = 0u64; loop { n = interne(n).await; let s = texte(n); if n % 10 == 0 { println!("tâche {s}"); } cede().await; } }
+async fn interne(n: u64) -> u64 { let _f = Fin("i"); cede().await; n + 1 }
+fn texte(n: u64) -> String { format!("t1 {}", n * 0) }
+pub async fn objet() -> u32 { let _f = Fin("o"); loop { interne(3).await; println!("objet"); } }
+pub async fn etape(n: u64) -> String { let a = milieu(n).await; cede().await; a + "!" }
+async fn milieu(n: u64) -> String { let _f = Fin("m"); cede().await; format!("v1 {}", n * 0) }
+"#;
+
+#[test]
+fn async_bodies() {
+    let p = Live::start("async", ASYNC, ASYNC_JEU);
+    p.expect("tâche t1 0");
+    p.expect("v1 0! | suite");
+    // Une fonction ordinaire change aussi pour les futurs qui existent.
+    let mut s = ASYNC_JEU.replace("t1", "t2");
+    p.save(&s);
+    p.expect("tâche t2 0");
+    // Un corps attendu par d'autres, avec une disposition plus grande : les nouveaux futurs changent.
+    s = s.replace("cede().await; format!(\"v1 {}\", n * 0)", "let t = [n; 40]; cede().await; format!(\"v2 {}\", t.len())");
+    p.save(&s);
+    p.expect("l'ancien code de milieu");
+    p.expect("v2 40! | suite");
+    p.expect("tâche t2 0");
+    // Le futur suspendu depuis le début finit sur l'ancien code.
+    p.expect("ancien v1 0!");
+    // `interne` est attendue par une tâche qui ne finit jamais : celle-ci garde l'ancienne version.
+    s = s.replace("cede().await; n + 1", "let t = [n; 9]; cede().await; cede().await; t[8] + 1000").replace("t2", "t3");
+    p.save(&s);
+    p.expect("l'ancien code de interne");
+    p.expect("tâche t3 0");
+    p.expect("objet");
+    // Erreur de type, puis retour.
+    p.save(&s.replace("t.len())", "t.inexistante())"));
+    p.expect("panique | suite");
+    p.save(&s.replace("v2", "v3"));
+    p.expect("v3 40! | suite");
+    p.expect("tâche t3 0");
+}
