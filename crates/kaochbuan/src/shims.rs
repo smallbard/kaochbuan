@@ -10,13 +10,13 @@ struct B<'a, 'db> { cx: &'a Cx<'db>, b: Body<'db> }
 impl<'db> B<'_, 'db> {
     fn local(&mut self, t: Ty<'db>) -> Local { self.b.locals.push(t); self.b.locals.len() as Local - 1 }
     fn block(&mut self, stmts: Vec<Stmt<'db>>, term: Term<'db>) -> Block { self.b.blocks.push(Bb { stmts, term }); self.b.blocks.len() as Block - 1 }
-    fn call(&mut self, func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>) -> Block { self.block(vec![], Term::Call { func, args, dest, target, unwind }) }
+    fn call(&mut self, func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>) -> Block { self.block(vec![], Term::Call { func, args, dest, target, unwind, at: None }) }
     /// `f(&p)` puis `target`.
     fn call_ref(&mut self, func: Callee<'db>, p: &Place, ty: Ty<'db>, more: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>) -> Block {
         let r = self.local(self.cx.mk_ref(ty));
         let mut args = vec![Operand::Copy(r.into())];
         args.extend(more);
-        self.block(vec![set(r, Rvalue::Addr(p.clone()))], Term::Call { func, args, dest, target, unwind })
+        self.block(vec![set(r, Rvalue::Addr(p.clone()))], Term::Call { func, args, dest, target, unwind, at: None })
     }
     fn ladder(&mut self, parts: &[Place], target: Block, pad: Option<Block>) -> Block {
         let (mut next, mut pad) = (target, pad);
@@ -59,7 +59,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
         let mut locals = vec![ret];
         locals.extend(args);
         // Le bloc 0 est l'entrée : il est rempli à la fin.
-        B { cx, b: Body { locals, args: args.len(), blocks: vec![Bb { stmts: vec![], term: Term::Unreachable }], same: vec![] } }
+        B { cx, b: Body { locals, args: args.len(), blocks: vec![Bb { stmts: vec![], term: Term::Unreachable }], same: vec![], keep: false } }
     };
     let mut b;
     match *inst {
@@ -131,18 +131,18 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
             let done = b.block(vec![], Term::Return);
             match self_ty.kind() {
                 TyKind::FnDef(d, ga) => match d.0 {
-                    CallableDefId::FunctionId(f) => b.b.blocks[0].term = Term::Call { func: Callee::Fn(f, ga), args: ops, dest: RET.into(), target: done, unwind: None },
+                    CallableDefId::FunctionId(f) => b.b.blocks[0].term = Term::Call { func: Callee::Fn(f, ga), args: ops, dest: RET.into(), target: done, unwind: None, at: None },
                     CallableDefId::StructId(s) => b.b.blocks[0] = Bb { stmts: vec![set(RET, Rvalue::Aggregate(Some(s.into()), ops))], term: Term::Return },
                     CallableDefId::EnumVariantId(v) => b.b.blocks[0] = Bb { stmts: vec![set(RET, Rvalue::Aggregate(Some(v.into()), ops))], term: Term::Return },
                 },
-                TyKind::FnPtr(..) => b.b.blocks[0].term = Term::Call { func: Callee::Ptr(Operand::Copy(this)), args: ops, dest: RET.into(), target: done, unwind: None },
+                TyKind::FnPtr(..) => b.b.blocks[0].term = Term::Call { func: Callee::Ptr(Operand::Copy(this)), args: ops, dest: RET.into(), target: done, unwind: None, at: None },
                 TyKind::Closure(id, a) => {
                     let func = Callee::Inst(Inst::Closure(id.0, GenericArgs::new_from_slice(a.as_closure().parent_args())));
                     let mut all = vec![];
                     if a.as_closure().kind() == ClosureKind::FnOnce {
                         all.push(Operand::Move(1.into()));
                         all.extend(ops);
-                        b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None };
+                        b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None, at: None };
                     } else if by_value {
                         // `call_once` sur une fermeture qui prend `&self` : on la détruit après l'appel.
                         let resume = b.block(vec![], Term::Resume);
@@ -152,7 +152,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                     } else {
                         all.push(Operand::Copy(1.into()));
                         all.extend(ops);
-                        b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None };
+                        b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None, at: None };
                     }
                 }
                 k => bail!("appel de {k:?}"),
@@ -171,6 +171,16 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                 b.call(func, std::iter::once(Operand::Move(this.into())).chain(ops).collect(), RET.into(), done, None)
             } else { b.call_ref(func, &this.into(), ty, ops, RET.into(), done, None) };
             b.b.blocks[0].term = Term::Goto(e);
+        }
+        Inst::StartPanic => {
+            let take = crate::find::trait_method(cx.db, base_db::LangCrateOrigin::Alloc, &["panicking", "PanicPayload"], "take_box").ok_or("PanicPayload introuvable")?;
+            let sig = cx.db.callable_item_signature(CallableDefId::FunctionId(take)).instantiate_identity().skip_norm_wip();
+            let object = cx.panic_payload().ok_or("type de PanicPayload")?;
+            let any = cx.open(sig).output();
+            b = new(Ty::new_uint(cx.it(), rustc_type_ir::UintTy::U32), &[cx.mk_ref(object)]);
+            let payload = b.local(any);
+            let raise = b.block(vec![], Term::Raise(Operand::Copy(payload.into())));
+            b.b.blocks[0].term = Term::Call { func: Callee::Fn(take, GenericArgs::new_from_slice(&[object.into()])), args: vec![Operand::Copy(1.into())], dest: payload.into(), target: raise, unwind: None, at: None };
         }
         Inst::Derive(k, f, ty, args) => { b = derive(cx, k, f, ty, args, new)?; }
     }
@@ -202,7 +212,6 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
         let fields: Vec<(Place, Place, Ty<'db>)> = (0..n).map(|i| { let p = Proj::Field(v, i); Ok((this.then(p), other.then(p), cx.field_ty(ty, v, i)?)) }).collect::<Res<_>>()?;
         let entry = match k {
             Derived::Clone | Derived::Default => {
-                if k == Derived::Default && is_enum { bail!("derive(Default) sur une énumération"); }
                 let tmp: Vec<Local> = fields.iter().map(|f| b.local(f.2)).collect();
                 let mut next = b.block(vec![set(RET, Rvalue::Aggregate(id, tmp.iter().map(|l| Operand::Move((*l).into())).collect()))], Term::Return);
                 let mut pads = vec![b.block(vec![], Term::Resume)];
@@ -243,11 +252,54 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                 for (p, _, t) in fields.iter().rev() { let u = b.local(cx.unit()); next = b.call_ref(on(*t), p, *t, vec![Operand::Copy(2.into())], u.into(), next, None); }
                 next
             }
-            Derived::Debug => bail!("derive(Debug)"),
+            Derived::Debug => {
+                // `f.debug_struct_fields_finish(nom, &[champs], &[&dyn Debug])`, ou seulement le nom.
+                let TyKind::Ref(_, fmt, _) = sig.inputs()[1].kind() else { bail!("Formatter attendu") };
+                let TyKind::Adt(fmt, _) = fmt.kind() else { bail!("Formatter attendu") };
+                let method = |m: &str| crate::find::inherent(cx.db, fmt.def_id(), m).ok_or_else(|| format!("Formatter::{m} introuvable"));
+                let text = |s: &str, t| Operand::Const(Const::Str(s.as_bytes().into()), t);
+                let str_ref = cx.mk_ref(Ty::new(it, TyKind::Str));
+                let title = match id { Some(v) => variant_name(cx, v), None => String::new() };
+                let names: Vec<String> = match id { Some(v) => v.fields(cx.db).fields().iter().map(|(_, d)| d.name.as_str().to_owned()).collect(), None => vec![] };
+                let tuple = id.is_none_or(|v| v.fields(cx.db).shape != hir_def::item_tree::FieldsShape::Record);
+                if fields.is_empty() {
+                    b.block(vec![], Term::Call { func: Callee::Fn(method("write_str")?, GenericArgs::empty()), args: vec![Operand::Copy(2.into()), text(&title, str_ref)], dest: RET.into(), target: done, unwind: None, at: None })
+                } else {
+                    let f = method(if tuple { "debug_tuple_fields_finish" } else { "debug_struct_fields_finish" })?;
+                    let fsig = cx.open(cx.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip());
+                    let TyKind::Ref(_, values, _) = fsig.inputs()[if tuple { 2 } else { 3 }].kind() else { bail!("signature de {title}") };
+                    let TyKind::Slice(dynamic) = values.kind() else { bail!("signature de {title}") };
+                    let array = |t: Ty<'db>| Ty::new_array(it, t, fields.len() as u64);
+                    let mut stmts = vec![];
+                    let mut items = vec![];
+                    for (p, _, t) in &fields {
+                        // Une référence de plus : le champ peut ne pas être dimensionné.
+                        let (r, rr, o) = (b.local(cx.mk_ref(*t)), b.local(cx.mk_ref(cx.mk_ref(*t))), b.local(dynamic));
+                        stmts.extend([set(r, Rvalue::Addr(p.clone())), set(rr, Rvalue::Addr(r.into())), set(o, Rvalue::Cast(Cast::Unsize, Operand::Copy(rr.into())))]);
+                        items.push(Operand::Copy(o.into()));
+                    }
+                    let mut slice = |b: &mut B<'_, 'db>, t: Ty<'db>, items: Vec<Operand<'db>>| {
+                        let (a, r, s) = (b.local(array(t)), b.local(cx.mk_ref(array(t))), b.local(cx.mk_ref(Ty::new_slice(it, t))));
+                        stmts.extend([set(a, Rvalue::Aggregate(None, items)), set(r, Rvalue::Addr(a.into())), set(s, Rvalue::Cast(Cast::Unsize, Operand::Copy(r.into())))]);
+                        Operand::Copy(s.into())
+                    };
+                    let mut args = vec![Operand::Copy(2.into()), text(&title, str_ref)];
+                    if !tuple { args.push(slice(&mut b, str_ref, names.iter().map(|n| text(n, str_ref)).collect())); }
+                    args.push(slice(&mut b, dynamic, items));
+                    b.block(stmts, Term::Call { func: Callee::Fn(f, GenericArgs::empty()), args, dest: RET.into(), target: done, unwind: None, at: None })
+                }
+            }
         };
         cases.push((v.unwrap_or(0) as u128, entry));
     }
     if !is_enum { b.b.blocks[0].term = Term::Goto(cases[0].1); return Ok(b); }
+    if k == Derived::Default {
+        let TyKind::Adt(a, _) = ty.kind() else { bail!("derive(Default)") };
+        let AdtId::EnumId(e) = a.def_id() else { bail!("derive(Default)") };
+        let v = crate::find::default_variant(cx.db, e).ok_or("variante par défaut introuvable")?;
+        b.b.blocks[0].term = Term::Goto(cases[v as usize].1);
+        return Ok(b);
+    }
     let (x, y, c) = (b.local(ut), b.local(ut), b.local(bt));
     let dead = b.block(vec![], Term::Unreachable);
     let same = b.block(vec![set(x, Rvalue::Variant(this.clone()))], Term::Switch { op: Operand::Copy(x.into()), cases, other: dead });
@@ -282,4 +334,13 @@ fn ordering_value<'db>(cx: &Cx<'db>, k: Derived, ret: Ty<'db>, ordering: Ty<'db>
     let some = cx.variant(adt(ret)?, Some(1))?;
     let bits = [0xffu128, 0, 1][i as usize];
     Ok(vec![set(RET, Rvalue::Aggregate(Some(some), vec![Operand::Const(Const::Bits(bits), ordering)]))])
+}
+
+fn variant_name(cx: &Cx<'_>, v: VariantId) -> String {
+    use hir_def::signatures::{StructSignature, UnionSignature};
+    match v {
+        VariantId::EnumVariantId(v) => { let l = hir_def::Lookup::lookup(&v, cx.db); l.name.as_str().to_owned() }
+        VariantId::StructId(s) => StructSignature::of(cx.db, s).name.as_str().to_owned(),
+        VariantId::UnionId(u) => UnionSignature::of(cx.db, u).name.as_str().to_owned(),
+    }
 }

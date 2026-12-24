@@ -28,7 +28,7 @@ impl Place {
 }
 impl From<Local> for Place { fn from(local: Local) -> Place { Place { local, proj: vec![] } } }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Const<'db> {
     /// Entier, booléen, caractère ou flottant, par ses bits.
     Bits(u128),
@@ -40,17 +40,20 @@ pub enum Const<'db> {
     /// Adresse d'une statique.
     Static(StaticId),
     Param(ns::Const<'db>),
+    /// `offset_of!(type, champs)`.
+    Offset(ns::Ty<'db>, Box<[String]>),
     /// Expression évaluée une seule fois : `const { … }`.
     Inline(InferBodyId<'db>, ExprId),
     /// Adresse d'une expression promue en statique : `&5`.
     Promoted(InferBodyId<'db>, ExprId),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Operand<'db> { Copy(Place), Move(Place), Const(Const<'db>, Ty<'db>) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bin { Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge }
+impl Bin { pub fn is_cmp(self) -> bool { matches!(self, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) } }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Un { Not, Neg }
@@ -66,7 +69,7 @@ pub enum Cast {
     Bits,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Rvalue<'db> {
     Use(Operand<'db>),
     /// Adresse d'une place, avec ses métadonnées.
@@ -90,10 +93,10 @@ pub enum Rvalue<'db> {
     Len(Place),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Stmt<'db> { pub dest: Place, pub rv: Rvalue<'db> }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Callee<'db> {
     Fn(FunctionId, GenericArgs<'db>),
     Ptr(Operand<'db>),
@@ -101,25 +104,52 @@ pub enum Callee<'db> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Check { Overflow(Bin), NegOverflow, Bounds, DivZero, RemZero }
+pub enum Check { Overflow(Bin), NegOverflow, /// Indice et longueur.
+    Bounds(Local, Local), DivZero, RemZero }
 
-#[derive(Clone)]
+/// Expression à l'origine d'un appel, pour en donner la position.
+pub type At = Option<ExprId>;
+
+#[derive(Clone, PartialEq)]
 pub enum Term<'db> {
     Goto(Block),
     Switch { op: Operand<'db>, cases: Vec<(u128, Block)>, other: Block },
-    Assert { cond: Operand<'db>, expected: bool, check: Check, target: Block, unwind: Option<Block> },
+    Assert { cond: Operand<'db>, expected: bool, check: Check, target: Block, unwind: Option<Block>, at: At },
     Drop { place: Place, target: Block, unwind: Option<Block> },
-    Call { func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block> },
+    Call { func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>, at: At },
+    /// Lance le déroulement avec cette charge (`Box<dyn Any + Send>`).
+    Raise(Operand<'db>),
     Return,
     /// Poursuit le déroulement chez l'appelant.
     Resume,
     Unreachable,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Bb<'db> { pub stmts: Vec<Stmt<'db>>, pub term: Term<'db> }
 
-#[derive(Clone)]
+impl<'db> Operand<'db> { fn constant(&self) -> Option<&Const<'db>> { match self { Operand::Const(c, _) => Some(c), _ => None } } }
+impl<'db> Bb<'db> {
+    /// Toutes les constantes du bloc.
+    pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) {
+        let mut op = |o: &Operand<'db>| if let Some(c) = o.constant() { f(c) };
+        for s in &self.stmts {
+            match &s.rv {
+                Rvalue::Use(a) | Rvalue::Un(_, a) | Rvalue::Cast(_, a) | Rvalue::Union(_, a) | Rvalue::Repeat(a) => op(a),
+                Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { op(a); op(b); }
+                Rvalue::Aggregate(_, v) => v.iter().for_each(&mut op),
+                Rvalue::Addr(_) | Rvalue::Variant(_) | Rvalue::Discr(_) | Rvalue::Len(_) => {}
+            }
+        }
+        match &self.term {
+            Term::Switch { op: a, .. } | Term::Assert { cond: a, .. } | Term::Raise(a) => op(a),
+            Term::Call { func, args, .. } => { if let Callee::Ptr(a) = func { op(a); } args.iter().for_each(op); }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Body<'db> {
     pub locals: Vec<Ty<'db>>,
     /// Nombre de paramètres : registres `1..=args`.
@@ -128,6 +158,8 @@ pub struct Body<'db> {
     /// Types que rust-analyzer juge différents (attendu, trouvé) alors qu'ils peuvent être égaux une fois
     /// concrets, par exemple avec des types associés spécialisés. Vérifiés à l'instanciation.
     pub same: Vec<(Ty<'db>, Ty<'db>)>,
+    /// Contient des temporaires qui vivent autant que le programme.
+    pub keep: bool,
 }
 
 /// Ce que l'on peut appeler : une fonction instanciée, ou du code fabriqué par la VM.
@@ -149,6 +181,8 @@ pub enum Inst<'db> {
     ClosurePtr(Ty<'db>),
     /// Corps d'une méthode dérivée (`derive`) ou fournie par le compilateur.
     Derive(Derived, FunctionId, Ty<'db>, GenericArgs<'db>),
+    /// `__rust_start_panic` : prend la charge et lance le déroulement.
+    StartPanic,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -182,6 +216,7 @@ impl fmt::Debug for Operand<'_> {
                 Const::Item(..) => write!(f, "const"),
                 Const::Static(_) => write!(f, "&static"),
                 Const::Param(_) => write!(f, "param"),
+                Const::Offset(t, n) => write!(f, "offset_of({t:?}, {n:?})"),
                 Const::Inline(..) => write!(f, "const{{}}"),
                 Const::Promoted(..) => write!(f, "&promu"),
             },
@@ -212,9 +247,10 @@ impl fmt::Debug for Term<'_> {
         match self {
             Term::Goto(b) => write!(f, "goto b{b}"),
             Term::Switch { op, cases, other } => write!(f, "switch {op:?} {cases:?} sinon b{other}"),
-            Term::Assert { cond, expected, check, target, unwind } => write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, déroule {unwind:?}"),
+            Term::Assert { cond, expected, check, target, unwind, .. } => write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, déroule {unwind:?}"),
             Term::Drop { place, target, unwind } => write!(f, "drop {place:?} -> b{target}, déroule {unwind:?}"),
-            Term::Call { args, dest, target, unwind, func } => {
+            Term::Raise(o) => write!(f, "panique {o:?}"),
+            Term::Call { args, dest, target, unwind, func, .. } => {
                 let n = match func { Callee::Fn(id, _) => format!("{id:?}"), Callee::Ptr(o) => format!("*{o:?}"), Callee::Inst(_) => "shim".into() };
                 write!(f, "{dest:?} = call {n}{args:?} -> b{target}, déroule {unwind:?}")
             }

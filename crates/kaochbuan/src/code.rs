@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 
 use either::Either;
-use hir_def::{CallableDefId, FunctionId, HasModule, ItemContainerId, Lookup, VariantId, attrs::AttrFlags, signatures::FunctionSignature};
+use hir_def::{CallableDefId, DefWithBodyId, FunctionId, HasModule, ItemContainerId, Lookup, VariantId, signatures::{FunctionSignature, StaticFlags, StaticSignature}};
 use hir_ty::{
     layout::{Layout, RustcEnumVariantIdx, TagEncoding, Variants},
     method_resolution::{is_dyn_method, lookup_impl_const},
@@ -10,14 +10,16 @@ use hir_ty::{
 };
 use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
 
-use crate::{Res, bail, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
+use base_db::LangCrateOrigin;
+
+use crate::{fast::{self, K}, opt::Ir, Res, bail, il::*, interp::Machine, intrinsics::{self, NativeFn}, ty::Cx};
 
 pub const NONE: u32 = u32::MAX;
 
 /// Accès mémoire : base dans le cadre, puis étapes.
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Lp { pub base: u32, pub steps: Box<[Step]> }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
     Off(usize), Deref, DerefFat,
     Index { local: u32, stride: usize },
@@ -26,7 +28,7 @@ pub enum Step {
     /// Champ final `dyn` : aligné selon la vtable.
     DynOff(usize),
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Val { P(Lp), C(u128), M(*const u8) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,9 +37,9 @@ pub enum Kind { U, I, F, Fat }
 pub struct Num { pub kind: Kind, pub size: u8 }
 
 /// Lecture et écriture du discriminant.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tag { pub off: usize, pub size: u8, pub enc: Enc }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Enc {
     /// Valeur du discriminant de chaque variante.
     Direct(Box<[u128]>),
@@ -45,11 +47,13 @@ pub enum Enc {
     Single(u32),
 }
 
+#[derive(Clone)]
 pub enum Op<'db> {
     Copy { d: Lp, s: Val, n: usize },
     Addr { d: Lp, p: Lp, fat: bool },
     Bin { op: Bin, t: Num, u: Num, d: Lp, a: Val, b: Val },
-    Checked { op: Bin, t: Num, u: Num, d: Lp, val: usize, flag: usize, a: Val, b: Val },
+    Checked { op: Bin, t: Num, u: Num, /// Reçoit le débordement.
+        f: Lp, d: Lp, a: Val, b: Val },
     BytesEq { d: Lp, a: Val, b: Val, len: Option<usize> },
     Un { op: Un, t: Num, d: Lp, a: Val },
     Conv { from: Num, to: Num, d: Lp, a: Val },
@@ -60,31 +64,83 @@ pub enum Op<'db> {
     Variant { d: Lp, p: Lp, tag: Box<Tag>, discr: Option<Box<[u128]>>, size: u8 },
     Len { d: Lp, p: Lp, fixed: Option<usize> },
     Jump(u32),
+    /// Retour en tête de boucle : compté, pour repérer les boucles chaudes.
+    Loop(u32),
+    /// Tête de boucle du code optimisé (numéro de bloc) : compte les tours et laisse passer les autres threads.
+    Tick(u32),
+    /// Code machine, par l'une de ses entrées ; il rend le numéro de l'instruction à exécuter ensuite.
+    Jit { f: usize, entry: u32 },
+    /// Une fonction native appelée par le code machine a échoué.
+    Failed,
+    /// Laisse passer un autre thread s'il attend : placé avant les lectures atomiques.
+    Yield,
+    /// Opérations spécialisées par l'optimiseur.
+    Fast { f: fast::F, k: K },
+    FastBr { f: fast::C, k: K, yes: u32, no: u32 },
+    /// Calcul qui panique s'il déborde.
+    FastOv { f: fast::C, k: K, fail: u32 },
+    FastAssert { f: fast::C, k: K, expected: bool, fail: u32 },
     Switch { a: Val, t: Num, cases: Box<[(u128, u32)]>, other: u32 },
-    Assert { a: Val, expected: bool, check: Check, unwind: u32 },
-    Call { e: &'db Entry<'db>, args: Box<[Val]>, d: Lp, next: u32, unwind: u32 },
-    CallPtr { f: Val, args: Box<[Val]>, d: Lp, next: u32, unwind: u32 },
+    /// Continue, ou saute vers le bloc qui panique.
+    Assert { a: Val, expected: bool, fail: u32 },
+    Call { e: &'db Entry<'db>, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32 },
+    CallPtr { f: Val, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32, /// Pour une cible native.
+        sig: std::rc::Rc<Res<crate::ffi::Sig>> },
     CallDyn(Box<Dyn<'db>>),
     DropAt { e: Option<&'db Entry<'db>>, p: Lp, next: u32, unwind: u32 },
-    Native { f: NativeFn, args: Box<[Val]>, d: Lp },
+    Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize },
     Catch { args: Box<[Val]>, d: Lp, next: u32 },
-    Panic { msg: String, unwind: u32 },
+    Raise { a: Val, unwind: u32 },
     Return, Resume, Unreachable,
     /// Code non traduit : l'erreur n'apparaît que si on l'atteint.
     Trap(String),
 }
+#[derive(Clone)]
 pub struct Dyn<'db> {
-    pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
+    pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub sizes: Box<[u32]>, pub ret: usize, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
     /// Cibles déjà vues à ce site d'appel, par vtable.
     pub seen: RefCell<Vec<(usize, &'db Entry<'db>)>>,
 }
 
-pub struct Code<'db> { pub ops: Vec<Op<'db>>, pub frame: usize, pub align: usize, pub args: Vec<(u32, usize)>, pub ret: usize, pub name: String }
+pub struct Code<'db> { /// Le cadre doit survivre à l'appel.
+    pub keep: bool,
+    pub ops: Vec<Op<'db>>, pub frame: usize, pub align: usize, pub args: Vec<(u32, usize)>, pub ret: usize, pub name: String,
+    /// Début de chaque bloc et registres (position, taille), pour l'optimiseur.
+    pub starts: Vec<u32>, pub locals: Vec<(u32, u32)>,
+    /// Appels et tours de boucle depuis la traduction.
+    pub hits: Cell<u32>,
+    /// Remplacé par un rechargement : les cadres actifs finissent dessus, sans l'optimiser.
+    pub stale: Cell<bool>,
+    pub entry: Cell<Option<&'db Entry<'db>>>,
+    /// Forme optimisée avant choix des instructions, pour l'intégrer ailleurs. Absente : code de base.
+    pub opt: Option<Box<Ir<'db>>>,
+    /// Où reprendre une boucle du code de base.
+    pub osr: Vec<(u32, u32)>,
+    /// Où reprendre une boucle du code optimisé, dans le code machine.
+    pub heads: Vec<(u32, u32)>,
+    pub jit: RefCell<Jit<'db>>,
+    /// Fonctions intégrées : ce code est périmé si l'une d'elles change.
+    pub inlined: Vec<&'db Entry<'db>>,
+}
+
+/// Avancement de la compilation en code machine.
+#[derive(Default)]
+pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>), /// Fait, ou abandonné.
+    Done }
+
+impl Code<'_> {
+    /// Code d'une fonction qui ne se traduit pas : l'erreur, si on l'appelle.
+    pub fn trap(name: String, m: String) -> Self {
+        Code { keep: false, ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, args: vec![], ret: 0, name, starts: vec![0, 1], locals: vec![], hits: Cell::new(0), stale: Cell::new(true), heads: vec![], jit: Default::default(), entry: Cell::new(None), opt: None, osr: vec![], inlined: vec![] }
+    }
+    /// Oublie les méthodes trouvées par table virtuelle.
+    pub fn forget_targets(&self) { for op in &self.ops { if let Op::CallDyn(d) = op { d.seen.borrow_mut().clear(); } } }
+}
 
 /// Case de la table des fonctions : l'appelant garde l'adresse, le code derrière peut changer.
 pub struct Entry<'db> { pub inst: Inst<'db>, pub code: Cell<Option<&'db Code<'db>>> }
 
-pub enum To<'db> { Inst(Inst<'db>), Dyn, Native(FunctionId, GenericArgs<'db>), Panic(&'static str), Cleanup }
+pub enum To<'db> { Inst(Inst<'db>), Dyn, Native(FunctionId, GenericArgs<'db>), Panic(&'static str) }
 
 pub fn tag_of<'db>(cx: &Cx<'db>, t: Ty<'db>, l: &Layout) -> Res<Tag> {
     let ptr = cx.db.target_data_layout_or_default(cx.env.krate);
@@ -123,7 +179,6 @@ pub fn num<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Num> {
 /// À quoi correspond l'appel de `f` avec ces types ?
 pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To<'db>> {
     let li = cx.it().lang_items();
-    if Some(f) == li.PanicFmt || Some(f) == li.BeginPanic { return Ok(To::Panic("panique explicite")); }
     // `drop_glue` a un corps vide dans la bibliothèque : le compilateur le remplace.
     let fname = FunctionSignature::of(cx.db, f).name.as_str().to_owned();
     let is_core = || f.lookup(cx.db).module(cx.db).krate(cx.db).data(cx.db).origin.is_lang();
@@ -131,8 +186,6 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
     if is_dyn_method(cx.it(), cx.env.param_env, f, ga).is_some() { return Ok(To::Dyn); }
     // Enveloppe de `const_panic!` : rust-analyzer n'en résout pas le corps, qui ne fait que paniquer.
     if fname == "do_panic" && is_core() { return Ok(To::Panic("panique de la bibliothèque standard")); }
-    // Récupération d'une panique par `catch_unwind` : la charge vient de la machine.
-    if fname == "cleanup" && is_core() && FunctionSignature::of(cx.db, f).has_body() { return Ok(To::Cleanup); }
     let container = f.lookup(cx.db).container;
     if let ItemContainerId::TraitId(t) = container {
         let self_ty = ga.as_slice()[0].expect_ty();
@@ -165,15 +218,42 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
             Either::Left(g) => return Ok(To::Inst(Inst::Fn(g, gargs))),
         }
     }
+    if let ItemContainerId::ExternBlockId(_) = container { match fname.as_str() {
+        "panic_impl" => return crate::find::function(cx.db, LangCrateOrigin::Std, &["panicking", "panic_handler"]).map(|f| To::Inst(Inst::Fn(f, GenericArgs::empty()))).ok_or_else(|| "panic_handler introuvable".into()),
+        "__rust_start_panic" => return Ok(To::Inst(Inst::StartPanic)),
+        _ => {}
+    } }
     let sig = FunctionSignature::of(cx.db, f);
     if FunctionSignature::is_intrinsic(cx.db, f) || matches!(container, ItemContainerId::ExternBlockId(_)) || !sig.has_body() { return Ok(To::Native(f, ga)); }
-    if AttrFlags::query(cx.db, f.into()).contains(AttrFlags::RUSTC_CONST_PANIC_STR) { return Ok(To::Panic("panique explicite")); }
+    // Fonctions créées par `syscall!`, ou qui utilisent `dlsym!` : rust-analyzer perd les macros imbriquées.
+    if is_core() && (fname == "min_stack_size" || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
     Ok(To::Inst(Inst::Fn(f, ga)))
+}
+
+/// Sauts qui referment une boucle : (origine, tête).
+fn back_edges(body: &Body<'_>) -> Vec<(Block, Block)> {
+    let succ = |b: Block| { let mut v = vec![]; crate::elaborate::succ(&body.blocks[b as usize].term, |t| v.push(t)); v };
+    let (mut state, mut out) = (vec![0u8; body.blocks.len()], vec![]);
+    let mut todo = vec![(0, succ(0))];
+    state[0] = 1;
+    while let Some((b, v)) = todo.last_mut() {
+        let b = *b;
+        match v.pop() {
+            Some(t) => match state[t as usize] { 0 => { state[t as usize] = 1; todo.push((t, succ(t))); } 1 => out.push((b, t)), _ => {} },
+            None => { state[b as usize] = 2; todo.pop(); }
+        }
+    }
+    out
 }
 
 struct Gen<'m, 'db> {
     m: &'m Machine<'db>, cx: &'m Cx<'db>, ga: GenericArgs<'db>,
     tys: Vec<Ty<'db>>, offs: Vec<u32>, ops: Vec<Op<'db>>,
+    /// Paniques des vérifications, et numéro du premier de leurs blocs.
+    cold: Vec<(Check, u32, At)>, blocks: usize,
+    /// Registre qui reçoit la position de l'appelant (`#[track_caller]`).
+    caller: Option<u32>,
+    owner: Option<hir_ty::InferBodyId<'db>>,
 }
 
 pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: GenericArgs<'db>, name: String) -> Res<Code<'db>> {
@@ -193,29 +273,47 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
         offs.push(at as u32);
         at += s;
     }
-    let mut g = Gen { m, cx, ga, tys, offs, ops: vec![] };
+    let caller = matches!(inst, Inst::Fn(f, _) if m.tracked(f)).then(|| { let o = at.next_multiple_of(8); at = o + 8; o as u32 });
+    let owner = match inst { Inst::Fn(f, _) => Some(DefWithBodyId::FunctionId(f).into()), Inst::Const(c, _) => Some(DefWithBodyId::ConstId(c).into()), Inst::Static(s) => Some(DefWithBodyId::StaticId(s).into()), Inst::Inline(o, ..) => Some(o), Inst::Closure(c, _) => Some(c.loc(cx.db).owner), _ => None };
+    let mut g = Gen { m, cx, ga, tys, offs, ops: vec![], cold: vec![], blocks: body.blocks.len(), caller, owner };
     let mut starts = vec![];
     for b in &body.blocks {
         starts.push(g.ops.len() as u32);
         let done = b.stmts.iter().try_for_each(|s| g.stmt(s)).and_then(|()| g.term(&b.term));
         if let Err(e) = done { g.ops.push(Op::Trap(e)); }
     }
+    for i in 0..g.cold.len() {
+        let (check, unwind, at) = g.cold[i];
+        starts.push(g.ops.len() as u32);
+        if let Err(e) = g.panic_call(check, unwind, at, (g.blocks + 2 * i + 1) as u32) { g.ops.push(Op::Trap(e)); }
+        starts.push(g.ops.len() as u32);
+        g.ops.push(Op::Unreachable);
+    }
+    for (b, t) in back_edges(body) {
+        let end = starts.get(b as usize + 1).map_or(g.ops.len(), |e| *e as usize);
+        if let Some(op @ Op::Jump(_)) = g.ops.get_mut(end - 1) && matches!(op, Op::Jump(x) if *x == t) { *op = Op::Loop(t); }
+    }
     let fix = |b: &mut u32| if *b != NONE { *b = starts[*b as usize] };
     for op in &mut g.ops {
         match op {
-            Op::Jump(b) => fix(b),
+            Op::Jump(b) | Op::Loop(b) => fix(b),
             Op::Switch { cases, other, .. } => { cases.iter_mut().for_each(|c| fix(&mut c.1)); fix(other); }
-            Op::Assert { unwind, .. } | Op::Panic { unwind, .. } => fix(unwind),
+            Op::Assert { fail, .. } => fix(fail),
+            Op::Raise { unwind, .. } => fix(unwind),
             Op::Call { next, unwind, .. } | Op::CallPtr { next, unwind, .. } | Op::DropAt { next, unwind, .. } => { fix(next); fix(unwind); }
             Op::CallDyn(d) => { fix(&mut d.next); fix(&mut d.unwind); }
             Op::Catch { next, .. } => fix(next),
             _ => {}
         }
     }
-    let _ = inst;
-    let args = (1..=body.args).map(|i| Ok((g.offs[i], cx.size(g.tys[i])?))).collect::<Res<_>>()?;
+    let mut args = (1..=body.args).map(|i| Ok((g.offs[i], cx.size(g.tys[i])?))).collect::<Res<Vec<_>>>()?;
+    args.extend(caller.map(|c| (c, 8)));
     let ret = cx.size(g.tys[0])?;
-    Ok(Code { ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
+    let mut locals: Vec<(u32, u32)> = g.offs.iter().enumerate().filter_map(|(i, o)| { let e = g.offs.get(i + 1).copied().or(caller).unwrap_or(at as u32); (e > *o).then_some((*o, e - o)) }).collect();
+    locals.extend(caller.map(|c| (c, 8)));
+    locals.sort();
+    Ok(Code { keep: body.keep, starts, locals, hits: Cell::new(0), stale: Cell::new(false), heads: vec![], jit: Default::default(), entry: Cell::new(None), opt: None, osr: vec![], inlined: vec![],
+         ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
 }
 
 impl<'db> Gen<'_, 'db> {
@@ -269,9 +367,27 @@ impl<'db> Gen<'_, 'db> {
                         let (c, a) = lookup_impl_const(&self.cx.infcx, self.cx.env.param_env, *c, self.cx.subst(*a, self.ga));
                         Val::M(self.m.constant(Inst::Const(c, self.cx.norm(a)))?)
                     }
+                    Const::Static(s) if StaticSignature::of(self.cx.db, *s).flags.contains(StaticFlags::EXTERN) => Val::C(self.m.extern_static(*s)? as u128),
                     Const::Static(s) => Val::C(self.m.constant(Inst::Static(*s))? as u128),
                     Const::Inline(o, e) => Val::M(self.m.constant(Inst::Inline(*o, *e, false, self.ga))?),
                     Const::Promoted(o, e) => Val::C(self.m.constant(Inst::Inline(*o, *e, true, self.ga))? as u128),
+                    Const::Offset(t, names) => {
+                        let (mut t, mut off) = (self.cx.subst(*t, self.ga), 0);
+                        for n in names.iter() {
+                            let (i, next) = match t.kind() {
+                                TyKind::Tuple(ts) => { let i = n.parse::<usize>().map_err(|e| e.to_string())?; (i as u32, ts.as_slice()[i]) }
+                                TyKind::Adt(a, args) => {
+                                    let v: VariantId = match a.def_id() { hir_def::AdtId::StructId(s) => s.into(), hir_def::AdtId::UnionId(u) => u.into(), _ => bail!("offset_of! dans une énumération") };
+                                    let i = v.fields(self.cx.db).field(&crate::ty::name(n)).ok_or("champ d'offset_of! inconnu")?.into_raw().into_u32();
+                                    (i, self.cx.field_of(v, i, args))
+                                }
+                                k => bail!("offset_of! sur {k:?}"),
+                            };
+                            off += self.field_off(t, None, i)?;
+                            t = next;
+                        }
+                        Val::C(off as u128)
+                    }
                     Const::Param(c) => {
                         let c = self.cx.subst(*c, self.ga);
                         match c.kind() {
@@ -287,11 +403,19 @@ impl<'db> Gen<'_, 'db> {
 
     fn stmt(&mut self, s: &Stmt<'db>) -> Res<()> {
         let (d, dt) = self.place(&s.dest)?;
+        if let Rvalue::Use(Operand::Const(Const::Static(x), _)) = &s.rv && crate::find::static_info(self.cx.db, *x).thread_local {
+            let p = self.m.constant(Inst::Static(*x))?;
+            let l = self.cx.layout(self.cx.deref_ty(dt)?)?;
+            let l = std::alloc::Layout::from_size_align(l.size.bytes_usize().max(1), l.align.bytes() as usize).map_err(|e| e.to_string())?;
+            let m = crate::interp::Handle::new(self.m);
+            self.ops.push(Op::Native { f: std::rc::Rc::new(move |_, d| unsafe { *(d as *mut *mut u8) = m.get().local(p, l); Ok(()) }), args: [].into(), sizes: [].into(), d, ret: 8 });
+            return Ok(());
+        }
         let op = match &s.rv {
             Rvalue::Use(o) => { let (s, _) = self.val(o)?; Op::Copy { d, s, n: self.cx.size(dt)? } }
             Rvalue::Addr(p) => { let (p, t) = self.place(p)?; Op::Addr { d, p, fat: self.cx.tail(t).is_some() } }
             Rvalue::Bin(op, a, b) => { let ((a, t), (b, u)) = (self.val(a)?, self.val(b)?); Op::Bin { op: *op, t: self.num(t)?, u: self.num(u)?, d, a, b } }
-            Rvalue::Checked(op, a, b) => { let ((a, t), (b, u)) = (self.val(a)?, self.val(b)?); Op::Checked { op: *op, t: self.num(t)?, u: self.num(u)?, flag: self.field_off(dt, None, 1)?, val: self.field_off(dt, None, 0)?, d, a, b } }
+            Rvalue::Checked(op, a, b) => { let ((a, t), (b, u)) = (self.val(a)?, self.val(b)?); Op::Checked { op: *op, t: self.num(t)?, u: self.num(u)?, f: Self::at(&d, self.field_off(dt, None, 1)?), d: Self::at(&d, self.field_off(dt, None, 0)?), a, b } }
             Rvalue::BytesEq(a, b) => {
                 let ((a, t), (b, _)) = (self.val(a)?, self.val(b)?);
                 let len = match self.cx.deref_ty(t)?.kind() { TyKind::Array(_, n) => Some(self.cx.len(n)? as usize), _ => None };
@@ -338,14 +462,14 @@ impl<'db> Gen<'_, 'db> {
             Cast::FnPtr => {
                 let e = match from.kind() {
                     TyKind::FnDef(def, ga) => match def.0 {
-                        CallableDefId::FunctionId(f) => match resolve(self.cx, f, ga)? { To::Inst(i) => i, _ => bail!("pointeur vers une fonction native") },
+                        CallableDefId::FunctionId(f) => match resolve(self.cx, f, ga)? { To::Inst(i) => i, To::Native(f, _) => { let p = self.symbol(f)?; self.ops.push(Op::Copy { d, s: Val::C(p as u128), n: 8 }); return Ok(()); } _ => bail!("pointeur vers une fonction virtuelle") },
                         CallableDefId::StructId(s) => self.ctor(s.into(), from)?,
                         CallableDefId::EnumVariantId(v) => self.ctor(v.into(), from)?,
                     },
                     TyKind::Closure(..) => Inst::ClosurePtr(from),
                     k => bail!("pointeur de fonction depuis {k:?}"),
                 };
-                Op::Copy { d, s: Val::C(self.m.entry(e) as *const _ as usize as u128), n: 8 }
+                { let p = self.m.pointer(self.m.entry(e), || crate::ffi::sig_of(self.cx, to)); Op::Copy { d, s: Val::C(p as u128), n: 8 } }
             }
             Cast::Unsize => return self.unsize(d, to, a, from),
             Cast::As => {
@@ -405,7 +529,15 @@ impl<'db> Gen<'_, 'db> {
         let op = match t {
             Term::Goto(b) => Op::Jump(*b),
             Term::Switch { op, cases, other } => { let (a, t) = self.val(op)?; Op::Switch { a, t: self.num(t)?, cases: cases.clone().into(), other: *other } }
-            Term::Assert { cond, expected, check, target, unwind } => { let a = self.val(cond)?.0; self.ops.push(Op::Assert { a, expected: *expected, check: *check, unwind: u(unwind) }); Op::Jump(*target) }
+            Term::Assert { cond, expected, check, target, unwind, at } => {
+                let a = self.val(cond)?.0;
+                // Deux blocs par vérification, ajoutés à la fin : l'appel qui panique, et sa suite impossible.
+                let fail = (self.blocks + 2 * self.cold.len()) as u32;
+                self.cold.push((*check, u(unwind), *at));
+                self.ops.push(Op::Assert { a, expected: *expected, fail });
+                Op::Jump(*target)
+            }
+            Term::Raise(o) => Op::Raise { a: self.val(o)?.0, unwind: NONE },
             Term::Return => Op::Return,
             Term::Resume => Op::Resume,
             Term::Unreachable => Op::Unreachable,
@@ -416,19 +548,21 @@ impl<'db> Gen<'_, 'db> {
                     Op::DropAt { e, p, next: *target, unwind: u(unwind) }
                 }
             }
-            Term::Call { func, args, dest, target, unwind } => {
+            Term::Call { func, args, dest, target, unwind, at } => {
                 let (d, dt) = self.place(dest)?;
                 let vals = args.iter().map(|a| self.val(a)).collect::<Res<Vec<_>>>()?;
                 let tys: Vec<Ty<'db>> = vals.iter().map(|v| v.1).collect();
                 let args: Box<[Val]> = vals.into_iter().map(|v| v.0).collect();
+                let sizes: Box<[u32]> = tys.iter().map(|t| self.cx.size(*t).unwrap_or(0) as u32).collect();
+                let ret = self.cx.size(dt).unwrap_or(0);
                 let (next, unwind) = (*target, u(unwind));
                 let to = match func {
-                    Callee::Ptr(f) => { let f = self.val(f)?.0; self.ops.push(Op::CallPtr { f, args, d, next, unwind }); return Ok(()); }
+                    Callee::Ptr(f) => { let (f, t) = self.val(f)?; let sig = std::rc::Rc::new(crate::ffi::sig_of(self.cx, t)); self.ops.push(Op::CallPtr { f, args, sizes, ret, d, next, unwind, sig }); return Ok(()); }
                     Callee::Inst(i) => To::Inst(self.inst(i)),
                     Callee::Fn(f, ga) => { let ga = self.cx.subst(*ga, self.ga); match resolve(self.cx, *f, ga)? {
                         To::Dyn => {
                             let by_value = matches!(tys[0].kind(), TyKind::Dynamic(..));
-                            self.ops.push(Op::CallDyn(Box::new(Dyn { f: *f, ga, args, by_value, d, next, unwind, seen: Default::default() })));
+                            self.ops.push(Op::CallDyn(Box::new(Dyn { f: *f, ga, args, sizes, ret, by_value, d, next, unwind, seen: Default::default() })));
                             return Ok(());
                         }
                         t => t,
@@ -436,7 +570,12 @@ impl<'db> Gen<'_, 'db> {
                 };
                 match to {
                     To::Dyn => unreachable!(),
-                    To::Panic(m) => Op::Panic { msg: m.into(), unwind },
+                    To::Panic(text) => {
+                        let f = self.cx.it().lang_items().Panic.ok_or("core::panicking::panic introuvable")?;
+                        let s = Val::C(self.m.leak(text.as_bytes()) as u128 | (text.len() as u128) << 64);
+                        self.call_fn(f, vec![(s, 16)], next, unwind, *at);
+                        return Ok(());
+                    }
                     To::Inst(i) => {
                         if let Inst::Drop(t) = i {
                             // `drop_in_place(p)` : la glue, ou celle de la vtable.
@@ -448,35 +587,81 @@ impl<'db> Gen<'_, 'db> {
                                 return Ok(());
                             }
                         }
-                        Op::Call { e: self.m.entry(i), args, d, next, unwind }
-                    }
-                    To::Cleanup => {
-                        let Some(f) = intrinsics::native(self.m, "__rust_panic_cleanup", ga_empty(), &tys, dt)? else { unreachable!() };
-                        self.ops.push(Op::Native { f, args, d });
-                        Op::Jump(next)
+                        let (mut args, mut sizes) = (args.into_vec(), sizes.into_vec());
+                        if let Inst::Fn(f, _) = i && self.m.tracked(f) { args.push(self.location(*at)); sizes.push(8); }
+                        Op::Call { e: self.m.entry(i), args: args.into(), sizes: sizes.into(), ret, d, next, unwind }
                     }
                     To::Native(f, ga) => {
                         let sig = FunctionSignature::of(self.cx.db, f);
                         let n = sig.name.as_str().to_owned();
                         match n.as_str() {
+                            "caller_location" => {
+                                let m = crate::interp::Handle::new(self.m);
+                                let f: NativeFn = std::rc::Rc::new(move |a, d| m.get().fill_location(a[0], d));
+                                self.ops.push(Op::Native { f, args: [self.location(*at)].into(), sizes: [8].into(), d, ret });
+                                self.ops.push(Op::Jump(next));
+                                return Ok(());
+                            }
                             "catch_unwind" => { self.ops.push(Op::Catch { args, d, next }); return Ok(()); }
                             "const_eval_select" => {
                                 let i = Inst::CallShim { self_ty: tys[2], args: tys[0], ret: dt, by_value: true };
-                                self.ops.push(Op::Call { e: self.m.entry(i), args: Box::new([args[2].clone(), args[0].clone()]), d, next, unwind });
+                                self.ops.push(Op::Call { e: self.m.entry(i), args: Box::new([args[2].clone(), args[0].clone()]), sizes: Box::new([sizes[2], sizes[0]]), ret, d, next, unwind });
                                 return Ok(());
                             }
                             _ => {}
                         }
+                        if let Some(ops) = intrinsics::simple(self.m, &n, ga, &args, &tys, &d, dt)? { self.ops.extend(ops); self.ops.push(Op::Jump(next)); return Ok(()); }
                         match intrinsics::native(self.m, &n, ga, &tys, dt)? {
-                            Some(f) => { self.ops.push(Op::Native { f, args, d }); Op::Jump(next) }
-                            None if sig.has_body() => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, d, next, unwind },
-                            None => bail!("fonction native {n}"),
+                            Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret }); Op::Jump(next) }
+                            None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
+                            None => {
+                                let target = self.symbol(f)?;
+                                let s = crate::ffi::Sig::new(self.cx, &tys, dt, false)?;
+                                let m = crate::interp::Handle::new(self.m);
+                                self.ops.push(Op::Native { f: std::rc::Rc::new(move |a, d| unsafe { s.call(m, target, a, d) }), args, sizes, d, ret });
+                                Op::Jump(next)
+                            }
                         }
                     }
                 }
             }
         };
         self.ops.push(op);
+        Ok(())
+    }
+    fn symbol(&self, f: FunctionId) -> Res<usize> {
+        let n = FunctionSignature::of(self.cx.db, f).name.as_str().to_owned();
+        let s = crate::find::symbol(self.cx.db, f, &n);
+        crate::ffi::symbol(&s).ok_or_else(|| format!("fonction native {s} introuvable"))
+    }
+    /// Position donnée à un appel : celle de notre appelant si nous sommes `#[track_caller]`.
+    fn location(&self, at: At) -> Val {
+        match (self.caller, self.owner, at) {
+            (Some(c), ..) => Val::P(Lp { base: c, steps: [].into() }),
+            (_, Some(o), Some(e)) => Val::C(self.m.location(o, e) as u128),
+            _ => Val::C(0),
+        }
+    }
+    fn call_fn(&mut self, f: FunctionId, args: Vec<(Val, u32)>, next: u32, unwind: u32, at: At) {
+        let (mut args, mut sizes): (Vec<Val>, Vec<u32>) = args.into_iter().unzip();
+        if self.m.tracked(f) { args.push(self.location(at)); sizes.push(8); }
+        self.ops.push(Op::Call { e: self.m.entry(Inst::Fn(f, GenericArgs::empty())), args: args.into(), sizes: sizes.into(), d: Lp { base: 0, steps: [].into() }, ret: 0, next, unwind });
+    }
+    fn panic_call(&mut self, check: Check, unwind: u32, at: At, next: u32) -> Res<()> {
+        let slot = |l: Local| (Val::P(Lp { base: self.offs[l as usize], steps: [].into() }), 8);
+        if let Check::Bounds(i, n) = check {
+            let f = self.cx.it().lang_items().PanicBoundsCheck.ok_or("panic_bounds_check introuvable")?;
+            let args = vec![slot(i), slot(n)];
+            self.call_fn(f, args, next, unwind, at);
+            return Ok(());
+        }
+        let name = match check {
+            Check::Overflow(b) => match b { Bin::Add => "add_overflow", Bin::Sub => "sub_overflow", Bin::Mul => "mul_overflow", Bin::Div => "div_overflow", Bin::Rem => "rem_overflow", Bin::Shl => "shl_overflow", _ => "shr_overflow" },
+            Check::NegOverflow => "neg_overflow", Check::DivZero => "div_by_zero", Check::RemZero => "rem_by_zero", Check::Bounds(..) => unreachable!(),
+        };
+        let name = format!("panic_const_{name}");
+        let f = crate::find::function(self.cx.db, LangCrateOrigin::Core, &["panicking", "panic_const", &name]).ok_or_else(|| format!("{name} introuvable"))?;
+        self.call_fn(f, vec![], next, unwind, at);
         Ok(())
     }
     fn inst(&self, i: &Inst<'db>) -> Inst<'db> {
@@ -491,5 +676,42 @@ pub fn field_off<'db>(cx: &Cx<'db>, t: Ty<'db>, v: Option<u32>, i: u32) -> Res<u
         _ => if (i as usize) < l.fields.count() { l.fields.offset(i as usize).bytes_usize() } else { 0 },
     })
 }
-#[allow(unused)]
-fn ga_empty<'db>() -> GenericArgs<'db> { GenericArgs::empty() }
+
+impl std::fmt::Debug for Op<'_> {
+    fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let u = |u: &u32| if *u == NONE { String::new() } else { format!(" déroule {u}") };
+        match self {
+            Op::Copy { d, s, n } => write!(o, "{d:?} = {s:?} ({n})"),
+            Op::Addr { d, p, .. } => write!(o, "{d:?} = &{p:?}"),
+            Op::Bin { op, d, a, b, t, .. } => write!(o, "{d:?} = {op:?}{} {a:?}, {b:?}", t.size),
+            Op::Checked { op, d, f, a, b, .. } => write!(o, "{d:?}, {f:?} = {op:?}? {a:?}, {b:?}"),
+            Op::BytesEq { d, a, b, .. } => write!(o, "{d:?} = octets {a:?} == {b:?}"),
+            Op::Yield => write!(o, "cède"),
+            Op::Un { op, d, a, .. } => write!(o, "{d:?} = {op:?} {a:?}"),
+            Op::Conv { d, a, from, to } => write!(o, "{d:?} = {a:?} {from:?} -> {to:?}"),
+            Op::Fatten { d, s, meta } => write!(o, "{d:?} = {s:?}, {meta}"),
+            Op::Repeat { d, s, n, count } => write!(o, "{d:?} = [{s:?} ({n}); {count}]"),
+            Op::SetTag { d, variant, .. } => write!(o, "variante {d:?} = {variant}"),
+            Op::Variant { d, p, .. } => write!(o, "{d:?} = variante {p:?}"),
+            Op::Len { d, p, fixed } => write!(o, "{d:?} = len {p:?} {fixed:?}"),
+            Op::Jump(t) => write!(o, "saute {t}"),
+            Op::Loop(t) => write!(o, "boucle {t}"),
+            Op::Fast { f, k } => write!(o, "rapide {f:p} {k:?}"),
+            Op::FastBr { k, yes, no, .. } => write!(o, "rapide {k:?} ? {yes} : {no}"),
+            Op::FastOv { k, fail, .. } => write!(o, "rapide {k:?} sinon {fail}"),
+            Op::FastAssert { k, expected, fail, .. } => write!(o, "vérifie {k:?} == {expected} sinon {fail}"),
+            Op::Switch { a, cases, other, .. } => write!(o, "selon {a:?} {cases:?} sinon {other}"),
+            Op::Assert { a, expected, fail } => write!(o, "vérifie {a:?} == {expected} sinon {fail}"),
+            Op::Call { e, args, d, next, unwind, .. } => write!(o, "{d:?} = appel {} {args:?} -> {next}{}", e.code.get().map_or("?", |c| &c.name), u(unwind)),
+            Op::CallPtr { f, args, d, next, unwind, .. } => write!(o, "{d:?} = appel *{f:?} {args:?} -> {next}{}", u(unwind)),
+            Op::CallDyn(y) => write!(o, "{:?} = appel virtuel {:?} -> {}{}", y.d, y.args, y.next, u(&y.unwind)),
+            Op::DropAt { p, next, unwind, .. } => write!(o, "détruit {p:?} -> {next}{}", u(unwind)),
+            Op::Native { args, d, .. } => write!(o, "{d:?} = natif {args:?}"),
+            Op::Catch { next, .. } => write!(o, "attrape -> {next}"),
+            Op::Raise { a, unwind } => write!(o, "panique {a:?}{}", u(unwind)),
+            Op::Return => write!(o, "retour"), Op::Resume => write!(o, "poursuit"), Op::Unreachable => write!(o, "inatteignable"), Op::Tick(b) => write!(o, "tour {b}"), Op::Jit { entry, .. } => write!(o, "machine {entry}"), Op::Failed => write!(o, "échec"), Op::Trap(m) => write!(o, "erreur {m}"),
+        }
+    }
+}
+impl std::fmt::Debug for Lp { fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(o, "@{}", self.base)?; for s in &self.steps { write!(o, ".{s:?}")?; } Ok(()) } }
+impl std::fmt::Debug for Val { fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Val::P(p) => write!(o, "{p:?}"), Val::C(c) => write!(o, "#{c:#x}"), Val::M(p) => write!(o, "*{p:p}") } } }

@@ -1,0 +1,19 @@
+[package]
+name = "kaochbuan-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kaochbuan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+hir = { workspace = true }
+hir-def = { workspace = true }
+ide-db = { workspace = true }
+kaochbuan = { path = "../kaochbuan" }
+libc = "0.2"
+notify = "8"
+vfs = { workspace = true }

@@ -23,6 +23,7 @@ use hir_ty::{
 use rustc_type_ir::{ClosureKind, inherent::{GenericArgs as _, IntoKind}};
 use syntax::{Edition, ast::{CmpOp, LogicOp, Ordering, RangeOp}};
 
+use crate::find::Sources;
 use crate::{Res, bail, il::*, ty::Cx};
 
 /// Place et son type.
@@ -58,9 +59,16 @@ struct Lower<'a, 'db> {
     alias: HashMap<BindingId, Pl<'db>>,
     /// Temporaires dont la vie est prolongée par `let x = &…`.
     extended: HashMap<ExprId, usize>,
+    /// Portée des `super let` d'une expression prolongée par un `let`.
+    supers: HashMap<PatId, usize>,
     or_choice: HashMap<PatId, PatId>,
     resume: Option<Block>,
+    /// Expression en cours de traduction.
+    here: At,
 }
+
+/// Portée des temporaires qui vivent autant que le programme.
+const STATIC: usize = usize::MAX;
 
 pub fn lower<'db>(db: &'db dyn HirDatabase, root: &Root<'db>) -> Res<Body<'db>> {
     let owner = match root { Root::Item(o) | Root::Inline(o, ..) => *o, Root::Closure(c) => c.loc(db).owner };
@@ -70,8 +78,8 @@ pub fn lower<'db>(db: &'db dyn HirDatabase, root: &Root<'db>) -> Res<Body<'db>> 
     let mut lw = Lower {
         cx: Cx::new(db, env, true), store, infer: InferenceResult::of(db, owner), owner,
         store_owner: owner.expression_store_owner(db), resolver: owner.resolver(db), edition: krate.data(db).edition,
-        body: Body { locals: vec![], args: 0, blocks: vec![], same: vec![] }, cur: 0, scopes: vec![Scope::default()], temp_scope: 0,
-        targets: vec![], bindings: HashMap::new(), alias: HashMap::new(), extended: HashMap::new(), or_choice: HashMap::new(), resume: None,
+        body: Body { locals: vec![], args: 0, blocks: vec![], same: vec![], keep: false }, cur: 0, scopes: vec![Scope::default()], temp_scope: 0,
+        targets: vec![], bindings: HashMap::new(), alias: HashMap::new(), extended: HashMap::new(), supers: HashMap::new(), or_choice: HashMap::new(), resume: None, here: None,
     };
     if lw.infer.has_type_mismatches() {
         lw.body.same = lw.infer.diagnostics().iter().filter_map(|d| match d {
@@ -80,12 +88,15 @@ pub fn lower<'db>(db: &'db dyn HirDatabase, root: &Root<'db>) -> Res<Body<'db>> 
         }).collect();
         if lw.body.same.is_empty() { bail!("types incohérents"); }
     }
+    // Une macro introuvable dans un appel isolé disparaîtrait sans laisser de trace.
+    if let Some(m) = crate::find::unresolved_macros(db, owner).find(|m| m != "vec") { bail!("macro {m}! introuvable"); }
     lw.block();
     let ret = |lw: &Lower<'_, 'db>, e| lw.cx.norm(lw.infer.type_of_expr_with_adjust(e).unwrap_or_else(|| lw.infer.expr_ty(e)));
     match root {
         Root::Inline(_, e, raw) => {
             let t = if *raw { lw.ty(*e) } else { ret(&lw, *e) };
             lw.local(t);
+            lw.extend(*e, STATIC);
             lw.function_with(*e, if *raw { &[] } else { lw.adj(*e) })?;
         }
         Root::Closure(c) => {
@@ -122,6 +133,8 @@ pub fn lower<'db>(db: &'db dyn HirDatabase, root: &Root<'db>) -> Res<Body<'db>> 
             lw.local(t);
             if let Some((b, t)) = self_param { let l = lw.local(t); lw.bindings.insert(b, l); lw.schedule(l, 0); }
             lw.params(&params)?;
+            // Les temporaires prolongés d'une constante ou d'une statique ne meurent jamais.
+            if o.as_function().is_none() { lw.extend(root_expr, STATIC); }
             lw.function(root_expr)?;
         }
     }
@@ -142,7 +155,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn pl(&self, l: Local) -> Pl<'db> { Pl { p: l.into(), ty: self.body.locals[l as usize] } }
 
     fn schedule(&mut self, l: Local, scope: usize) {
-        if !self.cx.needs_drop(self.body.locals[l as usize]) { return; }
+        if scope == STATIC || !self.cx.needs_drop(self.body.locals[l as usize]) { return; }
         self.scopes[scope].drops.push((l, None));
         // Les portées plus internes doivent maintenant dérouler vers cette destruction.
         for s in &mut self.scopes[scope + 1..] { for d in &mut s.drops { d.1 = None; } }
@@ -300,6 +313,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         let t = self.temp(self.adjusted_ty(e, adj));
         self.into_adj(&t, e, adj)?;
         let scope = if adj.is_empty() { self.extended.get(&e).copied() } else { None };
+        self.body.keep |= scope == Some(STATIC);
         self.schedule(t.p.local, scope.unwrap_or(self.temp_scope));
         Ok(t)
     }
@@ -317,10 +331,22 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     fn into_raw(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> {
+        let old = self.here.replace(e);
+        let r = self.into_expr(dest, e);
+        self.here = old;
+        r
+    }
+    fn into_expr(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> {
         let store = self.store;
         let d = dest.p.clone();
         match &store[e] {
-            Expr::Missing => bail!("expression manquante"),
+            Expr::Missing => {
+                // rust-analyzer ne trouve pas `vec!` dans certains modules d'`alloc`.
+                let what = self.missing_macro(e);
+                let vec = if what.as_deref() == Some("vec![]") && let TyKind::Adt(a, args) = dest.ty.kind() { crate::find::inherent(self.cx.db, a.def_id(), "new").map(|f| (f, args)) } else { None };
+                let Some((f, args)) = vec else { bail!("expression manquante {}", what.unwrap_or_default()) };
+                self.call(Callee::Fn(f, GenericArgs::new_from_slice(&args.as_slice()[..1])), vec![], dest)?;
+            }
             Expr::Literal(l) => { let o = self.literal(l, self.ty(e))?; self.set(d, Rvalue::Use(o)); }
             Expr::Block { statements, tail, label, .. } => self.block_expr(dest, statements, *tail, *label)?,
             Expr::Const(x) => self.set(d, Rvalue::Use(Operand::Const(Const::Inline(self.owner, *x), dest.ty))),
@@ -429,7 +455,8 @@ impl<'a, 'db> Lower<'a, 'db> {
                 }
             }
             Expr::MethodCall { receiver, args, method_name, .. } => {
-                let Some((f, ga)) = self.infer.method_resolution(e) else { bail!("méthode {} non résolue", method_name.as_str()) };
+                let Some((f, ga)) = self.infer.method_resolution(e) else {
+                    bail!("méthode {} non résolue sur {:?}", method_name.as_str(), self.ty(*receiver)) };
                 let mut ops = vec![self.operand(*receiver)?];
                 for a in args.iter() { ops.push(self.operand(*a)?); }
                 self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
@@ -511,6 +538,13 @@ impl<'a, 'db> Lower<'a, 'db> {
                 }
                 self.set(d, Rvalue::Aggregate(None, ops));
             }
+            Expr::OffsetOf(o) => {
+                let generics = std::cell::OnceCell::new();
+                let def = self.owner.generic_def(self.cx.db);
+                let t = hir_ty::TyLoweringContext::new(self.cx.db, &self.owner.resolver(self.cx.db), self.owner.store_and_root_expr(self.cx.db).0, self.store_owner, def, &generics, hir_ty::LifetimeElisionKind::Infer, hir_ty::LifetimeLoweringMode::LateParam).lower_ty(o.container);
+                let t = self.cx.norm(t);
+                self.set(d, Rvalue::Use(Operand::Const(Const::Offset(t, o.fields.iter().map(|n| n.as_str().to_owned()).collect()), dest.ty)));
+            }
             Expr::Path(_) if !self.is_place(e) => self.path_value(dest, e)?,
             Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::UnaryOp { op: UnaryOp::Deref, .. } => {
                 let p = self.place_raw(e)?;
@@ -525,19 +559,25 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn call(&mut self, func: Callee<'db>, args: Vec<Operand<'db>>, dest: &Pl<'db>) -> Res<()> {
         let unwind = self.unwind();
         let target = self.block();
-        self.end(Term::Call { func, args, dest: dest.p.clone(), target, unwind }, target);
+        self.end(Term::Call { func, args, dest: dest.p.clone(), target, unwind, at: self.here }, target);
         if matches!(dest.ty.kind(), TyKind::Never) { self.diverge(Term::Unreachable); }
         Ok(())
     }
     fn assert(&mut self, cond: Operand<'db>, expected: bool, check: Check) {
         let unwind = self.unwind();
         let target = self.block();
-        self.end(Term::Assert { cond, expected, check, target, unwind }, target);
+        self.end(Term::Assert { cond, expected, check, target, unwind, at: self.here }, target);
     }
     fn target(&self, label: Option<LabelId>) -> Res<usize> {
         self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "étiquette inconnue".into())
     }
 
+    /// Texte de l'appel de macro non résolu à l'origine d'une expression manquante.
+    fn missing_macro(&self, e: ExprId) -> Option<String> {
+        let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
+        let root = src.file_id.parse_or_expand(self.cx.db);
+        Some(src.value.syntax_node_ptr().to_node(&root).text().to_string())
+    }
     fn literal(&self, l: &Literal, ty: Ty<'db>) -> Res<Operand<'db>> {
         let c = match l {
             Literal::String(s) => Const::Str(s.as_str().as_bytes().into()),
@@ -666,6 +706,12 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.pl(l)
     }
     fn place_raw(&mut self, e: ExprId) -> Res<Pl<'db>> {
+        let old = self.here.replace(e);
+        let r = self.place_expr(e);
+        self.here = old;
+        r
+    }
+    fn place_expr(&mut self, e: ExprId) -> Res<Pl<'db>> {
         match &self.store[e] {
             Expr::Path(_) => match self.resolve(e)? {
                 ValueNs::LocalBinding(b) => Ok(self.binding(b)),
@@ -719,8 +765,8 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.into(&i, *index)?;
                 let (n, ok) = (self.temp(self.usize_ty()), self.temp(self.bool_ty()));
                 self.set(n.p.clone(), Rvalue::Len(b.p.clone()));
-                self.set(ok.p.clone(), Rvalue::Bin(Bin::Lt, Operand::Copy(i.p.clone()), Operand::Copy(n.p)));
-                self.assert(Operand::Copy(ok.p), true, Check::Bounds);
+                self.set(ok.p.clone(), Rvalue::Bin(Bin::Lt, Operand::Copy(i.p.clone()), Operand::Copy(n.p.clone())));
+                self.assert(Operand::Copy(ok.p), true, Check::Bounds(i.p.local, n.p.local));
                 self.project(&b, Proj::Index(i.p.local))
             }
             _ => self.to_temp(e, &[]),
@@ -771,6 +817,9 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::Call { callee, args } => self.infer.method_resolution(e).is_none()
                 && matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_)))
                 && self.promotable_ty(self.ty(e)) && args.iter().all(|a| self.promotable(*a)),
+            Expr::Field { expr, .. } => self.adj(*expr).is_empty() && self.promotable(*expr),
+            Expr::Cast { expr, .. } => self.ty(*expr).is_scalar() && self.ty(e).is_scalar() && self.promotable(*expr),
+            Expr::BinaryOp { op: Some(op), lhs, rhs } => !matches!(op, BinaryOp::Assignment { .. } | BinaryOp::ArithOp(ArithOp::Div | ArithOp::Rem)) && self.ty(*lhs).is_scalar() && self.ty(*rhs).is_scalar() && self.promotable(*lhs) && self.promotable(*rhs),
             Expr::Path(_) => match self.resolve(e) {
                 Ok(ValueNs::EnumVariantId(_) | ValueNs::StructId(_) | ValueNs::FunctionId(_)) => self.promotable_ty(self.ty(e)),
                 Ok(ValueNs::ConstId(_)) => self.promotable_ty(self.ty(e)),
@@ -810,6 +859,11 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Statement::Item(_) => {}
                 Statement::Expr { expr, .. } => self.temps(|s| s.to_temp(*expr, s.adj(*expr)).map(|_| ()))?,
                 Statement::Let { pat, initializer: None, .. } => self.schedule_bindings(*pat, scope),
+                // Ni les variables ni les temporaires d'un `super let` ne meurent avec le bloc.
+                Statement::Let { pat, initializer: Some(init), .. } if self.is_super(*pat) => {
+                    let scope = self.supers.get(pat).copied().unwrap_or(self.temp_scope);
+                    self.let_stmt(*pat, *init, None, scope)?;
+                }
                 Statement::Let { pat, initializer: Some(init), else_branch, .. } => self.temps(|s| s.let_stmt(*pat, *init, *else_branch, scope))?,
             }
         }
@@ -823,6 +877,8 @@ impl<'a, 'db> Lower<'a, 'db> {
         if let Some(exit) = exit { self.targets.pop(); self.end(Term::Goto(exit), exit); }
         Ok(())
     }
+    /// Variable créée par rust-analyzer pour `format_args!`, qui devrait être un `super let`.
+    fn is_super(&self, p: PatId) -> bool { matches!(&self.store[p], Pat::Bind { id, .. } if self.store[*id].name.as_str().starts_with("<ra@gennew>")) }
     fn let_stmt(&mut self, pat: PatId, init: ExprId, else_branch: Option<ExprId>, scope: usize) -> Res<()> {
         self.extend(init, scope);
         if let Some(b) = self.simple_binding(pat) {
@@ -866,7 +922,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::RecordLit { fields, .. } => for f in fields.iter() { self.extend(f.expr, scope) },
             Expr::Call { callee, args } if matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_))) => for a in args.iter() { self.extend(*a, scope) },
             Expr::Cast { expr, .. } => self.extend(*expr, scope),
-            Expr::Block { tail: Some(t), .. } => { self.extend(*t, scope); if self.edition >= Edition::Edition2024 && matches!(store[*t], Expr::Ref { .. }) { self.extended.insert(*t, scope); } }
+            Expr::Block { tail: Some(t), statements, .. } => { for s in statements.iter() { if let Statement::Let { pat, .. } = s && self.is_super(*pat) { self.supers.insert(*pat, scope); } } self.extend(*t, scope); if self.edition >= Edition::Edition2024 && matches!(store[*t], Expr::Ref { .. }) { self.extended.insert(*t, scope); } }
             Expr::If { then_branch, else_branch, .. } => { self.extend(*then_branch, scope); if let Some(b) = else_branch { self.extend(*b, scope); } }
             Expr::Match { arms, .. } => for a in arms.iter() { self.extend(a.expr, scope) },
             _ => {}
@@ -1234,7 +1290,7 @@ pub fn for_places(b: &mut Body<'_>, mut f: impl FnMut(&mut Place)) {
             }
         }
         match &mut bb.term {
-            Term::Switch { op: o, .. } | Term::Assert { cond: o, .. } => op(o, &mut f),
+            Term::Switch { op: o, .. } | Term::Assert { cond: o, .. } | Term::Raise(o) => op(o, &mut f),
             Term::Drop { place, .. } => f(place),
             Term::Call { func, args, dest, .. } => { if let Callee::Ptr(o) = func { op(o, &mut f); } args.iter_mut().for_each(|o| op(o, &mut f)); f(dest); }
             _ => {}

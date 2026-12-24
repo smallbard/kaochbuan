@@ -35,8 +35,9 @@ Nous avons aussi exécuté 103 cas en natif puis via le MIR de rust-analyzer : 5
 2. **Nous écrivons notre propre traduction** de sa représentation typée vers un IL dédié.
 3. **L'IL est explicite** : drops, bornes, débordements et nettoyage après panic y figurent. L'interpréteur
    ne décide de rien.
-4. **Exécution mixte** : le workspace est interprété, les dépendances et `std` restent natives, dans la même
-   mémoire et avec les mêmes layouts.
+4. **Exécution mixte** : tout peut être interprété, y compris `std` et les dépendances. Les dépendances choisies
+   par l'utilisateur s'exécutent en natif, dans la même mémoire et avec les mêmes layouts (révisé après
+   l'étape 3, voir « Résultats des étapes 2 à 5 »).
 5. **`cargo check` tourne en arrière-plan** et reste l'arbitre : borrow checker, erreurs que rust-analyzer ne
    voit pas, écarts entre rustc et la VM. Il ne bloque pas l'exécution.
    - **Déclenchement :** après une courte pause sans modification, jamais à chaque frappe. Une nouvelle
@@ -115,19 +116,31 @@ générée une fois par type.
 
 ### Pont natif
 
-L'ABI Rust n'étant pas stable, la VM passe par une crate de ponts générée, compilée par le même rustc que les
-dépendances : `unsafe extern "C-unwind" fn pont_42(args: *const *mut u8, ret: *mut u8)`. Elle contient aussi
-des assertions sur la taille, l'alignement et les offsets accessibles des types partagés.
+L'ABI Rust n'étant pas stable, la VM passe par une crate de ponts générée, compilée par le même rustc et avec
+les mêmes versions, options et `cfg` que le projet, mais optimisée. Chaque fonction y a une enveloppe
+`extern "C" fn(args: *const *mut u8, ret: *mut u8, …) -> u8`. Au chargement, la VM compare la taille et
+l'alignement de chaque type avec les siens et refuse les fonctions qui diffèrent.
 
-- Un pont manquant est compilé en arrière-plan. En attendant, la fonction est interprétée depuis ses sources,
-  sauf si elle touche un `static` ou `thread_local` privé, dont il existerait alors deux copies.
-- Un générique de dépendance instancié avec un type ou une closure du workspace est interprété.
-- Les vtables créées par la VM contiennent de petites fonctions natives qui rappellent l'interpréteur.
+- **Choix :** seules les dépendances nommées par `--natif` sont concernées, et seulement leurs fonctions chaudes.
+- **À la demande :** un pont manquant est compilé en arrière-plan, puis réutilisé aux exécutions suivantes. En
+  attendant, la fonction est interprétée.
+- **Statiques :** une fonction qui touche un `static` modifiable ou un `thread_local` reste interprétée, car il en
+  existerait deux copies. `--natif nom!` lève cette règle pour une dépendance.
+- **`dyn Trait` :** un objet du programme est présenté au code natif par un mandataire, qui rappelle la VM pour
+  chaque méthode. Accepté comme argument seulement, pour un trait sans paramètre ni type associé.
+- **Panics :** l'enveloppe les arrête et rend un code. La VM les relance de son côté, avec leur charge si elle
+  vient du programme, ou leur texte si elle vient du natif.
+- **Restent interprétés :** les génériques instanciés avec un type ou une closure du workspace, et les fonctions
+  dont un type permet d'atteindre un `dyn` ou un pointeur de fonction.
 
 ### Rechargement
 
 Les appels passent par la table des fonctions. Les entrées modifiées changent ensemble ; les frames actives
 finissent sur l'ancienne version.
+
+Après la mise à jour de rust-analyzer, la VM compare l'IL des corps qu'il a recalculés : seuls ceux qui diffèrent
+sont remplacés. Si autre chose qu'un corps change (constante, `impl`, `use`…), tout le code du workspace est
+retraduit à la demande. Les fonctions du workspace ne sont jamais intégrées chez leurs appelants.
 
 | Changement | Effet |
 |---|---|
@@ -137,6 +150,8 @@ finissent sur l'ancienne version.
 | Captures d'une closure, corps d'une `async fn` | Les valeurs existantes gardent l'ancien code |
 | Valeur initiale d'un `static` | Ignorée jusqu'au redémarrage, avec un avertissement |
 | Champs ou variantes d'un type | Redémarrage |
+| Erreur de syntaxe | La version précédente continue, l'erreur est affichée |
+| Nouveau fichier, `Cargo.toml`, dépendance native | Redémarrage |
 
 ## Alternatives écartées
 
@@ -175,6 +190,9 @@ finissent sur l'ancienne version.
 | 4. Rechargement | Surveillance et table des fonctions | Moins de 100 ms sur ripgrep, machine au repos |
 | 5. JIT | Cranelift, fonctions chaudes et stables | Seulement si l'étape 4 est trop lente |
 
+Les cinq étapes sont réalisées. Le JIT n'était pas nécessaire au délai de rechargement ; il a été fait pour la
+vitesse d'exécution.
+
 ### Résultats de l'étape 1
 
 Terminée le 2026-12-23. Le corpus est passé de 103 à 159 cas ; 56 ont été ajoutés une fois la VM écrite, pour
@@ -193,29 +211,61 @@ Trois défauts de rust-analyzer sont contournés :
 
 Pas encore fait : le vérificateur d'IL du mode debug.
 
-### Vitesse de l'interpréteur
+### Résultats des étapes 2 à 5
 
-Dix petits programmes, temps CPU minimal, tout interprété y compris `std`. Machine chargée : compter environ
-±25 % sur chaque ligne.
+Terminées le 2026-12-23.
+
+- **`std` et génériques (3) :** 174 cas du corpus sur 174 sont identiques au natif, avec et sans optimiseur ou JIT.
+  Threads, canaux, `HashMap`, fichiers et `catch_unwind` compris, avec le vrai code de panic de `std`. ripgrep
+  s'exécute entièrement dans la VM ; ses recherches donnent les mêmes lignes qu'en natif sur les essais faits.
+- **Pont (2) :** appel natif, `dyn Trait` rappelé et panic dans chaque sens passent (`crates/cli/tests/bridge.rs`).
+  Comme `std` et les dépendances s'interprètent, le pont ne sert plus qu'à la vitesse. Sur ripgrep il s'applique
+  peu : 8 fonctions acceptées, 92 refusées pour `bstr`, `ignore` et `termcolor`.
+- **Rechargement (4) :** 22 à 47 ms sur ripgrep, machine au repos, de la notification du fichier au nouveau code
+  actif. Ce délai comprend 5 ms d'attente, car un éditeur écrit en plusieurs fois.
+- **JIT (5) :** il compile sur un thread à part les fonctions déjà optimisées et toujours chaudes. Il rend la main
+  à l'interpréteur pour chaque appel : pile, panics et rechargement n'ont ainsi qu'une seule réalisation.
+
+| Modification sur ripgrep | Délai mesuré |
+|---|---|
+| Corps, crate `rg` | 22 à 35 ms |
+| Corps, crate `searcher` | 27 à 43 ms |
+| Corps, crate `printer` | 38 à 47 ms |
+
+Le premier lancement reste plus lent : environ 1 s pour charger ripgrep dans rust-analyzer, puis 2 s de
+traduction pour une petite recherche. Une modification de type repasse par là.
+
+Autres défauts de rust-analyzer contournés : `format_args!` prolonge mal ses temporaires, un `#[cfg]` devant un
+élément de `vec![…]` est mal rattaché, et des macros imbriquées de `std` (`syscall!`, `dlsym!`) sont perdues.
+
+Limites connues :
+
+- Linux x86-64 seulement.
+- Un seul thread du programme s'exécute à la fois dans la VM ; les appels natifs sont parallèles.
+- Un panic qui traverse une fonction `extern "C"` devient une erreur, et les gestionnaires de signaux ne sont pas
+  pris en charge.
+- `#[target_feature]` : les processeurs sont vus comme limités à SSE2.
+
+### Vitesse d'exécution
+
+Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Machine au repos.
 
 | Programme | × natif debug | × natif release |
 |---|---|---|
-| Appels récursifs | 21 | 83 |
-| Matrices de flottants | 28 | 930 |
-| Appels virtuels | 35 | 57 |
-| Tri de `std` | 38 | 1 400 |
-| Crible (accès indexés) | 49 | 170 |
-| `for` sur un intervalle | 62 | 640 |
-| Itérateurs et closures | 63 | 9 200 |
-| Arithmétique | 74 | 150 |
-| Lecture de texte | 94 | 1 200 |
-| `Vec` : `push` et somme | 98 | 1 600 |
-| **Moyenne géométrique** | **50** | **530** |
+| Itérateurs et closures | 0,05 | 6 |
+| `for` sur un intervalle | 0,1 | 1 |
+| `Vec` : `push` et somme | 0,2 | 4 |
+| Arithmétique | 0,8 | 1 |
+| Matrices de flottants | 1,0 | 24 |
+| Tri de `std` | 1,3 | 40 |
+| Crible (accès indexés) | 1,4 | 3 |
+| Lecture de texte | 4,2 | 90 |
+| Appels virtuels | 11 | 4 |
+| Appels récursifs | 13 | 41 |
+| **Moyenne géométrique** | **1,0** | **8** |
 
-Une instruction coûte 4 à 6 ns. L'IL n'est pas optimisé : la boucle arithmétique exécute 20 instructions par
-tour, dont beaucoup de copies, de sauts et d'affectations de `()`, et un tour de `for` sur un intervalle en
-exécute 62, surtout dans `std`. Le pont natif (étape 2) supprimera une partie de ce coût pour les fonctions de
-dépendances non génériques, pas pour les itérateurs avec closures.
+Les moyennes étaient de 50 et 530 sans optimisation de l'IL, et de 10 et 86 avec l'optimiseur sans JIT. Les appels
+sont maintenant le point faible, puisqu'ils repassent par l'interpréteur.
 
 Cette décision est à revoir si :
 
@@ -228,8 +278,7 @@ Cette décision est à revoir si :
 - Un `TypeId` calculé par la VM peut-il être identique à celui de rustc ? Sinon `Any` échoue à la frontière.
 - D'où viennent les 6 résultats faux non expliqués ? Au moins un (`for` sur un tableau) vient de l'erreur de
   layout décrite plus haut.
-- Un JIT Cranelift paresseux peut-il remplacer l'interpréteur dès le départ ? L'interpréteur
-  est environ 50 fois plus lent que le natif debug ; reste à mesurer le délai de compilation de Cranelift.
+- Des appels directs entre fonctions compilées valent-ils la complexité ajoutée au rechargement et aux panics ?
 - Les gains tiennent-ils sur un gros projet avec beaucoup de proc-macros ?
 
 Mesures reproductibles avec [`bench/`](../../bench/README.md).

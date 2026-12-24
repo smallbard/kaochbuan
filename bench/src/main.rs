@@ -4,6 +4,7 @@
 mod cargo_bench;
 mod exact;
 mod ra_bench;
+mod scan;
 mod speed;
 
 use std::{path::{Path, PathBuf}, time::Duration};
@@ -83,6 +84,7 @@ pub fn summary(samples: &[Sample]) -> String {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let [_, cmd, project] = &args[..] && cmd == "scan" { return scan::run(&std::fs::canonicalize(project)?); }
     if let [_, cmd, project, rest @ ..] = &args[..] && (cmd == "exact" || cmd == "speed") {
         // L'interpréteur est récursif : grande pile.
         let (project, rest, exact) = (std::fs::canonicalize(project)?, rest.to_vec(), cmd == "exact");

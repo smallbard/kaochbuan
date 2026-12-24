@@ -36,8 +36,8 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                 for f in functions(&db, m) { fns.insert(f.name(&db).as_str().to_owned(), f); }
             }
         }
-        println!("Temps CPU minimal d'un appel. « 1er » : traduction comprise.");
-        println!("{:<10} {:>9} {:>9} {:>10} {:>10} {:>7} {:>9} {:>9}", "", "1er ms", "VM µs", "debug µs", "release µs", "ns/op", "× debug", "× release");
+        println!("Temps CPU minimal d'un appel. « 1er » : traduction comprise ; « jit » : fonctions compilées.");
+        println!("{:<10} {:>9} {:>9} {:>10} {:>10} {:>7} {:>7} {:>9} {:>9}", "", "1er ms", "VM µs", "debug µs", "release µs", "jit", "opt ms", "× debug", "× release");
         let mut logs = [0f64; 2];
         let mut n = 0;
         for ((name, want, d), (_, _, r)) in dev.iter().zip(&release).filter(|(a, _)| a.0.contains(filter)) {
@@ -48,7 +48,6 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
             let got = match vm.run(id) { Ok(b) => u64::from_le_bytes(b[..].try_into()?), Err(e) => { println!("{name:<10} échec : {e:?}"); continue } };
             let first = (cpu() - t).as_secs_f64() * 1e3;
             if got != *want { println!("{name:<10} DIVERGENT : {got}, natif {want}"); continue }
-            let ops = vm.count(id).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             let (start, mut best) = (Instant::now(), f64::MAX);
             for i in 0.. {
                 if i >= 5 && start.elapsed() > Duration::from_secs(2) { break; }
@@ -56,8 +55,8 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                 let _ = vm.run(id);
                 best = best.min((cpu() - t).as_secs_f64() * 1e9);
             }
-            println!("{name:<10} {first:>9.1} {:>9.1} {:>10.2} {:>10.2} {:>7.1} {:>9.1} {:>9.0}", best / 1e3, d / 1e3, r / 1e3, best / ops as f64, best / d, best / r);
-            if show_il { println!("{ops} instructions\n{}", vm.dump(id)); }
+            println!("{name:<10} {first:>9.1} {:>9.1} {:>10.2} {:>10.2} {:>7} {:>7.1} {:>9.1} {:>9.0}", best / 1e3, d / 1e3, r / 1e3, vm.compiled.get(), vm.optimized.get().1.as_secs_f64() * 1e3, best / d, best / r);
+            if show_il { let ops = vm.count(id).map_err(|e| anyhow::anyhow!("{e:?}"))?; println!("{ops} instructions\n{}", vm.dump(id)); }
             logs[0] += (best / d).ln();
             logs[1] += (best / r).ln();
             n += 1;

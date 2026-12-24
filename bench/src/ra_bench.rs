@@ -5,8 +5,6 @@ use hir::{AssocItem, Crate, DefWithBody, ModuleDef};
 use hir_def::DefWithBodyId;
 use hir_ty::{InferBodyId, db::HirDatabase};
 use ide_db::{ChangeWithProcMacros, RootDatabase};
-use load_cargo::{LoadCargoConfig, ProcMacroServerChoice, load_workspace_at};
-use project_model::{CargoConfig, RustLibSource};
 
 use crate::{Clock, Kind, Restore, Scenario, summary};
 
@@ -61,23 +59,7 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     Ok(())
 }
 
-pub fn load(project: &Path) -> anyhow::Result<(RootDatabase, vfs::Vfs, Option<impl Sized>)> {
-    // Même périmètre que `cargo build` : ni tests, ni cibles annexes.
-    let config = CargoConfig {
-        sysroot: Some(RustLibSource::Discover),
-        all_targets: false,
-        set_test: false,
-        ..Default::default()
-    };
-    let load = LoadCargoConfig {
-        load_out_dirs_from_check: true,
-        with_proc_macro_server: ProcMacroServerChoice::Sysroot,
-        prefill_caches: false,
-        num_worker_threads: 1,
-        proc_macro_processes: 1,
-    };
-    load_workspace_at(project, &config, &load, &|_| ())
-}
+pub use kaochbuan::project::load;
 
 /// Le texte du MIR sert à vérifier qu'on mesure bien la nouvelle version.
 fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyhow::Result<String> {

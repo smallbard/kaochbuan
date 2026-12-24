@@ -2,10 +2,22 @@
 
 # kaochbuan
 
-Machine virtuelle de développement pour Rust : interpréter les crates en cours d'édition et les recharger
-à chaud, sans attendre le codegen ni l'édition de liens. Les dépendances restent compilées en natif.
+Machine virtuelle de développement pour Rust : exécuter un projet sans le compiler, et recharger son code à
+chaud à chaque enregistrement. Sur ripgrep, une modification est active en 22 à 47 ms.
 
-État : exploration. Rien n'est encore exécutable, hormis le banc de mesure.
+État : prototype, Linux x86-64 seulement.
+
+    cargo build --release
+    target/release/kaochbuan run   [--bin <nom>] [<projet>] [-- <arguments>]
+    target/release/kaochbuan watch [--bin <nom>] [<projet>] [-- <arguments>]
+
+`watch` recharge les fonctions modifiées pendant que le programme tourne, ou relance `main` s'il est terminé.
+
+| Option | Effet |
+|---|---|
+| `--no-check` | Ne lance pas `cargo check` en arrière-plan : le code que rustc refuserait n'est plus signalé |
+| `--natif a,b` | Exécute en code optimisé les fonctions chaudes de ces dépendances ; `a!` accepte aussi celles qui ont un état global |
+| `--quiet` | Masque les messages de chargement |
 
 - [`docs/adr/`](docs/adr/) : décisions d'architecture
-- [`bench/`](bench/) : mesures de vitesse et test d'exactitude de rust-analyzer
+- [`bench/`](bench/) : mesures de vitesse et test d'exactitude

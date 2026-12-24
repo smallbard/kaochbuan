@@ -20,11 +20,11 @@ génération de l'IL et la latence de surveillance des fichiers ne sont pas mesu
     $X speed conformance          # temps CPU de la VM, comparé au natif debug et release (~40 s)
     $X speed conformance arith --il
 
-Les programmes sont dans `conformance/src/speed.rs`. « ns/op » = temps par instruction d'IL exécutée.
+Les programmes sont dans `conformance/src/speed.rs`. « jit » = fonctions compilées en code machine.
 
 ## Test d'exactitude
 
-    $X exact conformance                 # tout le corpus (159 cas) sur la VM kaochbuan
+    $X exact conformance                 # tout le corpus (174 cas) sur la VM kaochbuan
     $X exact conformance drops:: --il    # filtre par nom, avec notre IL
     $X exact conformance drops:: --ra    # interpréteur MIR de rust-analyzer ; --mir affiche son MIR
     KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # trace des appels sur stderr
@@ -32,3 +32,17 @@ Les programmes sont dans `conformance/src/speed.rs`. « ns/op » = temps par ins
 `conformance/` contient des cas qui renvoient une trace (valeurs, ordre des drops). Chaque cas est exécuté
 en natif puis par la VM. « DIVERGENT » = résultat faux sans erreur ;
 « échec » = pas de résultat. Une divergence peut venir de la traduction **ou** de l'interpréteur : lire l'IL pour trancher.
+
+Chaque cas passe aussi par une machine qui optimise et compile tout dès le deuxième appel.
+
+    $X scan conformance                  # macros que rust-analyzer ne résout pas, dans tout le graphe de crates
+
+Variables utiles, aussi pour `kaochbuan` :
+
+| Variable | Effet |
+|---|---|
+| `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Sans optimiseur (donc sans JIT), ou sans JIT |
+| `KAO_OPT_MAX=n` | N'optimise que n fonctions, pour isoler un défaut |
+| `KAO_CODE=nom` | Affiche le code d'une fonction, avant et après optimisation |
+| `KAO_JIT_LOG=1`, `KAO_PONT_LOG=1` | Échecs du JIT ; fonctions prises ou refusées par le pont |
+| `MALLOC_PERTURB_=170` | (glibc) Salit la mémoire libérée : révèle les lectures après libération |

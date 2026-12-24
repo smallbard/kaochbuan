@@ -3,58 +3,144 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 use base_db::Crate;
 use hir_def::{DefWithBodyId, FunctionId, signatures::FunctionSignature};
-use hir_ty::{db::HirDatabase, next_solver::{GenericArgs, Ty}};
+use hir_def::hir::ExprId;
+use hir_ty::{InferBodyId, db::HirDatabase, next_solver::{GenericArgs, Ty}};
 
-use crate::{Res, code::*, il::*, lower::{self, Root}, shims, ty::Cx};
+use crate::{Res, code::*, il::*, lower::{self, Root}, opt, shims, ty::Cx};
 
 /// Pourquoi l'exécution s'est arrêtée.
 #[derive(Debug, Clone)]
-pub enum Fault { Panic(String), Error(String) }
+pub enum Fault { Panic(String), Error(String), /// Le programme a appelé `exit`.
+    Exit(i32) }
 impl From<String> for Fault { fn from(s: String) -> Fault { Fault::Error(s) } }
+
+/// Même début que `core::panic::Location` : le nom du fichier, la ligne et la colonne.
+#[repr(C)]
+struct Location<'db> { file: *const u8, len: usize, line: u32, col: u32, owner: InferBodyId<'db>, expr: ExprId }
+#[repr(C)]
+struct Unknown { file: &'static str, line: u32, col: u32 }
 
 /// Table virtuelle. Les méthodes sont cherchées par type concret au premier appel.
 #[repr(C)]
 pub struct VTable<'db> { pub drop: usize, pub size: usize, pub align: usize, pub ty: Ty<'db> }
 
-const STACK: usize = 64 << 20;
+pub const STACK: usize = 64 << 20;
+const HOT_CALL: u32 = 50;
+const HOT_LOOP: u32 = 200;
+const HOT_JIT: u32 = 1000;
 
 pub struct Machine<'db> {
     pub cx: Cx<'db>,
-    entries: RefCell<HashMap<Inst<'db>, &'db Entry<'db>>>,
-    bodies: RefCell<HashMap<(Key<'db>, ()), Rc<Res<Body<'db>>>>>,
-    constants: RefCell<HashMap<Inst<'db>, *mut u8>>,
-    vtables: RefCell<HashMap<Ty<'db>, *const VTable<'db>>>,
+    pub entries: RefCell<HashMap<Inst<'db>, &'db Entry<'db>>>,
+    pub bodies: RefCell<HashMap<Key<'db>, Rc<Res<Body<'db>>>>>,
+    pub constants: RefCell<HashMap<Inst<'db>, *mut u8>>,
+    pub vtables: RefCell<HashMap<Ty<'db>, *const VTable<'db>>>,
     bytes: RefCell<HashMap<Box<[u8]>, *const u8>>,
-    stack: *mut u8,
+    /// Pile et position du thread qui tient le verrou.
+    pub stack: Cell<*mut u8>,
+    pub lock: crate::sync::Lock,
+    /// Clés `pthread` du programme et leur destructeur.
+    pub keys: std::sync::Mutex<Vec<(libc::pthread_key_t, usize)>>,
+    /// Erreur survenue dans un rappel depuis du code natif.
+    pub failed: Cell<Option<Fault>>,
+    pointers: RefCell<crate::ffi::Pointers>,
+    /// Faux avec `KAO_NO_OPT=1`, ou pour une trace complète.
+    optimize: bool,
+    /// Appels et tours de boucle avant d'optimiser.
+    hot: (u32, u32),
+    /// Le programme peut être rechargé : son code n'est pas intégré chez les appelants, et une erreur de
+    /// traduction devient une panique au lieu d'arrêter la machine.
+    pub live: bool,
+    /// Traductions et constantes en cours : pas de rechargement pendant ce temps.
+    pub translating: Cell<u32>,
+    /// Nombre de rechargements.
+    pub version: Cell<u32>,
+    /// État initial des statiques, pour relancer `main`.
+    initial: RefCell<Vec<(*mut u8, Box<[u8]>)>>,
+    pub exiting: Cell<Option<i32>>,
+    /// Charge du dernier panic sorti de `exec`.
+    pub unwound: Cell<[usize; 2]>,
+    /// Dépendances exécutées en natif.
+    pub bridge: Option<Box<crate::bridge::Bridge<'db>>>,
+    /// Thread qui exécute `main`, et nombre d'autres threads du programme.
+    pub main_thread: Cell<Option<std::thread::ThreadId>>,
+    pub threads: std::sync::atomic::AtomicUsize,
+    /// Optimisations demandées, et leur durée totale.
+    pub optimized: Cell<(u32, std::time::Duration)>,
+    /// Appels et tours de boucle du code optimisé avant de compiler ; `KAO_NO_JIT=1` l'interdit.
+    jit_after: u32,
+    /// Attend chaque compilation : pour les tests.
+    jit_wait: bool,
+    pub compiled: Cell<u32>,
+    busy: RefCell<Vec<&'db Entry<'db>>>,
     /// `KAO_TRACE=1` : écrit chaque entrée de fonction sur la sortie d'erreur.
     trace: bool,
-    sp: Cell<usize>,
+    pub sp: Cell<usize>,
     /// Instructions exécutées par `count`.
     ops: Cell<Option<u64>>,
+    /// Positions données aux appels `#[track_caller]`, remplies à la première lecture.
+    locations: RefCell<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
+    pub tracked: RefCell<HashMap<FunctionId, bool>>,
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
-enum Key<'db> { Item(hir_ty::InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(hir_ty::InferBodyId<'db>, hir_def::hir::ExprId, bool) }
+pub enum Key<'db> { Item(hir_ty::InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(hir_ty::InferBodyId<'db>, hir_def::hir::ExprId, bool) }
 
 struct Frame<'db> { code: &'db Code<'db>, base: *mut u8, sp: usize, ret: *mut u8, next: u32, unwind: u32, catch: Option<(*const u8, usize)> }
 
 fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_size_align(n.max(1), a.max(1)).unwrap() }
 
 impl<'db> Machine<'db> {
-    pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Self {
-        let stack = unsafe { std::alloc::alloc_zeroed(layout(STACK, 4096)) };
-        Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), stack, trace: std::env::var_os("KAO_TRACE").is_some(), sp: Cell::new(0), ops: Cell::new(None) }
+    pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), stack: Cell::new(std::ptr::null_mut()), lock: Default::default(), keys: Default::default(), failed: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, translating: Default::default(), version: Default::default(), initial: Default::default(), exiting: Default::default(), unwound: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), sp: Cell::new(0), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
     }
-    /// Exécute une fonction sans paramètre et renvoie les octets de son résultat.
+    /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
+    pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
+    /// Permet le rechargement et les exécutions successives.
+    pub fn live(mut self: Box<Self>) -> Box<Self> { self.live = true; self }
+    /// Exécute en natif les dépendances nommées (voir `bridge`).
+    pub fn with_natives(mut self: Box<Self>, project: &std::path::Path, bin: &str, natives: &[String]) -> Res<Box<Self>> {
+        if !natives.is_empty() { self.bridge = Some(hir_ty::attach_db(self.cx.db, || crate::bridge::Bridge::open(&self, project, bin, natives))?); }
+        Ok(self)
+    }
+    /// Exécute une fonction sans paramètre et renvoie les octets de son résultat. Attend aussi les threads
+    /// détachés qu'elle laisse : l'appelant peut ensuite utiliser la base, qui n'est pas partageable.
     pub fn run(&self, f: FunctionId) -> Result<Vec<u8>, Fault> {
+        let r = self.inside(|| self.run_alone(f));
+        while self.threads.load(std::sync::atomic::Ordering::SeqCst) != 0 { std::thread::sleep(std::time::Duration::from_micros(50)); }
+        r
+    }
+    fn run_alone(&self, f: FunctionId) -> Result<Vec<u8>, Fault> {
         let e = self.entry(Inst::Fn(f, GenericArgs::empty()));
         let code = self.code(e)?;
         let l = layout(code.ret, code.align);
         let p = unsafe { std::alloc::alloc_zeroed(l) };
-        self.sp.set(0);
         let r = self.exec(e, &[], p);
         let v = unsafe { std::slice::from_raw_parts(p, code.ret).to_vec() };
         unsafe { std::alloc::dealloc(p, l) };
         r.map(|()| v)
+    }
+    /// Exécute un `main` comme le ferait un binaire, par `std::rt::lang_start`. Renvoie le code de sortie.
+    pub fn main(&self, f: FunctionId, args: &[std::ffi::CString]) -> Result<i32, Fault> {
+        self.inside(|| {
+            let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]).ok_or_else(|| "lang_start introuvable".to_owned())?;
+            let ret = self.cx.norm(self.cx.open(self.cx.db.callable_item_signature(hir_def::CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip()).output());
+            let main = self.pointer(self.entry(Inst::Fn(f, GenericArgs::empty())), || crate::ffi::Sig::new(&self.cx, &[], ret, true));
+            let argv: Vec<*const std::ffi::c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
+            let (argc, argv, sigpipe, mut code) = (args.len(), argv.as_ptr(), 0u8, 0isize);
+            let a = [&raw const main as *const u8, &raw const argc as *const u8, &raw const argv as *const u8, &raw const sigpipe];
+            self.main_thread.set(Some(std::thread::current().id()));
+            match self.exec(self.entry(Inst::Fn(start, GenericArgs::new_from_slice(&[ret.into()]))), &a, &raw mut code as *mut u8) { Err(Fault::Exit(c)) => code = c as isize, r => r? }
+            self.outside(|| self.finish_thread());
+            Ok(code as i32)
+        })
+    }
+    /// Remet les statiques dans leur état initial, avant de relancer `main`. Faux si d'autres threads du
+    /// programme tournent encore : elles leur appartiennent.
+    pub fn rewind(&self) -> bool {
+        if self.threads.load(std::sync::atomic::Ordering::SeqCst) != 0 { return false; }
+        self.inside(|| for (p, b) in self.initial.borrow().iter() { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *p, b.len()); } });
+        for (k, _) in self.keys.lock().unwrap().drain(..) { unsafe { libc::pthread_key_delete(k); } }
+        true
     }
     /// Nombre d'instructions exécutées par `f`.
     pub fn count(&self, f: FunctionId) -> Result<u64, Fault> {
@@ -69,15 +155,21 @@ impl<'db> Machine<'db> {
     pub fn entry(&self, i: Inst<'db>) -> &'db Entry<'db> {
         self.entries.borrow_mut().entry(i).or_insert_with(|| Box::leak(Box::new(Entry { inst: i, code: Cell::new(None) })))
     }
-    fn body(&self, k: Key<'db>) -> Rc<Res<Body<'db>>> {
-        if let Some(b) = self.bodies.borrow().get(&(k, ())) { return b.clone(); }
+    pub fn body(&self, k: Key<'db>) -> Rc<Res<Body<'db>>> {
+        if let Some(b) = self.bodies.borrow().get(&k) { return b.clone(); }
         let root = match k { Key::Item(o) => Root::Item(o), Key::Closure(c) => Root::Closure(c), Key::Inline(o, e, r) => Root::Inline(o, e, r) };
         let b = Rc::new(lower::lower(self.cx.db, &root));
-        self.bodies.borrow_mut().insert((k, ()), b.clone());
+        self.bodies.borrow_mut().insert(k, b.clone());
         b
     }
-    fn code(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
+    pub fn code(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         if let Some(c) = e.code.get() { return Ok(c); }
+        self.translating.set(self.translating.get() + 1);
+        let r = self.translate(e);
+        self.translating.set(self.translating.get() - 1);
+        r
+    }
+    fn translate(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let name = self.name(&e.inst);
         let ctx = |m: String| format!("{m} [dans {name}]");
         let c = match shims::body(&self.cx, &e.inst).map_err(ctx)? {
@@ -95,36 +187,179 @@ impl<'db> Machine<'db> {
             }
         }.map_err(ctx)?;
         let c: &'db Code<'db> = Box::leak(Box::new(c));
+        c.entry.set(Some(e));
         e.code.set(Some(c));
         Ok(c)
     }
-    fn name(&self, i: &Inst<'db>) -> String {
+    /// Comme `code`, en optimisant les fonctions souvent appelées.
+    #[inline(always)]
+    fn warm(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
+        let Some(c) = e.code.get() else { return self.first(e) };
+        if c.opt.is_some() {
+            if self.jit_after != u32::MAX { c.hits.set(c.hits.get() + 1); if c.hits.get() > self.jit_after && let Some(n) = self.compile(c) { return Ok(n); } }
+            return Ok(c);
+        }
+        c.hits.set(c.hits.get() + 1);
+        Ok(if c.hits.get() > self.hot.0 { c.hits.set(0); self.speed_up(e, c) } else { c })
+    }
+    /// Premier appel : dans un programme rechargeable, une fonction qui ne se traduit pas panique.
+    #[cold]
+    fn first(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
+        match self.code(e) {
+            Err(m) if self.live => {
+                let c: &'db Code<'db> = Box::leak(Box::new(Code::trap(self.name(&e.inst), m)));
+                c.entry.set(Some(e));
+                e.code.set(Some(c));
+                Ok(c)
+            }
+            r => { if let Some(b) = &self.bridge && r.is_ok() { b.reuse(self, e); return Ok(e.code.get().unwrap()); } r }
+        }
+    }
+    /// Demande le code machine d'une fonction optimisée, ou le prend s'il est prêt.
+    #[cold]
+    fn compile(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> {
+        // Prochain regard bientôt, ou jamais.
+        c.hits.set(self.jit_after.saturating_sub(100));
+        let mut j = c.jit.borrow_mut();
+        if c.stale.get() { return None; }
+        if let Jit::No = *j { *j = crate::jit::build(c, self.lock.asked()).map_or(Jit::Done, |p| Jit::Pending(Box::new(p))); }
+        let n = match &*j { Jit::Pending(p) => p.take(self.jit_wait), _ => None }?;
+        *j = Jit::Done;
+        let e = c.entry.get()?;
+        n.entry.set(Some(e));
+        let n: &'db Code<'db> = Box::leak(Box::new(n));
+        self.compiled.set(self.compiled.get() + 1);
+        e.code.set(Some(n));
+        Some(n)
+    }
+    /// Optimise une fonction, après celles qu'elle appelle et qui ont déjà servi.
+    #[cold]
+    fn speed_up(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> {
+        if !self.optimize || c.stale.get() { return c; }
+        if let Some(b) = &self.bridge { b.ask(self, e); }
+        // Déjà fait, par un appel ou depuis un autre cadre.
+        if let Some(n) = e.code.get() && n.opt.is_some() { return n; }
+        let start = std::time::Instant::now();
+        let nested = self.busy.borrow().len();
+        self.busy.borrow_mut().push(e);
+        let mut ir = opt::build(c);
+        for f in ir.calls() {
+            let Some(k) = f.code.get() else { continue };
+            if k.opt.is_none() && k.ops.len() < 400 && !self.busy.borrow().iter().any(|b| std::ptr::eq(*b, f)) { self.speed_up(f, k); }
+        }
+        self.busy.borrow_mut().pop();
+        // `KAO_OPT_MAX=n` : s'arrête après n fonctions, pour isoler un défaut de l'optimiseur.
+        if let Some(max) = std::env::var("KAO_OPT_MAX").ok().and_then(|v| v.parse::<usize>().ok()) {
+            static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n > max { return c; }
+            if n == max { eprintln!("dernière optimisée : {}", c.name); }
+        }
+        ir.inline(&|e| self.editable(&e.inst));
+        ir.optimize(c.ret);
+        let n: &'db Code<'db> = Box::leak(Box::new(ir.emit(c)));
+        // `KAO_CODE=nom` : code avant et après optimisation.
+        if std::env::var("KAO_CODE").is_ok_and(|v| v == c.name) {
+            for (title, c) in [("base", c), ("optimisé", n)] { eprintln!("== {} ({title}), cadre {}", c.name, c.frame); for (i, op) in c.ops.iter().enumerate() { eprintln!("{i:>4}  {op:?}"); } }
+        }
+        if nested == 0 { let (n, t) = self.optimized.get(); self.optimized.set((n + 1, t + start.elapsed())); }
+        n.entry.set(Some(e));
+        e.code.set(Some(n));
+        n
+    }
+    pub fn name(&self, i: &Inst<'db>) -> String {
         match i {
             Inst::Fn(f, _) => FunctionSignature::of(self.cx.db, *f).name.as_str().to_owned(),
             Inst::Closure(..) => "{fermeture}".into(), Inst::Const(..) | Inst::Inline(..) => "{constante}".into(), Inst::Static(_) => "{statique}".into(),
-            Inst::Drop(t) => format!("drop<{t:?}>"), Inst::Ctor(..) => "{constructeur}".into(),
+            Inst::StartPanic => "__rust_start_panic".into(), Inst::Drop(t) => format!("drop<{t:?}>"), Inst::Ctor(..) => "{constructeur}".into(),
             Inst::CallShim { .. } | Inst::ClosurePtr(_) => "{appel}".into(), Inst::Derive(k, _, t, _) => format!("{k:?}<{t:?}>"),
         }
+    }
+    pub fn tracked(&self, f: FunctionId) -> bool { *self.tracked.borrow_mut().entry(f).or_insert_with(|| crate::find::is_track_caller(self.cx.db, f)) }
+    /// Place réservée à la position d'une expression, après son origine : (propriétaire, expression).
+    pub fn location(&self, owner: InferBodyId<'db>, e: ExprId) -> *const u8 {
+        *self.locations.borrow_mut().entry((owner, e)).or_insert_with(|| Box::leak(Box::new(Location { file: 0 as *const u8, len: 0, line: 0, col: 0, owner, expr: e })) as *mut Location<'_> as *mut u8)
+    }
+    /// Écrit `&'static Location` dans `d`.
+    pub fn fill_location(&self, a: *const u8, d: *mut u8) -> Res<()> {
+        static NOWHERE: Unknown = Unknown { file: "<inconnu>", line: 0, col: 0 };
+        unsafe {
+            let p = *(a as *const *mut Location<'db>);
+            if p.is_null() { *(d as *mut *const Unknown) = &NOWHERE; return Ok(()); }
+            if (*p).file.is_null() {
+                let (file, line, col) = self.position((*p).owner, (*p).expr).unwrap_or(("<inconnu>".into(), 0, 0));
+                ((*p).file, (*p).len, (*p).line, (*p).col) = (self.leak(file.as_bytes()), file.len(), line, col);
+            }
+            *(d as *mut *mut Location<'db>) = p;
+        }
+        Ok(())
+    }
+    /// Recalcule en place les positions déjà lues des corps déplacés, et fige celles des corps remplacés.
+    pub fn move_locations(&self, moved: &std::collections::HashSet<InferBodyId<'db>>, changed: &std::collections::HashSet<InferBodyId<'db>>) {
+        self.locations.borrow_mut().retain(|(o, _), p| unsafe {
+            if !moved.contains(o) { return true; }
+            let p = *p as *mut Location<'db>;
+            if changed.contains(o) { if (*p).file.is_null() { let f = "<ancienne version>"; ((*p).file, (*p).len) = (f.as_ptr(), f.len()); } return false; }
+            if !(*p).file.is_null() && let Some((_, line, col)) = self.position(*o, (*p).expr) { ((*p).line, (*p).col) = (line, col); }
+            true
+        });
+    }
+    /// Fichier, ligne et colonne d'une expression ; pour une macro, ceux de son appel.
+    fn position(&self, owner: InferBodyId<'db>, e: ExprId) -> Option<(String, u32, u32)> {
+        let db = self.cx.db;
+        let InferBodyId::DefWithBodyId(id) = owner else { return None };
+        let (_, map) = hir_def::expr_store::Body::with_source_map(db, id);
+        let src = map.expr_syntax(e).ok()?;
+        let at = src.map(|p| p.text_range()).original_node_file_range_rooted(db);
+        let file = at.file_id.file_id(db);
+        let text = db.file_text(file).text(db);
+        let before = &text[..usize::from(at.range.start())];
+        let path = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).path_for_file(&file)?.to_string();
+        let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
+        Some((path, line, before.rsplit('\n').next()?.chars().count() as u32 + 1))
     }
     /// Évalue une constante une seule fois ; son adresse ne change plus.
     pub fn constant(&self, i: Inst<'db>) -> Res<*mut u8> {
         if let Some(p) = self.constants.borrow().get(&i) { return Ok(*p); }
+        self.translating.set(self.translating.get() + 1);
+        let r = self.evaluate(i);
+        self.translating.set(self.translating.get() - 1);
+        r
+    }
+    fn evaluate(&self, i: Inst<'db>) -> Res<*mut u8> {
         let e = self.entry(i);
         let c = self.code(e)?;
         let p = unsafe { std::alloc::alloc_zeroed(layout(c.ret, c.align)) };
         // Posée avant l'évaluation : une statique peut contenir sa propre adresse.
         if let Inst::Static(_) = i { self.constants.borrow_mut().insert(i, p); }
-        self.exec(e, &[], p).map_err(|f| match f { Fault::Panic(m) => format!("panique dans une constante : {m}"), Fault::Error(m) => m })?;
+        let frame = c.keep.then(|| unsafe { std::alloc::alloc_zeroed(layout(c.frame, c.align)) });
+        self.exec_in(e, &[], p, frame).map_err(|f| match f { Fault::Panic(m) => format!("panique dans une constante : {m}"), Fault::Error(m) => m, Fault::Exit(_) => "sortie pendant une constante".into() })?;
+        if self.live && let Inst::Static(_) = i { self.initial.borrow_mut().push((p, unsafe { std::slice::from_raw_parts(p, c.ret) }.into())); }
         self.constants.borrow_mut().insert(i, p);
         Ok(p)
     }
     pub fn vtable(&self, t: Ty<'db>) -> Res<*const VTable<'db>> {
         if let Some(v) = self.vtables.borrow().get(&t) { return Ok(*v); }
         let l = self.cx.layout(t)?;
-        let drop = if self.cx.needs_drop(t) { self.entry(Inst::Drop(t)) as *const _ as usize } else { 0 };
+        let drop = if self.cx.needs_drop(t) { let p = self.cx.mk_ptr(t); self.pointer(self.entry(Inst::Drop(t)), || crate::ffi::Sig::new(&self.cx, &[p], self.cx.unit(), true)) } else { 0 };
         let v: *const VTable<'db> = Box::leak(Box::new(VTable { drop, size: l.size.bytes_usize(), align: l.align.bytes() as usize, ty: t }));
         self.vtables.borrow_mut().insert(t, v);
         Ok(v)
+    }
+    /// Adresse de code qui appelle `e`, utilisable par du code compilé.
+    pub fn pointer(&self, e: &'db Entry<'db>, sig: impl FnOnce() -> Res<crate::ffi::Sig>) -> usize { self.pointers.borrow_mut().get(Handle::new(self), e, sig) }
+    /// Garde la première erreur d'un rappel, rendue au retour du code natif.
+    pub fn fail(&self, f: Fault) {
+        let old = self.failed.take();
+        self.failed.set(Some(old.unwrap_or(f)));
+    }
+    /// Statique d'un bloc `extern`.
+    pub fn extern_static(&self, s: hir_def::StaticId) -> Res<*mut u8> {
+        let i = crate::find::static_info(self.cx.db, s);
+        let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else { crate::ffi::symbol(&i.symbol) };
+        // Liaison faible : la statique contient l'adresse du symbole, ou zéro.
+        if i.weak { return Ok(Box::leak(Box::new(p.unwrap_or(0))) as *mut usize as *mut u8); }
+        p.map(|p| p as *mut u8).ok_or_else(|| format!("symbole {} introuvable", i.symbol))
     }
     pub fn leak(&self, b: &[u8]) -> *const u8 { *self.bytes.borrow_mut().entry(b.into()).or_insert_with(|| Box::leak::<'static>(b.to_vec().into_boxed_slice()).as_ptr()) }
 
@@ -132,30 +367,34 @@ impl<'db> Machine<'db> {
         let at = self.sp.get().next_multiple_of(code.align);
         if at + code.frame > STACK { return Err(Fault::Error("pile épuisée".into())); }
         self.sp.set(at + code.frame);
-        Ok(unsafe { self.stack.add(at) })
+        Ok(unsafe { self.stack.get().add(at) })
     }
 
     /// Exécute `e` jusqu'à son retour, sans récursion de l'hôte pour les appels interprétés.
-    fn exec(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> {
+    pub fn exec(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> { self.exec_in(e, args, ret, None) }
+    /// `frame` : cadre à utiliser à la place de la pile, pour des temporaires qui survivent à l'appel.
+    fn exec_in(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8, frame: Option<*mut u8>) -> Result<(), Fault> {
         let sp0 = self.sp.get();
         // Deux versions de la boucle : le comptage ne coûte rien quand il est absent.
-        let r = if self.ops.get().is_some() { self.exec_inner::<true>(e, args, ret) } else { self.exec_inner::<false>(e, args, ret) };
+        let r = if self.ops.get().is_some() { self.exec_inner::<true>(e, args, ret, frame) } else { self.exec_inner::<false>(e, args, ret, frame) };
         self.sp.set(sp0);
         r
     }
-    fn exec_inner<const COUNT: bool>(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> {
+    fn exec_inner<const COUNT: bool>(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8, frame: Option<*mut u8>) -> Result<(), Fault> {
         unsafe {
             let mut frames: Vec<Frame<'db>> = vec![];
-            let mut code = self.code(e)?;
+            let mut code = if frame.is_some() { self.code(e)? } else { self.warm(e)? };
             let mut sp = self.sp.get();
-            let mut base = self.push(code)?;
+            let mut base = match frame { Some(f) => f, None => self.push(code)? };
             let mut out = ret;
             for (a, (o, n)) in args.iter().zip(&code.args) { std::ptr::copy(*a, base.add(*o as usize), *n); }
+            for (o, _) in code.args.iter().skip(args.len()) { *(base.add(*o as usize) as *mut usize) = 0; }
             let mut pc = 0usize;
-            let mut message = String::new();
+            let mut payload = [0usize; 2];
             // Entre dans une fonction ; `$fill` écrit les arguments dans le nouveau cadre.
             macro_rules! enter { ($e:expr, $d:expr, $next:expr, $unwind:expr, $catch:expr, |$nb:ident, $nc:ident| $fill:block) => {{
-                let $nc = self.code($e).map_err(|m| self.trace(m, code, &frames))?;
+                let $nc = self.warm($e).map_err(|m| self.trace(m, code, &frames))?;
+                if self.lock.contended() { self.pause(); }
                 if self.trace { eprintln!("{}{}", " ".repeat(frames.len()), $nc.name); }
                 let dest = $d;
                 let old = self.sp.get();
@@ -168,14 +407,14 @@ impl<'db> Machine<'db> {
                 let mut u: u32 = $u;
                 loop {
                     if u != NONE { pc = u as usize; break; }
-                    let Some(f) = frames.pop() else { return Err(Fault::Panic(message)); };
+                    let Some(f) = frames.pop() else { self.unwound.set(payload); return Err(Fault::Panic(payload_text(self, payload))); };
                     self.sp.set(sp);
                     code = f.code; base = f.base; sp = f.sp; out = f.ret;
                     u = f.unwind;
                     if let Some((data, catch)) = f.catch {
                         // `catch_unwind` : on prévient l'appelant par sa fonction de récupération.
-                        let payload = Box::into_raw(Box::new(std::mem::take(&mut message))) as *mut u8;
-                        let e = &*(catch as *const Entry<'db>);
+                        let payload = Box::into_raw(Box::new(payload)) as *mut u8;
+                        let Some(e) = crate::ffi::entry_of(catch) else { return Err(Fault::Error("récupération native".into())) };
                         static mut VOID: [u8; 16] = [0; 16];
                         enter!(e, (&raw mut VOID) as *mut u8, f.next, NONE, None, |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut *const u8) = data;
@@ -186,82 +425,65 @@ impl<'db> Machine<'db> {
                 }
             }} }
             loop {
-                let op = &code.ops[pc];
+                debug_assert!(pc < code.ops.len());
+                // Les sauts visent toujours le début d'un bloc, et chaque bloc finit par un saut.
+                let op = code.ops.get_unchecked(pc);
                 pc += 1;
                 if COUNT { self.ops.set(self.ops.get().map(|n| n + 1)); }
                 match op {
-                    Op::Copy { d, s, n } => {
-                        let d = lp(d, base).0;
-                        match s {
-                            Val::P(s) => std::ptr::copy(lp(s, base).0, d, *n),
-                            Val::C(c) => std::ptr::copy(c as *const u128 as *const u8, d, (*n).min(16)),
-                            Val::M(p) => std::ptr::copy(*p, d, *n),
+                    Op::Jump(t) => pc = *t as usize,
+                    Op::Yield => if self.lock.contended() { self.pause(); },
+                    Op::Loop(t) => {
+                        pc = *t as usize;
+                        if self.lock.contended() { self.pause(); }
+                        code.hits.set(code.hits.get() + 1);
+                        if code.hits.get() > self.hot.1 {
+                            code.hits.set(0);
+                            // Le nouveau cadre prolonge l'ancien : les registres restent en place.
+                            let new = self.speed_up(code.entry.get().unwrap(), code);
+                            let start = (base as usize).wrapping_sub(self.stack.get() as usize);
+                            if let Some((_, to)) = new.osr.iter().find(|r| r.0 == *t) && start < STACK && start + new.frame <= STACK {
+                                code = new;
+                                pc = *to as usize;
+                                self.sp.set(start + new.frame);
+                            }
                         }
                     }
-                    Op::Addr { d, p, fat } => {
-                        let (a, m) = lp(p, base);
-                        let d = lp(d, base).0 as *mut usize;
-                        d.write_unaligned(a as usize);
-                        if *fat { d.add(1).write_unaligned(m); }
+                    Op::Fast { f, k } => {
+                        f(base, k);
+                        // Les opérations rapides se suivent souvent : pas besoin de repasser par l'aiguillage.
+                        while let Op::Fast { f, k } = code.ops.get_unchecked(pc) {
+                            pc += 1;
+                            if COUNT { self.ops.set(self.ops.get().map(|n| n + 1)); }
+                            f(base, k);
+                        }
                     }
-                    Op::Bin { op, t, u, d, a, b } => {
-                        let (x, y) = (rd(a, base, t.size), rd(b, base, u.size));
-                        let (v, _) = arith(*op, *t, x, y, *u);
-                        wr(lp(d, base).0, v, if is_cmp(*op) { 1 } else { t.size });
-                    }
-                    Op::Checked { op, t, u, d, val, flag, a, b } => {
-                        let (x, y) = (rd(a, base, t.size), rd(b, base, u.size));
-                        let (v, o) = arith(*op, *t, x, y, *u);
-                        let d = lp(d, base).0;
-                        wr(d.add(*val), v, t.size);
-                        *d.add(*flag) = o as u8;
-                    }
-                    Op::BytesEq { d, a, b, len } => {
-                        let n = if len.is_some() { 8 } else { 16 };
-                        let (x, y) = (rd(a, base, n), rd(b, base, n));
-                        let (nx, ny) = len.map_or(((x >> 64) as usize, (y >> 64) as usize), |l| (l, l));
-                        let eq = nx == ny && std::slice::from_raw_parts(x as u64 as *const u8, nx) == std::slice::from_raw_parts(y as u64 as *const u8, ny);
-                        *lp(d, base).0 = eq as u8;
-                    }
-                    Op::Un { op, t, d, a } => {
-                        let x = rd(a, base, t.size.max(1));
-                        let v = match (op, t.kind, t.size) {
-                            (_, _, 0) => x ^ 1,
-                            (Un::Not, ..) => !x,
-                            (Un::Neg, Kind::F, n) => x ^ (1u128 << (n as u32 * 8 - 1)),
-                            (Un::Neg, ..) => x.wrapping_neg(),
-                        };
-                        wr(lp(d, base).0, v, t.size.max(1));
-                    }
-                    Op::Conv { from, to, d, a } => { let x = rd(a, base, from.size); wr(lp(d, base).0, convert(*from, *to, x), to.size); }
-                    Op::Fatten { d, s, meta } => {
-                        let p = rd(s, base, 8) as usize;
-                        let d = lp(d, base).0 as *mut usize;
-                        d.write_unaligned(p);
-                        d.add(1).write_unaligned(*meta);
-                    }
-                    Op::Repeat { d, s, n, count } => {
-                        let d = lp(d, base).0;
-                        let mut c = 0;
-                        let s = src(s, base, &mut c);
-                        for i in 0..*count { std::ptr::copy(s, d.add(i * n), *n); }
-                    }
-                    Op::SetTag { d, tag, variant } => set_tag(lp(d, base).0, tag, *variant),
-                    Op::Variant { d, p, tag, discr, size } => {
-                        let v = get_variant(lp(p, base).0, tag);
-                        wr(lp(d, base).0, match discr { Some(t) => t[v as usize], None => v as u128 }, *size);
-                    }
-                    Op::Len { d, p, fixed } => { let n = match fixed { Some(n) => *n, None => lp(p, base).1 }; (lp(d, base).0 as *mut usize).write_unaligned(n); }
-                    Op::Jump(t) => pc = *t as usize,
+                    Op::FastBr { f, k, yes, no } => pc = if f(base, k) { *yes } else { *no } as usize,
+                    Op::FastOv { f, k, fail } => if f(base, k) { pc = *fail as usize },
+                    Op::FastAssert { f, k, expected, fail } => if f(base, k) != *expected { pc = *fail as usize },
                     Op::Switch { a, t, cases, other } => { let x = rd(a, base, t.size); pc = cases.iter().find(|c| trunc(c.0, t.size) == x).map_or(*other, |c| c.1) as usize; }
-                    Op::Assert { a, expected, check, unwind } => if (rd(a, base, 1) != 0) != *expected { message = check_message(*check); raise!(*unwind) },
-                    Op::Call { e, args, d, next, unwind } => enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
+                    Op::Assert { a, expected, fail } => if (rd(a, base, 1) != 0) != *expected { pc = *fail as usize },
+                    Op::Call { e, args, d, next, unwind, .. } => enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
+                        let args_len = args.len();
                         for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
+                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                     }),
-                    Op::CallPtr { f, args, d, next, unwind } => {
-                        let e = &*(rd(f, base, 8) as usize as *const Entry<'db>);
+                    Op::CallPtr { f, args, d, next, unwind, sig, .. } => {
+                        let target = rd(f, base, 8) as usize;
+                        let Some(e) = crate::ffi::entry_of(target) else {
+                            let (mut c, mut p) = ([0u128; 16], [std::ptr::null_mut::<u8>(); 16]);
+                            for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
+                            let s = (**sig).as_ref().map_err(|m| self.trace(format!("pointeur natif : {m}"), code, &frames))?;
+                            s.call(Handle::new(self), target, &p, lp(d, base).0).map_err(|m| self.trace(m, code, &frames))?;
+                            pc = *next as usize;
+                            continue;
+                        };
                         enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
+                            let args_len = args.len();
                             for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
+                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                         })
                     }
                     Op::CallDyn(y) => {
@@ -279,34 +501,34 @@ impl<'db> Machine<'db> {
                             }
                         };
                         enter!(e, lp(&y.d, base).0, y.next, y.unwind, None, |nb, nc| {
+                            let args_len = y.args.len();
                             for (v, (o, n)) in y.args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
+                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                         })
                     }
                     Op::DropAt { e, p, next, unwind } => {
                         let (a, m) = lp(p, base);
-                        let e = match e { Some(e) => *e, None => { let d = (*(m as *const VTable<'db>)).drop; if d == 0 { pc = *next as usize; continue; } &*(d as *const Entry<'db>) } };
+                        let e = match e { Some(e) => *e, None => { let d = (*(m as *const VTable<'db>)).drop; if d == 0 { pc = *next as usize; continue; } crate::ffi::entry_of(d).ok_or_else(|| Fault::Error("destructeur natif".into()))? } };
                         enter!(e, base, *next, *unwind, None, |nb, nc| {
                             let s = nb.add(nc.args[0].0 as usize) as *mut usize;
                             *s = a as usize;
                             if nc.args[0].1 == 16 { *s.add(1) = m; }
                         })
                     }
-                    Op::Native { f, args, d } => {
-                        let mut c = [0u128; 8];
-                        let mut p = [std::ptr::null_mut::<u8>(); 8];
-                        for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
-                        f(&p, lp(d, base).0).map_err(|m| self.trace(m, code, &frames))?;
+                    Op::Native { f, args, d, .. } => {
+                        if let Err(m) = native(f, args, d, base) { return Err(match self.exiting.take() { Some(c) => Fault::Exit(c), None => self.trace(m, code, &frames) }); }
                     }
                     Op::Catch { args, d, next } => {
                         let (f, data, catch) = (rd(&args[0], base, 8), rd(&args[1], base, 8), rd(&args[2], base, 8));
                         // 1 si l'appel panique : écrit d'avance, corrigé au retour normal par `Return`.
                         (lp(d, base).0 as *mut u32).write_unaligned(1);
-                        let e = &*(f as usize as *const Entry<'db>);
+                        let Some(e) = crate::ffi::entry_of(f as usize) else { return Err(Fault::Error("catch_unwind sur une fonction native".into())) };
                         enter!(e, lp(d, base).0, *next, NONE, Some((data as usize as *const u8, catch as usize)), |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut u64) = data as u64;
                         })
                     }
-                    Op::Panic { msg, unwind } => { message = msg.clone(); raise!(*unwind) }
+                    Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; raise!(*unwind) }
                     Op::Return => {
                         std::ptr::copy(base, out, code.ret);
                         let Some(f) = frames.pop() else { return Ok(()) };
@@ -316,7 +538,27 @@ impl<'db> Machine<'db> {
                     }
                     Op::Resume => raise!(NONE),
                     Op::Unreachable => return Err(self.trace("instruction inatteignable exécutée".into(), code, &frames)),
-                    Op::Trap(m) => return Err(self.trace(m.clone(), code, &frames)),
+                    Op::Failed => { let m = crate::jit::error(); return Err(match self.exiting.take() { Some(c) => Fault::Exit(c), None => self.trace(m, code, &frames) }); }
+                    Op::Jit { f, entry } => {
+                        let f: extern "C" fn(*mut u8, u32) -> u32 = std::mem::transmute(*f);
+                        pc = f(base, *entry) as usize;
+                    }
+                    Op::Tick(b) => {
+                        if self.lock.contended() { self.pause(); }
+                        code.hits.set(code.hits.get() + 1);
+                        if code.hits.get() > self.jit_after && let Some(n) = self.compile(code) && let Some((_, to)) = n.heads.iter().find(|h| h.0 == *b) { code = n; pc = *to as usize; }
+                    }
+                    Op::Trap(m) => {
+                        let panic = self.live.then(|| crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"])).flatten();
+                        let Some(f) = panic else { return Err(self.trace(m.clone(), code, &frames)) };
+                        let text = format!("code non exécutable : {m}");
+                        let text = [self.leak(text.as_bytes()) as usize, text.len()];
+                        enter!(self.entry(Inst::Fn(f, GenericArgs::empty())), base, NONE, NONE, None, |nb, nc| {
+                            *(nb.add(nc.args[0].0 as usize) as *mut [usize; 2]) = text;
+                            for (o, _) in nc.args.iter().skip(1) { *(nb.add(*o as usize) as *mut usize) = 0; }
+                        })
+                    }
+                    op => pure(op, base),
                 }
             }
         }
@@ -324,6 +566,87 @@ impl<'db> Machine<'db> {
     fn trace(&self, m: String, code: &Code<'db>, frames: &[Frame<'db>]) -> Fault {
         let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(6).collect();
         Fault::Error(format!("{m} [pile : {}]", at.join(" < ")))
+    }
+}
+
+/// Instruction sans saut ni appel.
+#[inline(always)]
+pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
+    unsafe {
+        match op {
+            Op::Copy { d, s, n } => {
+                let d = lp(d, base).0;
+                match s {
+                    Val::P(s) => std::ptr::copy(lp(s, base).0, d, *n),
+                    Val::C(c) => std::ptr::copy(c as *const u128 as *const u8, d, (*n).min(16)),
+                    Val::M(p) => std::ptr::copy(*p, d, *n),
+                }
+            }
+            Op::Addr { d, p, fat } => {
+                let (a, m) = lp(p, base);
+                let d = lp(d, base).0 as *mut usize;
+                d.write_unaligned(a as usize);
+                if *fat { d.add(1).write_unaligned(m); }
+            }
+            Op::Bin { op, t, u, d, a, b } => {
+                let (x, y) = (rd(a, base, t.size), rd(b, base, u.size));
+                let (v, _) = arith(*op, *t, x, y, *u);
+                wr(lp(d, base).0, v, if op.is_cmp() { 1 } else { t.size });
+            }
+            Op::Checked { op, t, u, d, f, a, b } => {
+                let (x, y) = (rd(a, base, t.size), rd(b, base, u.size));
+                let (v, o) = arith(*op, *t, x, y, *u);
+                wr(lp(d, base).0, v, t.size);
+                *lp(f, base).0 = o as u8;
+            }
+            Op::BytesEq { d, a, b, len } => {
+                let n = if len.is_some() { 8 } else { 16 };
+                let (x, y) = (rd(a, base, n), rd(b, base, n));
+                let (nx, ny) = len.map_or(((x >> 64) as usize, (y >> 64) as usize), |l| (l, l));
+                let eq = nx == ny && std::slice::from_raw_parts(x as u64 as *const u8, nx) == std::slice::from_raw_parts(y as u64 as *const u8, ny);
+                *lp(d, base).0 = eq as u8;
+            }
+            Op::Un { op, t, d, a } => {
+                let x = rd(a, base, t.size.max(1));
+                let v = match (op, t.kind, t.size) {
+                    (_, _, 0) => x ^ 1,
+                    (Un::Not, ..) => !x,
+                    (Un::Neg, Kind::F, n) => x ^ (1u128 << (n as u32 * 8 - 1)),
+                    (Un::Neg, ..) => x.wrapping_neg(),
+                };
+                wr(lp(d, base).0, v, t.size.max(1));
+            }
+            Op::Conv { from, to, d, a } => { let x = rd(a, base, from.size); wr(lp(d, base).0, convert(*from, *to, x), to.size); }
+            Op::Fatten { d, s, meta } => {
+                let p = rd(s, base, 8) as usize;
+                let d = lp(d, base).0 as *mut usize;
+                d.write_unaligned(p);
+                d.add(1).write_unaligned(*meta);
+            }
+            Op::Repeat { d, s, n, count } => {
+                let d = lp(d, base).0;
+                let mut c = 0;
+                let s = src(s, base, &mut c);
+                for i in 0..*count { std::ptr::copy(s, d.add(i * n), *n); }
+            }
+            Op::SetTag { d, tag, variant } => set_tag(lp(d, base).0, tag, *variant),
+            Op::Variant { d, p, tag, discr, size } => {
+                let v = get_variant(lp(p, base).0, tag);
+                wr(lp(d, base).0, match discr { Some(t) => t[v as usize], None => v as u128 }, *size);
+            }
+            Op::Len { d, p, fixed } => { let n = match fixed { Some(n) => *n, None => lp(p, base).1 }; (lp(d, base).0 as *mut usize).write_unaligned(n); }
+            _ => unreachable!("instruction de contrôle"),
+        }
+    }
+}
+/// Appelle une fonction native avec des arguments du cadre.
+#[inline(always)]
+pub unsafe fn native(f: &crate::intrinsics::NativeFn, args: &[Val], d: &Lp, base: *mut u8) -> Res<()> {
+    unsafe {
+        let mut c = [0u128; 16];
+        let mut p = [std::ptr::null_mut::<u8>(); 16];
+        for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
+        f(&p, lp(d, base).0)
     }
 }
 
@@ -361,7 +684,6 @@ pub unsafe fn wr(p: *mut u8, v: u128, n: u8) {
     unsafe { match n { 0 => {}, 1 => *p = v as u8, 2 => (p as *mut u16).write_unaligned(v as u16), 4 => (p as *mut u32).write_unaligned(v as u32), 8 => (p as *mut u64).write_unaligned(v as u64), _ => std::ptr::copy(&v as *const u128 as *const u8, p, n as usize) } }
 }
 pub fn sext(v: u128, n: u8) -> i128 { if n == 0 || n >= 16 { v as i128 } else { let s = 128 - n as u32 * 8; ((v << s) as i128) >> s } }
-fn is_cmp(b: Bin) -> bool { matches!(b, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) }
 
 /// Résultat (non tronqué) et débordement.
 pub fn arith(op: Bin, t: Num, a: u128, b: u128, u: Num) -> (u128, bool) {
@@ -437,9 +759,27 @@ pub unsafe fn set_tag(p: *mut u8, t: &Tag, v: u32) {
         Enc::Niche { untagged, first, start, .. } => if v != *untagged { unsafe { wr(p.add(t.off), start.wrapping_add((v - first) as u128), t.size) } },
     }
 }
-fn check_message(c: Check) -> String {
-    match c {
-        Check::Overflow(b) => format!("débordement ({b:?})"), Check::NegOverflow => "débordement (négation)".into(), Check::Bounds => "indice hors limites".into(),
-        Check::DivZero => "division par zéro".into(), Check::RemZero => "reste par zéro".into(),
+/// Texte d'une panique non rattrapée, si sa charge est une chaîne.
+fn payload_text(_: &Machine<'_>, p: [usize; 2]) -> String {
+    let t = format!("{:?}", unsafe { (*(p[1] as *const VTable<'_>)).ty });
+    unsafe {
+        if t.starts_with('&') && t.ends_with("str") { return (*(p[0] as *const &str)).to_owned(); }
+        if t.contains("String") { return (*(p[0] as *const String)).clone(); }
     }
+    format!("charge de type {t}")
+}
+
+/// Machine vue depuis les fonctions natives, qui ne peuvent pas porter sa durée de vie.
+#[derive(Clone, Copy)]
+pub struct Handle(*const ());
+// Le verrou de la machine protège tout accès (voir `sync`).
+unsafe impl Send for Handle {}
+impl Handle {
+    pub fn new(m: &Machine<'_>) -> Self { Handle(m as *const Machine<'_> as *const ()) }
+    /// La machine vit dans une boîte et n'est jamais détruite avant son code.
+    pub fn raw(&self) -> usize { self.0 as usize }
+    /// # Safety
+    /// `p` doit venir de `raw`.
+    pub unsafe fn from_raw(p: usize) -> Self { Handle(p as *const ()) }
+    pub fn get(&self) -> &Machine<'static> { unsafe { &*(self.0 as *const Machine<'static>) } }
 }

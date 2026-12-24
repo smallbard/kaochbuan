@@ -23,6 +23,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
 
     let (db, _vfs, _pm) = load(project)?;
     let mut verdicts: HashMap<&str, usize> = HashMap::new();
+    let mut compiled = 0;
     hir::attach_db(&db, || -> anyhow::Result<()> {
         let mut fns = HashMap::new();
         for krate in Crate::all(&db).into_iter().filter(|k| k.origin(&db).is_local()) {
@@ -35,6 +36,8 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
         }
         let krate = fns.values().next().context("aucune fonction")?.module(&db).krate(&db);
         let vm = Machine::new(&db, krate.into());
+        // Chaque cas passe aussi, plusieurs fois, par une machine qui optimise tout de suite.
+        let eager = Machine::new(&db, krate.into()).eager();
         for (name, expected) in native.iter().filter(|(n, _)| n.contains(filter)) {
             let f = *fns.get(*name).with_context(|| format!("{name} introuvable"))?;
             let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("pas de corps")?;
@@ -44,11 +47,20 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
             let got = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
                 let words = |b: &[u8]| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()).to_string()).collect::<Vec<_>>().join(" ");
                 if !use_ra {
-                    return match vm.run(fid) {
+                    let run = |vm: &Machine<'_>| match vm.run(fid) {
                         Ok(b) => Ok(words(&b)),
                         Err(Fault::Panic(m)) => Err(format!("Panic({m})")),
                         Err(Fault::Error(m)) => Err(m),
+                        Err(Fault::Exit(c)) => Err(format!("sortie {c}")),
                     };
+                    let first = run(&vm);
+                    // Une erreur de la VM est déjà un échec : inutile d'insister.
+                    if matches!(&first, Err(e) if !e.starts_with("Panic(")) { return first; }
+                    for i in 0..6 {
+                        let r = run(&eager);
+                        if r != first { return Ok(format!("{} (optimisé, passage {i})", r.unwrap_or_else(|e| e))); }
+                    }
+                    return first;
                 }
                 let body = db.mir_body(InferBodyId::from(id)).map_err(|e| format!("MIR : {e:?}"))?;
                 let (r, _) = interpret_mir(&db, body, false, None).map_err(|e| describe(&db, e))?;
@@ -65,11 +77,12 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
             *verdicts.entry(verdict).or_default() += 1;
             println!("  {verdict:<10} {name:<34} {ms:>8.1} ms{detail}");
             if show_il { println!("{}", vm.dump(fid)); }
+            compiled += vm.compiled.get() + eager.compiled.get();
             if show_mir { println!("{}", DefWithBody::from(f).debug_mir(&db)); }
         }
         Ok(())
     })?;
-    println!("bilan : {verdicts:?}");
+    println!("bilan : {verdicts:?}, {compiled} fonctions compilées");
     Ok(())
 }
 

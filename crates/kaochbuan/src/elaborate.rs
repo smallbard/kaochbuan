@@ -143,7 +143,7 @@ impl<'db> Elab<'_, 'db> {
                         s.body.locals.push(s.cx.unit());
                         let n = s.body.locals.len() as Local;
                         s.block(vec![Stmt { dest: (n - 2).into(), rv: Rvalue::Addr(p.clone()) }],
-                            Term::Call { func: Callee::Fn(f, GenericArgs::new_from_slice(&[ty.into()])), args: vec![Operand::Copy((n - 2).into())], dest: (n - 1).into(), target, unwind })
+                            Term::Call { func: Callee::Fn(f, GenericArgs::new_from_slice(&[ty.into()])), args: vec![Operand::Copy((n - 2).into())], dest: (n - 1).into(), target, unwind, at: None })
                     };
                     let next = free(self, target, unwind);
                     let pad = if cleanup { None } else { let u = self.unwind_or_resume(unwind); Some(free(self, u, None)) };
@@ -200,7 +200,7 @@ pub fn succ(t: &Term<'_>, mut f: impl FnMut(Block)) {
         Term::Goto(b) => f(*b),
         Term::Switch { cases, other, .. } => { cases.iter().for_each(|c| f(c.1)); f(*other); }
         Term::Assert { target, unwind, .. } | Term::Drop { target, unwind, .. } | Term::Call { target, unwind, .. } => { f(*target); if let Some(u) = unwind { f(*u); } }
-        Term::Return | Term::Resume | Term::Unreachable => {}
+        Term::Return | Term::Resume | Term::Unreachable | Term::Raise(_) => {}
     }
 }
 

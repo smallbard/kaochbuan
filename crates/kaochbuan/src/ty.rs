@@ -25,7 +25,7 @@ pub struct Cx<'db> {
     pub infcx: InferCtxt<'db>,
     pub env: ParamEnvAndCrate<'db>,
     mode: TypingMode<'db>,
-    layouts: RefCell<HashMap<Ty<'db>, &'db Layout>>,
+    pub layouts: RefCell<HashMap<Ty<'db>, &'db Layout>>,
     glue: RefCell<HashMap<Ty<'db>, bool>>,
 }
 
@@ -67,6 +67,11 @@ impl<'db> Cx<'db> {
         let infcx = DbInterner::new_with(db, env.krate).infer_ctxt().build(mode);
         Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default() }
     }
+    /// À appeler après une modification des sources : oublie ce qui a pu être déduit des anciennes.
+    pub fn refresh(&self) { self.glue.borrow_mut().clear(); self.renew(); }
+    /// Le solveur garde un cache par thread, vidé seulement quand on crée un interneur : à faire dans chaque
+    /// thread après une modification.
+    pub fn renew(&self) { let _ = DbInterner::new_with(self.db, self.env.krate); }
     pub fn it(&self) -> DbInterner<'db> { self.infcx.interner }
     #[allow(dead_code)]
     pub fn env_empty(krate: base_db_crate::Crate) -> ParamEnvAndCrate<'db> { ParamEnvAndCrate { param_env: ParamEnv::empty(), krate } }
@@ -265,4 +270,13 @@ impl<'db> TypeFolder<DbInterner<'db>> for Erase<'db> {
 }
 impl<'db> Cx<'db> {
     pub fn erase(&self, t: Ty<'db>) -> Ty<'db> { t.fold_with(&mut Erase(self.it())) }
+}
+
+impl<'db> Cx<'db> {
+    /// `dyn PanicPayload`, lu dans la signature de `__rust_start_panic`.
+    pub fn panic_payload(&self) -> Option<Ty<'db>> {
+        let f = crate::find::function(self.db, base_db::LangCrateOrigin::Std, &["panicking", "rust_panic"])?;
+        let sig = self.open(self.db.callable_item_signature(hir_def::CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip());
+        match sig.inputs()[0].kind() { TyKind::Ref(_, t, _) => Some(t), _ => None }
+    }
 }

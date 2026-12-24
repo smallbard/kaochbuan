@@ -1,11 +1,13 @@
 //! Intrinsèques et fonctions de l'allocateur, réalisées par la machine.
+use std::rc::Rc;
+
 use hir_ty::next_solver::{GenericArgs, Ty, TyKind};
 use rustc_type_ir::inherent::IntoKind;
 
-use crate::{Res, code::{Kind, discriminants, num, tag_of}, il::Bin, interp::{Machine, VTable, arith, get_variant, load, sext, wr}};
+use crate::{Res, code::{Kind, Lp, Op, Step, Val, discriminants, num, tag_of}, il::Bin, interp::{Machine, VTable, arith, get_variant, load, sext, wr}};
 
 /// Reçoit l'adresse de chaque argument et celle du résultat.
-pub type NativeFn = Box<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
+pub type NativeFn = std::rc::Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
 
 /// `None` : pas d'implémentation ici, le corps de secours de la bibliothèque sert.
 pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<NativeFn>> {
@@ -13,28 +15,31 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     let t0 = ga.as_slice().iter().find_map(|a| a.ty());
     let ty = || t0.ok_or_else(|| format!("{name} : type attendu"));
     let size = || cx.size(ty()?);
-    fn konst(v: u128, n: usize) -> NativeFn { Box::new(move |_, d| { unsafe { wr(d, v, n as u8) }; Ok(()) }) }
-    fn nop() -> NativeFn { Box::new(|_, _| Ok(())) }
+    fn konst(v: u128, n: usize) -> NativeFn { Rc::new(move |_, d| { unsafe { wr(d, v, n as u8) }; Ok(()) }) }
+    fn nop() -> NativeFn { Rc::new(|_, _| Ok(())) }
     let two = |op: Bin| -> Res<NativeFn> {
         let (t, u) = (num(cx, tys[0])?, num(cx, tys[1])?);
-        Ok(Box::new(move |a, d| unsafe { wr(d, arith(op, t, load(a[0], t.size), load(a[1], u.size), u).0, t.size); Ok(()) }))
+        Ok(Rc::new(move |a, d| unsafe { wr(d, arith(op, t, load(a[0], t.size), load(a[1], u.size), u).0, t.size); Ok(()) }))
     };
     let bits = |f: fn(u128, u32) -> u128| -> Res<NativeFn> {
         let (n, r) = (cx.size(tys[0])? as u8, cx.size(ret)? as u8);
-        Ok(Box::new(move |a, d| unsafe { wr(d, f(load(a[0], n), n as u32 * 8), r); Ok(()) }))
+        Ok(Rc::new(move |a, d| unsafe { wr(d, f(load(a[0], n), n as u32 * 8), r); Ok(()) }))
     };
     let float = |f: fn(f64) -> f64, g: fn(f32) -> f32| -> Res<NativeFn> {
-        Ok(if cx.size(tys[0])? == 4 { Box::new(move |a, d| unsafe { *(d as *mut f32) = g(*(a[0] as *const f32)); Ok(()) }) }
-        else { Box::new(move |a, d| unsafe { *(d as *mut f64) = f(*(a[0] as *const f64)); Ok(()) }) })
+        Ok(if cx.size(tys[0])? == 4 { Rc::new(move |a, d| unsafe { *(d as *mut f32) = g(*(a[0] as *const f32)); Ok(()) }) }
+        else { Rc::new(move |a, d| unsafe { *(d as *mut f64) = f(*(a[0] as *const f64)); Ok(()) }) })
     };
     let float2 = |f: fn(f64, f64) -> f64, g: fn(f32, f32) -> f32| -> Res<NativeFn> {
-        Ok(if cx.size(tys[0])? == 4 { Box::new(move |a, d| unsafe { *(d as *mut f32) = g(*(a[0] as *const f32), *(a[1] as *const f32)); Ok(()) }) }
-        else { Box::new(move |a, d| unsafe { *(d as *mut f64) = f(*(a[0] as *const f64), *(a[1] as *const f64)); Ok(()) }) })
+        Ok(if cx.size(tys[0])? == 4 { Rc::new(move |a, d| unsafe { *(d as *mut f32) = g(*(a[0] as *const f32), *(a[1] as *const f32)); Ok(()) }) }
+        else { Rc::new(move |a, d| unsafe { *(d as *mut f64) = f(*(a[0] as *const f64), *(a[1] as *const f64)); Ok(()) }) })
     };
-    // Lecture, modification, écriture : la machine n'a qu'un fil d'exécution.
+    // Lecture, modification, écriture : atomique aussi pour le code natif qui partage la mémoire.
     let rmw = |f: fn(u128, u128, u8) -> u128| -> Res<NativeFn> {
         let n = cx.size(tys[1])? as u8;
-        Ok(Box::new(move |a, d| unsafe { let p = *(a[0] as *const *mut u8); let old = load(p, n); wr(p, f(old, load(a[1], n), n), n); wr(d, old, n); Ok(()) }))
+        Ok(Rc::new(move |a, d| unsafe {
+            let (p, b) = (*(a[0] as *const *mut u8), load(a[1], n));
+            loop { let old = load(p, n); if swap(p, old, f(old, b, n), n).is_ok() { wr(d, old, n); return Ok(()); } }
+        }))
     };
     macro_rules! ptr { ($a:expr) => { *($a as *const *mut u8) } }
     macro_rules! us { ($a:expr) => { *($a as *const usize) } }
@@ -49,7 +54,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             let (s, al) = (l.size.bytes_usize(), l.align.bytes() as usize);
             match cx.tail(t).map(|t| t.kind()) {
                 None => konst(if want_size { s } else { al } as u128, 8),
-                Some(TyKind::Dynamic(..)) => Box::new(move |a, d| unsafe {
+                Some(TyKind::Dynamic(..)) => Rc::new(move |a, d| unsafe {
                     let v = &*(us!(a[0].add(8)) as *const VTable<'_>);
                     let al = al.max(v.align);
                     us_w(d, if want_size { (s.next_multiple_of(v.align) + v.size).next_multiple_of(al) } else { al }); Ok(())
@@ -57,57 +62,54 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
                 Some(k) => {
                     let e = match k { TyKind::Slice(e) => cx.size(e)?, _ => 1 };
                     let head = if matches!(t.kind(), TyKind::Slice(_) | TyKind::Str) { 0 } else { l.fields.offset(l.fields.count() - 1).bytes_usize() };
-                    Box::new(move |a, d| unsafe { us_w(d, if want_size { (head + us!(a[0].add(8)) * e).next_multiple_of(al) } else { al }); Ok(()) })
+                    Rc::new(move |a, d| unsafe { us_w(d, if want_size { (head + us!(a[0].add(8)) * e).next_multiple_of(al) } else { al }); Ok(()) })
                 }
             }
         }
         "transmute" | "transmute_unchecked" | "black_box" | "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
             let n = cx.size(ret)?;
             let deref = !matches!(name, "transmute" | "transmute_unchecked" | "black_box");
-            Box::new(move |a, d| unsafe { std::ptr::copy(if deref { ptr!(a[0]) } else { a[0] }, d, n); Ok(()) })
+            Rc::new(move |a, d| unsafe { std::ptr::copy(if deref { ptr!(a[0]) } else { a[0] }, d, n); Ok(()) })
         }
-        "write_via_move" | "volatile_store" | "unaligned_volatile_store" => { let n = size()?; Box::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
-        "write_box_via_move" => { let n = size()?; Box::new(move |a, d| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); us_w(d, us!(a[0])); Ok(()) }) }
-        "__rust_panic_cleanup" => {
-            // La charge de la panique n'est pas encore transmise : le code reçoit un `Box<()>`.
-            let v = m.vtable(cx.unit())? as usize;
-            Box::new(move |_, d| unsafe { us_w(d, 1); us_w(d.add(8), v); Ok(()) })
-        }
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
+        "write_box_via_move" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); us_w(d, us!(a[0])); Ok(()) }) }
+        // Rend la charge rangée dans une boîte par le déroulement.
+        "__rust_panic_cleanup" => Rc::new(|a, d| unsafe { *(d as *mut [usize; 2]) = *Box::from_raw(ptr!(a[0]) as *mut [usize; 2]); Ok(()) }),
         "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" | "atomic_fence" | "atomic_singlethreadfence"
         | "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
-        "likely" | "unlikely" => Box::new(|a, d| unsafe { *d = *a[0]; Ok(()) }),
+        "likely" | "unlikely" => Rc::new(|a, d| unsafe { *d = *a[0]; Ok(()) }),
         "ub_checks" | "contract_checks" | "is_val_statically_known" => konst(0, 1),
         "overflow_checks" => konst(1, 1),
-        "abort" | "unreachable" => { let n = name.to_owned(); Box::new(move |_, _| Err(format!("{n}() exécuté"))) }
-        "select_unpredictable" => { let n = size()?; Box::new(move |a, d| unsafe { std::ptr::copy(if *a[0] != 0 { a[1] } else { a[2] }, d, n); Ok(()) }) }
-        "copy" | "copy_nonoverlapping" | "volatile_copy_memory" => { let n = size()?; Box::new(move |a, _| unsafe { std::ptr::copy(ptr!(a[0]), ptr!(a[1]), us!(a[2]) * n); Ok(()) }) }
-        "write_bytes" => { let n = size()?; Box::new(move |a, _| unsafe { std::ptr::write_bytes(ptr!(a[0]), *a[1], us!(a[2]) * n); Ok(()) }) }
-        "typed_swap_nonoverlapping" => { let n = size()?; Box::new(move |a, _| unsafe { std::ptr::swap_nonoverlapping(ptr!(a[0]), ptr!(a[1]), n); Ok(()) }) }
-        "compare_bytes" => Box::new(|a, d| unsafe {
+        "abort" | "unreachable" => { let n = name.to_owned(); Rc::new(move |_, _| Err(format!("{n}() exécuté"))) }
+        "select_unpredictable" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(if *a[0] != 0 { a[1] } else { a[2] }, d, n); Ok(()) }) }
+        "copy" | "copy_nonoverlapping" | "volatile_copy_memory" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(ptr!(a[0]), ptr!(a[1]), us!(a[2]) * n); Ok(()) }) }
+        "write_bytes" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::write_bytes(ptr!(a[0]), *a[1], us!(a[2]) * n); Ok(()) }) }
+        "typed_swap_nonoverlapping" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::swap_nonoverlapping(ptr!(a[0]), ptr!(a[1]), n); Ok(()) }) }
+        "compare_bytes" => Rc::new(|a, d| unsafe {
             let n = us!(a[2]);
             let (x, y) = (std::slice::from_raw_parts(ptr!(a[0]), n), std::slice::from_raw_parts(ptr!(a[1]), n));
             *(d as *mut i32) = x.cmp(y) as i32; Ok(())
         }),
-        "raw_eq" => { let n = size()?; Box::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(ptr!(a[0]), n) == std::slice::from_raw_parts(ptr!(a[1]), n)) as u8; Ok(()) }) }
+        "raw_eq" => { let n = size()?; Rc::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(ptr!(a[0]), n) == std::slice::from_raw_parts(ptr!(a[1]), n)) as u8; Ok(()) }) }
         "offset" | "arith_offset" => {
             let p = match tys[0].kind() { TyKind::RawPtr(t, _) => t, _ => ty()? };
             let (n, fat) = (cx.size(p)?, cx.size(ret)? == 16);
-            Box::new(move |a, d| unsafe { us_w(d, us!(a[0]).wrapping_add(us!(a[1]).wrapping_mul(n))); if fat { us_w(d.add(8), us!(a[0].add(8))); } Ok(()) })
+            Rc::new(move |a, d| unsafe { us_w(d, us!(a[0]).wrapping_add(us!(a[1]).wrapping_mul(n))); if fat { us_w(d.add(8), us!(a[0].add(8))); } Ok(()) })
         }
-        "ptr_offset_from" | "ptr_offset_from_unsigned" => { let n = size()?.max(1) as isize; Box::new(move |a, d| unsafe { us_w(d, ((us!(a[0]) as isize).wrapping_sub(us!(a[1]) as isize) / n) as usize); Ok(()) }) }
-        "ptr_mask" => Box::new(|a, d| unsafe { us_w(d, us!(a[0]) & us!(a[1])); Ok(()) }),
-        "ptr_metadata" => { let n = cx.size(ret)?; Box::new(move |a, d| unsafe { std::ptr::copy(a[0].add(8), d, n); Ok(()) }) }
-        "aggregate_raw_ptr" => { let n = cx.size(ret)?; Box::new(move |a, d| unsafe { us_w(d, us!(a[0])); if n == 16 { us_w(d.add(8), us!(a[1])); } Ok(()) }) }
+        "ptr_offset_from" | "ptr_offset_from_unsigned" => { let n = size()?.max(1) as isize; Rc::new(move |a, d| unsafe { us_w(d, ((us!(a[0]) as isize).wrapping_sub(us!(a[1]) as isize) / n) as usize); Ok(()) }) }
+        "ptr_mask" => Rc::new(|a, d| unsafe { us_w(d, us!(a[0]) & us!(a[1])); Ok(()) }),
+        "ptr_metadata" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { std::ptr::copy(a[0].add(8), d, n); Ok(()) }) }
+        "aggregate_raw_ptr" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { us_w(d, us!(a[0])); if n == 16 { us_w(d.add(8), us!(a[1])); } Ok(()) }) }
         "slice_get_unchecked" => {
             let e = match cx.deref_ty(ret)?.kind() { _ if cx.size(ret)? == 8 => cx.size(cx.deref_ty(ret)?)?, k => return Err(format!("slice_get_unchecked vers {k:?}")) };
-            Box::new(move |a, d| unsafe { us_w(d, us!(a[0]) + us!(a[1]) * e); Ok(()) })
+            Rc::new(move |a, d| unsafe { us_w(d, us!(a[0]) + us!(a[1]) * e); Ok(()) })
         }
-        "vtable_size" => Box::new(|a, d| unsafe { us_w(d, (*(us!(a[0]) as *const VTable<'_>)).size); Ok(()) }),
-        "vtable_align" => Box::new(|a, d| unsafe { us_w(d, (*(us!(a[0]) as *const VTable<'_>)).align); Ok(()) }),
+        "vtable_size" => Rc::new(|a, d| unsafe { us_w(d, (*(us!(a[0]) as *const VTable<'_>)).size); Ok(()) }),
+        "vtable_align" => Rc::new(|a, d| unsafe { us_w(d, (*(us!(a[0]) as *const VTable<'_>)).align); Ok(()) }),
         "discriminant_value" => {
             let t = ty()?;
             let (tag, ds, n) = (tag_of(cx, t, cx.layout(t)?)?, discriminants(cx, t)?, cx.size(ret)? as u8);
-            Box::new(move |a, d| unsafe { wr(d, ds[get_variant(ptr!(a[0]), &tag) as usize], n); Ok(()) })
+            Rc::new(move |a, d| unsafe { wr(d, ds[get_variant(ptr!(a[0]), &tag) as usize], n); Ok(()) })
         }
         "variant_count" => konst(discriminants(cx, ty()?)?.len() as u128, 8),
         "type_id" => {
@@ -115,15 +117,9 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             let t = ty()?;
             let p = m.leak(format!("{t:?}").as_bytes()) as u128;
             let n = cx.size(ret)?;
-            Box::new(move |_, d| unsafe { for i in 0..n / 8 { us_w(d.add(i * 8), p as usize); } Ok(()) })
+            Rc::new(move |_, d| unsafe { for i in 0..n / 8 { us_w(d.add(i * 8), p as usize); } Ok(()) })
         }
-        "type_id_eq" => { let n = cx.size(tys[0])?; Box::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(a[0], n) == std::slice::from_raw_parts(a[1], n)) as u8; Ok(()) }) }
-        "caller_location" => {
-            // `Location` pointe vers des zéros : ligne et colonne ne sont pas suivies.
-            let p = m.leak(&[0u8; 64]) as usize;
-            Box::new(move |_, d| unsafe { us_w(d, p); Ok(()) })
-        }
-
+        "type_id_eq" => { let n = cx.size(tys[0])?; Rc::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(a[0], n) == std::slice::from_raw_parts(a[1], n)) as u8; Ok(()) }) }
         "wrapping_add" | "unchecked_add" => two(Bin::Add)?,
         "wrapping_sub" | "unchecked_sub" => two(Bin::Sub)?,
         "wrapping_mul" | "unchecked_mul" => two(Bin::Mul)?,
@@ -140,12 +136,12 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             let op = match name { "add_with_overflow" => Bin::Add, "sub_with_overflow" => Bin::Sub, _ => Bin::Mul };
             let t = num(cx, tys[0])?;
             let (o0, o1) = (crate::code::field_off(cx, ret, None, 0)?, crate::code::field_off(cx, ret, None, 1)?);
-            Box::new(move |a, d| unsafe { let (v, o) = arith(op, t, load(a[0], t.size), load(a[1], t.size), t); wr(d.add(o0), v, t.size); *d.add(o1) = o as u8; Ok(()) })
+            Rc::new(move |a, d| unsafe { let (v, o) = arith(op, t, load(a[0], t.size), load(a[1], t.size), t); wr(d.add(o0), v, t.size); *d.add(o1) = o as u8; Ok(()) })
         }
         "saturating_add" | "saturating_sub" => {
             let op = if name == "saturating_add" { Bin::Add } else { Bin::Sub };
             let t = num(cx, tys[0])?;
-            Box::new(move |a, d| unsafe {
+            Rc::new(move |a, d| unsafe {
                 let (x, y) = (load(a[0], t.size), load(a[1], t.size));
                 let (v, o) = arith(op, t, x, y, t);
                 let top = 1u128 << (t.size as u32 * 8 - 1);
@@ -160,7 +156,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "rotate_left" | "rotate_right" => {
             let n = cx.size(tys[0])? as u8;
             let left = name == "rotate_left";
-            Box::new(move |a, d| unsafe {
+            Rc::new(move |a, d| unsafe {
                 let b = n as u32 * 8;
                 let s = *(a[1] as *const u32) % b;
                 let s = if left { s } else { (b - s) % b };
@@ -175,9 +171,9 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "bitreverse" => bits(|x, b| x.reverse_bits() >> (128 - b))?,
         "three_way_compare" => {
             let t = num(cx, tys[0])?;
-            Box::new(move |a, d| unsafe { let (x, y) = (load(a[0], t.size), load(a[1], t.size)); *d = if arith(Bin::Lt, t, x, y, t).0 != 0 { 255 } else { (x != y) as u8 }; Ok(()) })
+            Rc::new(move |a, d| unsafe { let (x, y) = (load(a[0], t.size), load(a[1], t.size)); *d = if arith(Bin::Lt, t, x, y, t).0 != 0 { 255 } else { (x != y) as u8 }; Ok(()) })
         }
-        "float_to_int_unchecked" => { let (f, t) = (num(cx, tys[0])?, num(cx, ret)?); Box::new(move |a, d| unsafe { wr(d, crate::interp::convert(f, t, load(a[0], f.size)), t.size); Ok(()) }) }
+        "float_to_int_unchecked" => { let (f, t) = (num(cx, tys[0])?, num(cx, ret)?); Rc::new(move |a, d| unsafe { wr(d, crate::interp::convert(f, t, load(a[0], f.size)), t.size); Ok(()) }) }
 
         "fabs" | "fabsf64" | "fabsf32" => float(f64::abs, f32::abs)?,
         "sqrtf64" | "sqrtf32" => float(f64::sqrt, f32::sqrt)?,
@@ -188,15 +184,15 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "truncf64" | "truncf32" => float(f64::trunc, f32::trunc)?, "roundf64" | "roundf32" => float(f64::round, f32::round)?,
         "round_ties_even_f64" | "round_ties_even_f32" => float(f64::round_ties_even, f32::round_ties_even)?,
         "powf64" | "powf32" => float2(f64::powf, f32::powf)?,
-        "powif64" => Box::new(|a, d| unsafe { *(d as *mut f64) = (*(a[0] as *const f64)).powi(*(a[1] as *const i32)); Ok(()) }),
-        "powif32" => Box::new(|a, d| unsafe { *(d as *mut f32) = (*(a[0] as *const f32)).powi(*(a[1] as *const i32)); Ok(()) }),
+        "powif64" => Rc::new(|a, d| unsafe { *(d as *mut f64) = (*(a[0] as *const f64)).powi(*(a[1] as *const i32)); Ok(()) }),
+        "powif32" => Rc::new(|a, d| unsafe { *(d as *mut f32) = (*(a[0] as *const f32)).powi(*(a[1] as *const i32)); Ok(()) }),
         "copysignf64" | "copysignf32" => float2(f64::copysign, f32::copysign)?,
         "maximum_number_nsz_f64" | "maximum_number_nsz_f32" | "maxnumf64" | "maxnumf32" => float2(f64::max, f32::max)?,
         "minimum_number_nsz_f64" | "minimum_number_nsz_f32" | "minnumf64" | "minnumf32" => float2(f64::min, f32::min)?,
-        "fmaf64" | "fmuladdf64" => Box::new(|a, d| unsafe { *(d as *mut f64) = (*(a[0] as *const f64)).mul_add(*(a[1] as *const f64), *(a[2] as *const f64)); Ok(()) }),
+        "fmaf64" | "fmuladdf64" => Rc::new(|a, d| unsafe { *(d as *mut f64) = (*(a[0] as *const f64)).mul_add(*(a[1] as *const f64), *(a[2] as *const f64)); Ok(()) }),
 
-        "atomic_load" => { let n = cx.size(ret)?; Box::new(move |a, d| unsafe { std::ptr::copy(ptr!(a[0]), d, n); Ok(()) }) }
-        "atomic_store" => { let n = cx.size(tys[1])?; Box::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
+        "atomic_load" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { std::ptr::copy(ptr!(a[0]), d, n); Ok(()) }) }
+        "atomic_store" => { let n = cx.size(tys[1])?; Rc::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
         "atomic_xchg" => rmw(|_, b, _| b)?,
         "atomic_xadd" => rmw(|a, b, _| a.wrapping_add(b))?, "atomic_xsub" => rmw(|a, b, _| a.wrapping_sub(b))?,
         "atomic_and" => rmw(|a, b, _| a & b)?, "atomic_nand" => rmw(|a, b, _| !(a & b))?,
@@ -206,17 +202,93 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "atomic_cxchg" | "atomic_cxchgweak" => {
             let n = cx.size(tys[1])? as u8;
             let (o0, o1) = (crate::code::field_off(cx, ret, None, 0)?, crate::code::field_off(cx, ret, None, 1)?);
-            Box::new(move |a, d| unsafe { let p = ptr!(a[0]); let old = load(p, n); let ok = old == load(a[1], n); if ok { wr(p, load(a[2], n), n); } wr(d.add(o0), old, n); *d.add(o1) = ok as u8; Ok(()) })
+            Rc::new(move |a, d| unsafe { let r = swap(ptr!(a[0]), load(a[1], n), load(a[2], n), n); *d.add(o1) = r.is_ok() as u8; wr(d.add(o0), r.unwrap_or_else(|v| v), n); Ok(()) })
         }
 
-        "__rust_alloc" | "__rust_alloc_zeroed" => { let zero = name.ends_with("zeroed"); Box::new(move |a, d| unsafe {
+        "__rust_alloc" | "__rust_alloc_zeroed" => { let zero = name.ends_with("zeroed"); Rc::new(move |a, d| unsafe {
             let l = std::alloc::Layout::from_size_align(us!(a[0]), us!(a[1])).map_err(|e| e.to_string())?;
             us_w(d, if zero { std::alloc::alloc_zeroed(l) } else { std::alloc::alloc(l) } as usize); Ok(())
         }) }
-        "__rust_dealloc" => Box::new(|a, _| unsafe { std::alloc::dealloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?); Ok(()) }),
-        "__rust_realloc" => Box::new(|a, d| unsafe { us_w(d, std::alloc::realloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?, us!(a[3])) as usize); Ok(()) }),
-        _ => return Ok(None),
+        "__rust_dealloc" => Rc::new(|a, _| unsafe { std::alloc::dealloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?); Ok(()) }),
+        "__rust_realloc" => Rc::new(|a, d| unsafe { us_w(d, std::alloc::realloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?, us!(a[3])) as usize); Ok(()) }),
+        // Aucune extension du processeur annoncée : les crates gardent leur version de base (SSE2).
+        "__cpuid" | "__cpuid_count" | "_xgetbv" => { let n = cx.size(ret)?; Rc::new(move |_, d| unsafe { std::ptr::write_bytes(d, 0, n); Ok(()) }) }
+        // L'interpréteur a besoin de plus de pile que le programme n'en demande.
+        "pthread_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe { *(d as *mut i32) = crate::sync::create(h, a); Ok(()) }) }
+        "pthread_key_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe {
+            let r = libc::pthread_key_create(*(a[0] as *const _), None);
+            if r == 0 && us!(a[1]) != 0 { h.get().keys.lock().unwrap().push((**(a[0] as *const *const libc::pthread_key_t), us!(a[1]))); }
+            *(d as *mut i32) = r; Ok(())
+        }) }
+        "pthread_key_delete" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe {
+            let k = *(a[0] as *const libc::pthread_key_t);
+            h.get().keys.lock().unwrap().retain(|x| x.0 != k);
+            *(d as *mut i32) = libc::pthread_key_delete(k); Ok(())
+        }) }
+        "exit" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, _| { let m = h.get(); if m.live && m.main_thread.get() == Some(std::thread::current().id()) { m.exiting.set(Some(unsafe { *(a[0] as *const i32) })); return Err("sortie".into()); } m.outside(|| { h.get().finish_thread(); unsafe { libc::exit(*(a[0] as *const i32)) } }); Ok(()) }) }
+        // Dans une attente active, on laisse sa place à un autre thread.
+        "miri_spin_loop" => { let h = crate::interp::Handle::new(m); Rc::new(move |_, _| { if h.get().lock.crowded() { h.get().pause(); } Ok(()) }) }
+        "min_stack_size" => konst(libc::PTHREAD_STACK_MIN as u128, 8),
+        "pthread_attr_setstacksize" => Rc::new(|a, d| unsafe { *(d as *mut i32) = libc::pthread_attr_setstacksize(ptr!(a[0]) as *mut _, us!(a[1]).max(256 << 20)); Ok(()) }),
+        // Les fautes de mémoire restent celles de la machine : on annonce un gestionnaire déjà posé.
+        "sigaction" => Rc::new(|a, d| unsafe {
+            let (s, new, old) = (*(a[0] as *const i32), ptr!(a[1]) as *const libc::sigaction, ptr!(a[2]) as *mut libc::sigaction);
+            if matches!(s, libc::SIGSEGV | libc::SIGBUS) { if !old.is_null() { std::ptr::write_bytes(old, 0, 1); (*old).sa_sigaction = libc::SIG_IGN; } *(d as *mut i32) = 0; return Ok(()); }
+            if !new.is_null() && !matches!((*new).sa_sigaction, libc::SIG_DFL | libc::SIG_IGN) { return Err("gestionnaire de signal".into()); }
+            *(d as *mut i32) = libc::sigaction(s, new, old); Ok(())
+        }),
+        _ => return crate::simd::native(cx, name, tys, ret),
     }))
 }
 
+/// Échange atomique si la valeur est encore `old`.
+unsafe fn swap(p: *mut u8, old: u128, new: u128, n: u8) -> Result<u128, u128> {
+    use std::sync::atomic::{Ordering::SeqCst, *};
+    macro_rules! go { ($a:ty, $t:ty) => { unsafe { (*(p as *const $a)).compare_exchange(old as $t, new as $t, SeqCst, SeqCst).map(|v| v as u128).map_err(|v| v as u128) } } }
+    match n { 1 => go!(AtomicU8, u8), 2 => go!(AtomicU16, u16), 4 => go!(AtomicU32, u32), 8 => go!(AtomicU64, u64), _ => unsafe { let v = load(p, n); if v == old { wr(p, new, n); Ok(v) } else { Err(v) } } }
+}
 unsafe fn us_w(d: *mut u8, v: usize) { unsafe { (d as *mut usize).write_unaligned(v) } }
+
+/// Intrinsèques qui sont de simples instructions : l'optimiseur peut alors les comprendre.
+#[allow(clippy::too_many_arguments)]
+pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[Val], tys: &[Ty<'db>], d: &Lp, ret: Ty<'db>) -> Res<Option<Vec<Op<'db>>>> {
+    let cx = &m.cx;
+    let deref = |v: &Val| match v {
+        Val::P(p) => { let mut s = p.steps.to_vec(); s.push(Step::Deref); Some(Lp { base: p.base, steps: s.into() }) }
+        _ => None,
+    };
+    let slot = |v: &Val| match v { Val::P(p) if p.steps.is_empty() => Some(p.base), _ => None };
+    let bin = |op: Bin| -> Res<Option<Vec<Op<'db>>>> { Ok(Some(vec![Op::Bin { op, t: num(cx, tys[0])?, u: num(cx, tys[1])?, d: d.clone(), a: args[0].clone(), b: args[1].clone() }])) };
+    let konst = |c: u128, n: usize| Ok(Some(vec![Op::Copy { d: d.clone(), s: Val::C(c), n }]));
+    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type attendu")?);
+    match name {
+        "wrapping_add" | "unchecked_add" | "fadd_algebraic" | "fadd_fast" => bin(Bin::Add),
+        "wrapping_sub" | "unchecked_sub" | "fsub_algebraic" | "fsub_fast" => bin(Bin::Sub),
+        "wrapping_mul" | "unchecked_mul" | "fmul_algebraic" | "fmul_fast" => bin(Bin::Mul),
+        "unchecked_div" | "exact_div" | "fdiv_algebraic" | "fdiv_fast" => bin(Bin::Div),
+        "unchecked_rem" => bin(Bin::Rem),
+        "unchecked_shl" => bin(Bin::Shl),
+        "unchecked_shr" => bin(Bin::Shr),
+        "disjoint_bitor" => bin(Bin::Or),
+        "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+            let op = match name { "add_with_overflow" => Bin::Add, "sub_with_overflow" => Bin::Sub, _ => Bin::Mul };
+            let t = num(cx, tys[0])?;
+            let (o0, o1) = (crate::code::field_off(cx, ret, None, 0)?, crate::code::field_off(cx, ret, None, 1)?);
+            Ok(Some(vec![Op::Checked { op, t, u: t, d: crate::opt::at(d, o0), f: crate::opt::at(d, o1), a: args[0].clone(), b: args[1].clone() }]))
+        }
+        "ub_checks" | "contract_checks" | "is_val_statically_known" => konst(0, 1),
+        "overflow_checks" => konst(1, 1),
+        "size_of" => konst(size()? as u128, 8),
+        "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => Ok(Some(vec![])),
+        "likely" | "unlikely" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: 1 }])),
+        "transmute" | "transmute_unchecked" | "black_box" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: cx.size(ret)? }])),
+        "read_via_copy" | "volatile_load" | "unaligned_volatile_load" | "atomic_load" => { let n = cx.size(ret)?; Ok(deref(&args[0]).map(|p| vec![Op::Yield, Op::Copy { d: d.clone(), s: Val::P(p), n }])) }
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "atomic_store" => { let n = cx.size(tys[1])?; Ok(deref(&args[0]).map(|p| vec![Op::Copy { d: p, s: args[1].clone(), n }])) }
+        "offset" | "arith_offset" | "slice_get_unchecked" if cx.size(tys[0])? == 8 || name == "slice_get_unchecked" && cx.size(ret)? == 8 => {
+            let stride = match tys[0].kind() { _ if name == "slice_get_unchecked" => cx.size(cx.deref_ty(ret)?)?, TyKind::RawPtr(t, _) => cx.size(t)?, _ => size()? };
+            let (Some(base), Some(local)) = (slot(&args[0]), slot(&args[1])) else { return Ok(None) };
+            Ok(Some(vec![Op::Addr { d: d.clone(), p: Lp { base, steps: [Step::Deref, Step::Index { local, stride }].into() }, fat: false }]))
+        }
+        _ => Ok(None),
+    }
+}

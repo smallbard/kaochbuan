@@ -2,14 +2,24 @@
 //!
 //! `lower` traduit un corps typé par rust-analyzer en IL générique, `elaborate` rend les
 //! destructions conditionnelles explicites, `code` instancie l'IL (types, offsets, appels)
-//! et `interp` l'exécute.
+//! et `interp` l'exécute. `opt` et `fast` accélèrent les fonctions chaudes.
+pub mod bridge;
 mod code;
 mod elaborate;
+mod fast;
+mod ffi;
+mod simd;
+mod sync;
+mod find;
 pub mod il;
 mod interp;
 mod intrinsics;
+mod jit;
 mod layout;
 mod lower;
+mod opt;
+pub mod project;
+pub mod reload;
 mod shims;
 mod ty;
 
