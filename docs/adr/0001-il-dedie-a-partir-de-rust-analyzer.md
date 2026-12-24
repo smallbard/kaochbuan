@@ -151,7 +151,9 @@ retraduit à la demande. Les fonctions du workspace ne sont jamais intégrées c
 | Valeur initiale d'un `static` | Ignorée jusqu'au redémarrage, avec un avertissement |
 | Champs ou variantes d'un type | Redémarrage |
 | Erreur de syntaxe | La version précédente continue, l'erreur est affichée |
-| Nouveau fichier, `Cargo.toml`, dépendance native | Redémarrage |
+| Fonction supprimée ou renommée | Retirée ; l'ancien code qui l'appelle encore garde l'ancienne version |
+| Fichier ajouté, supprimé ou renommé | Pris en compte si un `mod` y mène, ignoré sinon |
+| `Cargo.toml`, dépendance native | Redémarrage |
 
 ## Alternatives écartées
 
@@ -231,6 +233,11 @@ Terminées le 2026-12-23.
 | Corps, crate `rg` | 22 à 23 ms (36 à 37 ms au premier rechargement) |
 | Corps, crate `searcher` | 27 à 30 ms |
 | Corps, crate `printer` | 39 à 44 ms |
+| `mod` ajouté ou retiré, fonction renommée, crate `rg` | 120 à 170 ms (3 essais) |
+
+La dernière ligne dépasse l'objectif : quand la liste des éléments d'une crate change, rust-analyzer réanalyse
+tous ses corps déjà utilisés, et la VM les compare tous. Suivre les éléments disparus ajoute aussi environ 2 ms à
+chaque rechargement, non comptées dans les autres lignes.
 
 Le premier lancement reste plus lent : environ 1 s pour charger ripgrep dans rust-analyzer, puis 2 s de
 traduction pour une petite recherche. Une modification de type repasse par là.

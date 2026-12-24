@@ -24,5 +24,8 @@ serde_json = "1"
 rustc_abi = { package = "ra-ap-rustc_abi", version = "0.170.1", default-features = false }
 rustc_index = { package = "ra-ap-rustc_index", version = "0.170.1", default-features = false }
 rustc_type_ir = { package = "ra-ap-rustc_type_ir", version = "0.170.1", default-features = false }
+salsa = { version = "0.28.7", default-features = false }
+span = { workspace = true }
 syntax = { workspace = true }
+triomphe = "0.1"
 vfs = { workspace = true }

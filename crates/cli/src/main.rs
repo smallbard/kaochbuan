@@ -1,13 +1,13 @@
 //! `kaochbuan run` exécute un projet Cargo sans le compiler ; `kaochbuan watch` recharge aussi ses sources.
 mod watch;
 
-use std::{ffi::CString, os::unix::process::CommandExt, path::{Path, PathBuf}, sync::{Condvar, Mutex}, time::Instant};
+use std::{collections::{BTreeSet, HashMap}, ffi::CString, os::unix::process::CommandExt, path::{Path, PathBuf}, panic::AssertUnwindSafe, sync::{Condvar, Mutex}, time::{Duration, Instant}};
 
 use anyhow::{Context, bail};
 use hir::{Crate, DefWithBody, ModuleDef};
 use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
-use kaochbuan::{Fault, Machine, project::load, reload::{Report, syntax_error}};
+use kaochbuan::{Fault, Machine, project::load, reload::{Edit, Report, syntax_error}};
 
 pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
 
@@ -89,10 +89,10 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 impl Shared { fn vm(&self) -> &Machine<'static> { unsafe { &*self.0 } } }
 
-fn watch(o: &Options, db: *mut RootDatabase, vfs: vfs::Vfs, vm: Box<Machine<'static>>, main: hir_def::FunctionId, args: &[CString]) -> anyhow::Result<i32> {
+fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<'static>>, main: hir_def::FunctionId, args: &[CString]) -> anyhow::Result<i32> {
     let vm = Shared(Box::leak(vm), db);
     let ours = |p: &Path| p.strip_prefix(&o.project).is_ok_and(|p| !p.components().any(|c| matches!(c.as_os_str().to_str(), Some("target" | ".git"))));
-    let known: std::collections::HashMap<PathBuf, vfs::FileId> = vfs.iter().filter_map(|(f, p)| Some((PathBuf::from(p.as_path()?.to_string()), f))).filter(|(p, _)| ours(p)).collect();
+    let mut known: HashMap<PathBuf, vfs::FileId> = vfs.iter().filter_map(|(f, p)| Some((PathBuf::from(p.as_path()?.to_string()), f))).filter(|(p, _)| ours(p)).collect();
     let mut dirs: Vec<PathBuf> = known.keys().filter_map(|p| p.parent().map(Path::to_owned)).collect();
     dirs.push(o.project.clone());
     dirs.sort();
@@ -103,35 +103,63 @@ fn watch(o: &Options, db: *mut RootDatabase, vfs: vfs::Vfs, vm: Box<Machine<'sta
     // Numéro de version, et vrai pendant que `main` tourne.
     let state = (Mutex::new((0u64, true)), Condvar::new());
     std::thread::scope(|s| {
-        let (vm, state, known) = (&vm, &state, &known);
-        std::thread::Builder::new().name("rechargement".into()).stack_size(1 << 30).spawn_scoped(s, move || loop {
-            let (paths, seen) = sources.next(|p| p.extension().is_some_and(|e| e == "rs" || e == "toml") && ours(p));
-            let mut files = vec![];
+        let (vm, state) = (&vm, &state);
+        std::thread::Builder::new().name("rechargement".into()).stack_size(1 << 30).spawn_scoped(s, move || { let mut todo = BTreeSet::new(); loop {
+            let is = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
+            let (paths, seen) = sources.next(|p| ours(p) && (is(p, "rs") || is(p, "toml") || p.is_dir() || known.keys().any(|k| k.starts_with(p))));
             for p in paths {
-                let text = std::fs::read_to_string(&p);
-                match (known.get(&p), text) {
-                    (Some(_), Ok(_)) if p.extension().is_some_and(|e| e == "toml") => restart(&format!("{} a changé", p.display())),
-                    (Some(f), Ok(text)) => files.push((*f, p, text)),
-                    // Beaucoup d'éditeurs remplacent le fichier : il peut manquer un instant.
-                    (Some(_), Err(_)) => {}
+                // Un dossier créé, déplacé ou supprimé ne signale pas toujours ses fichiers.
+                if p.is_dir() { sources_in(&p, &mut |f| if ours(&f) && !known.contains_key(&f) { todo.insert(f); }); }
+                else if is(&p, "rs") || is(&p, "toml") { todo.insert(p); }
+                else { todo.extend(known.keys().filter(|k| k.starts_with(&p) && !k.exists()).cloned()); }
+            }
+            // Beaucoup d'éditeurs remplacent le fichier : il peut manquer un instant.
+            if todo.iter().any(|p| known.contains_key(p) && !p.exists()) { std::thread::sleep(Duration::from_millis(50)); }
+            let mut files = vec![];
+            for p in &todo {
+                let text = std::fs::read_to_string(p);
+                match (known.get(p), text) {
+                    (Some(_), Ok(_)) if is(p, "toml") => restart(&format!("{} a changé", p.display())),
                     (None, Ok(_)) if p.file_name().is_some_and(|n| n == "Cargo.toml") => restart(&format!("{} a changé", p.display())),
-                    (None, Ok(_)) if p.extension().is_some_and(|e| e == "rs") => restart(&format!("nouveau fichier {}", p.display())),
+                    (known, Ok(text)) if is(p, "rs") => files.push((known.copied(), p.clone(), Some(text))),
+                    (Some(f), Err(e)) if is(p, "rs") && e.kind() == std::io::ErrorKind::NotFound => files.push((Some(*f), p.clone(), None)),
                     _ => {}
                 }
             }
-            // Fichier à moitié écrit : la version précédente continue.
-            if let Some((p, (line, m))) = files.iter().find_map(|(_, p, t)| Some((p, syntax_error(t)?))) { eprintln!("[kaochbuan] {}:{line} : {m} ; la version précédente continue", p.display()); continue; }
-            let files: Vec<_> = files.into_iter().map(|(f, _, t)| (f, t)).collect();
-            if files.is_empty() { continue; }
+            // Fichier à moitié écrit : la version précédente continue, et tout sera repris à la prochaine fois.
+            if let Some((p, (line, m))) = files.iter().find_map(|(_, p, t)| Some((p, syntax_error(t.as_deref()?)?))) { eprintln!("[kaochbuan] {}:{line} : {m} ; la version précédente continue", p.display()); continue; }
+            todo.clear();
+            let mut edits = vec![];
+            for (id, p, text) in files {
+                let Some(path) = p.to_str().map(|p| vfs::VfsPath::new_real_path(p.to_owned())) else { continue };
+                let near = known.iter().max_by_key(|(k, _)| k.components().zip(p.components()).take_while(|(a, b)| a == b).count()).map(|k| *k.1);
+                if id.is_none() || text.is_none() {
+                    vfs.set_file_contents(path.clone(), text.as_ref().map(|t| t.clone().into_bytes()));
+                    vfs.take_changes();
+                }
+                match (id, text) {
+                    (Some(file), None) => { known.remove(&p); edits.push(Edit { file, text: None, new: None }); }
+                    (Some(file), text) => edits.push(Edit { file, text, new: None }),
+                    (None, text) => if let (Some((file, _)), Some(near)) = (vfs.file_id(&path), near) { known.insert(p, file); edits.push(Edit { file, text, new: Some((path, near)) }); },
+                }
+            }
+            if edits.is_empty() { continue; }
             let report = loop {
-                match unsafe { vm.vm().reload(vm.1, &files) } { Some(r) => break r, None => std::thread::sleep(std::time::Duration::from_micros(200)) }
+                // Un changement que rust-analyzer ou nous n'avons pas su suivre : on repart de zéro.
+                match std::panic::catch_unwind(AssertUnwindSafe(|| unsafe { vm.vm().reload(vm.1, &edits) })) {
+                    Ok(Some(r)) => break r,
+                    Ok(None) => std::thread::sleep(Duration::from_micros(200)),
+                    Err(_) => restart("ce changement ne peut pas être appliqué à chaud"),
+                }
             };
             if let Some(why) = &report.restart { restart(why); }
+            if report.gone.contains(&main) { restart("`main` a été supprimée ou renommée"); }
+            if report.idle { for w in &report.warnings { eprintln!("[kaochbuan] {w}"); } continue; }
             show(&report, seen);
             let mut st = state.0.lock().unwrap();
             st.0 += 1;
             state.1.notify_all();
-        })?;
+        } })?;
         // Chaque exécution a son thread : ses `thread_local!` repartent de zéro.
         for turn in 0.. {
             let start = Instant::now();
@@ -151,6 +179,14 @@ fn watch(o: &Options, db: *mut RootDatabase, vfs: vfs::Vfs, vm: Box<Machine<'sta
         }
         unreachable!()
     })
+}
+
+/// Fichiers Rust d'un dossier et de ses sous-dossiers.
+fn sources_in(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        match e.file_type() { Ok(t) if t.is_dir() => sources_in(&p, f), Ok(_) if p.extension().is_some_and(|e| e == "rs") => f(p), _ => {} }
+    }
 }
 
 fn show(r: &Report, seen: Instant) {

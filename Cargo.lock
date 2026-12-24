@@ -814,8 +814,11 @@ dependencies = [
  "ra-ap-rustc_abi",
  "ra-ap-rustc_index",
  "ra-ap-rustc_type_ir",
+ "salsa",
  "serde_json",
+ "span",
  "syntax",
+ "triomphe",
  "vfs",
 ]
 

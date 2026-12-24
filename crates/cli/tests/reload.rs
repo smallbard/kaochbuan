@@ -24,12 +24,12 @@ fn suffixe(n: u32) -> String { format!("v1 {}", n * 0) }
 struct Live { dir: PathBuf, child: Child, lines: Receiver<String> }
 impl Drop for Live { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = std::fs::remove_dir_all(&self.dir); } }
 impl Live {
-    fn start() -> Live {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reload-{}", std::process::id()));
+    fn start(name: &str, main: &str, jeu: &str) -> Live {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reload-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
-        std::fs::write(dir.join("src/main.rs"), MAIN).unwrap();
-        std::fs::write(dir.join("src/jeu.rs"), JEU).unwrap();
+        std::fs::write(dir.join("src/main.rs"), main).unwrap();
+        std::fs::write(dir.join("src/jeu.rs"), jeu).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["watch", "--no-check"]).arg(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (tx, lines) = channel();
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -43,16 +43,19 @@ impl Live {
         let mut seen = vec![];
         while let Ok(l) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
             if l.contains(what) { return; }
+            assert!(!l.contains("redémarrage") || what.contains("v6 9"), "« {l} » en attendant « {what} »");
+            if std::env::var_os("KAO_TEST_LOG").is_some() { eprintln!("{l}"); }
             seen.push(l);
         }
         panic!("« {what} » n'est jamais apparu ; dernières lignes : {:#?}", &seen[seen.len().saturating_sub(8)..]);
     }
-    fn save(&self, text: &str) { std::fs::write(self.dir.join("src/jeu.rs"), text).unwrap(); }
+    fn save(&self, text: &str) { self.write("jeu.rs", text); }
+    fn write(&self, file: &str, text: &str) { std::fs::write(self.dir.join("src").join(file), text).unwrap(); }
 }
 
 #[test]
 fn every_rule_of_the_table() {
-    let p = Live::start();
+    let p = Live::start("regles", MAIN, JEU);
     p.expect("v1 0 f=5");
     // Corps.
     let mut s = JEU.replace("v1", "v2");
@@ -86,4 +89,93 @@ fn every_rule_of_the_table() {
     p.expect("redémarrage : le type Etat a changé");
     std::fs::write(p.dir.join("src/main.rs"), MAIN.replace("n: 0", "n: 0, m: None")).unwrap();
     p.expect("v6 9 f=7");
+}
+
+/// Compte ses tours : un redémarrage le remettrait à zéro.
+const TOURS: &str = r#"
+mod jeu;
+fn main() { for n in 0.. { println!("{} {}", std::panic::catch_unwind(jeu::etape).unwrap_or("panique".into()), if n > 20 { "suite" } else { "debut" }); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+"#;
+
+#[test]
+fn functions_come_and_go() {
+    let base = r#"
+pub mod dedans { pub fn g() -> u32 { 4 } }
+struct S;
+trait T { fn t(&self) -> u32 { 1 } }
+impl S { fn a(&self) -> u32 { 1 } fn b(&self) -> u32 { 2 } }
+impl T for S { fn t(&self) -> u32 { 3 } }
+const fn k() -> u32 { 5 }
+macro_rules! fait { ($n:ident) => { fn $n() -> u32 { 6 } } }
+fait!(m);
+pub fn etape() -> String { fn interne() -> u32 { 7 } let d: &dyn T = &S; suffixe(&[dedans::g(), S.a(), S.b(), d.t(), k(), m(), interne()]) }
+fn suffixe(n: &[u32]) -> String { let f = |x: &u32| x + 0; format!("v1 {:?}", n.iter().map(f).collect::<Vec<_>>()) }
+"#;
+    let p = Live::start("fonctions", TOURS, base);
+    p.expect("v1 [4, 1, 2, 3, 5, 6, 7] suite");
+    // Renommée avec son appelant, fermeture comprise.
+    let mut s = base.replace("suffixe", "autre").replace("v1", "v2");
+    p.save(&s);
+    p.expect("v2 [4, 1, 2, 3, 5, 6, 7] suite");
+    // Méthodes, module, constante, macro et fonction interne.
+    for (from, to, seen) in [("S.a()", "S.c()", "v3 ["), ("dedans", "dehors", "v4 ["), ("k()", "kk()", "v5 ["), ("(m)", "(mm)", "v6 ["), ("interne", "locale", "v7 [")] {
+        s = s.replace(from, to).replace("fn a(", if from == "S.a()" { "fn c(" } else { "fn a(" }).replace(" m()", if from == "(m)" { " mm()" } else { " m()" });
+        let old = format!("v{}", seen[1..2].parse::<u32>().unwrap() - 1);
+        s = s.replace(&old, &seen[..2]);
+        p.save(&s);
+        p.expect(&format!("{seen}4, 1, 2, 3, 5, 6, 7] suite"));
+    }
+    // Une méthode de trait retirée laisse la place à celle par défaut.
+    s = s.replace("impl T for S { fn t(&self) -> u32 { 3 } }", "impl T for S {}").replace("v7", "v8");
+    p.save(&s);
+    p.expect("v8 [4, 1, 2, 1, 5, 6, 7] suite");
+    // Retirée alors qu'on l'appelle encore, puis remise.
+    p.save(s.split("fn autre").next().unwrap());
+    p.expect("panique suite");
+    p.save(&s.replace("v8", "v9"));
+    p.expect("v9 [4, 1, 2, 1, 5, 6, 7] suite");
+}
+
+#[test]
+fn files_come_and_go() {
+    let base = "pub fn etape() -> String { format!(\"v1\") }";
+    let p = Live::start("fichiers", TOURS, base);
+    p.expect("v1 suite");
+    // Sans `mod`, un fichier n'a aucun effet.
+    p.write("score.rs", "pub struct Score(pub u32); pub fn score() -> Score { Score(1) }");
+    p.expect("aucun `mod` ne mène à");
+    p.save("#[path = \"score.rs\"] mod score; pub fn etape() -> String { format!(\"v2 {}\", score::score().0) }");
+    p.expect("v2 1 suite");
+    // Le nouveau fichier se recharge comme un autre.
+    p.write("score.rs", "pub struct Score(pub u32); pub fn score() -> Score { Score(2) }");
+    p.expect("v2 2 suite");
+    // Son `mod` retiré, le type `Score` disparaît.
+    p.save(base);
+    p.expect("redémarrage : un type utilisé a disparu");
+    p.expect("v1 suite");
+    // `mod` d'abord, fichier ensuite, dans un nouveau dossier.
+    p.save("mod bonus; pub fn etape() -> String { format!(\"v3 {}\", bonus::n()) }");
+    p.expect("panique suite");
+    std::fs::create_dir(p.dir.join("src/jeu")).unwrap();
+    p.write("jeu/bonus.rs", "pub fn n() -> u32 { 3 }");
+    p.expect("v3 3 suite");
+    // Renommage du fichier, puis du dossier entier et retour.
+    p.save("mod prime; pub fn etape() -> String { format!(\"v4 {}\", prime::n()) }");
+    std::fs::rename(p.dir.join("src/jeu/bonus.rs"), p.dir.join("src/jeu/prime.rs")).unwrap();
+    p.expect("v4 3 suite");
+    std::fs::rename(p.dir.join("src/jeu"), p.dir.join("src/ailleurs")).unwrap();
+    p.expect("panique suite");
+    std::fs::rename(p.dir.join("src/ailleurs"), p.dir.join("src/jeu")).unwrap();
+    p.expect("v4 3 suite");
+    // Suppression.
+    std::fs::remove_file(p.dir.join("src/jeu/prime.rs")).unwrap();
+    p.expect("panique suite");
+    p.save(&base.replace("v1", "v5"));
+    p.expect("v5 suite");
+    // Une erreur de syntaxe ailleurs ne fait pas perdre un fichier modifié en même temps.
+    p.write("jeu/nouveau.rs", "pub fn n() -> u32 { 6 }");
+    p.save("mod nouveau; pub fn etape() -> String { ");
+    p.expect("la version précédente continue");
+    p.save("mod nouveau; pub fn etape() -> String { format!(\"v6 {}\", nouveau::n()) }");
+    p.expect("v6 6 suite");
 }
