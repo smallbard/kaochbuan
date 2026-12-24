@@ -9,27 +9,31 @@ use crate::{Res, code::{Kind, Lp, Op, Step, Val, discriminants, num, tag_of}, il
 /// Reçoit l'adresse de chaque argument et celle du résultat.
 pub type NativeFn = std::rc::Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
 
-/// Fonction que le code machine appelle sans intermédiaire : chaque argument tient dans un registre de 8 octets,
-/// et elle n'échoue pas.
+/// Ce que le code machine fait lui-même, sans passer par la closure. Rien de tout cela n'échoue.
 #[derive(Clone, Copy)]
-pub enum Direct { Nop, /// Adresse, et si elle rend une valeur.
-    Call(usize, bool) }
+pub enum Direct { Nop, /// Adresse d'une fonction dont chaque argument tient dans un registre de 8 octets, et si elle rend une valeur.
+    Call(usize, bool), /// Copie d'éléments de cette taille, qui peuvent se recouvrir.
+    Copy(usize), /// Choix entre deux valeurs de cette taille : 1, 2, 4, 8 ou 16.
+    Select(usize) }
 
-/// Fonctions de l'allocateur. La taille et l'alignement sont valides : la bibliothèque standard s'en est assurée.
-pub fn direct(name: &str) -> Option<Direct> {
+/// Pour l'allocateur, la taille et l'alignement sont valides : la bibliothèque standard s'en est assurée.
+pub fn direct<'db>(cx: &crate::ty::Cx<'db>, name: &str, ga: GenericArgs<'db>) -> Res<Option<Direct>> {
     use std::alloc::Layout;
     unsafe extern "C" fn alloc(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn zeroed(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn dealloc(p: *mut u8, n: usize, a: usize) { unsafe { std::alloc::dealloc(p, Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn realloc(p: *mut u8, n: usize, a: usize, new: usize) -> *mut u8 { unsafe { std::alloc::realloc(p, Layout::from_size_align_unchecked(n, a), new) } }
-    Some(match name {
+    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type attendu")?);
+    Ok(Some(match name {
+        "copy" | "copy_nonoverlapping" => Direct::Copy(size()?),
+        "select_unpredictable" => match size()? { 0 => Direct::Nop, n @ (1 | 2 | 4 | 8 | 16) => Direct::Select(n), _ => return Ok(None) },
         "__rust_alloc" => Direct::Call(alloc as *const () as usize, true),
         "__rust_alloc_zeroed" => Direct::Call(zeroed as *const () as usize, true),
         "__rust_dealloc" => Direct::Call(dealloc as *const () as usize, false),
         "__rust_realloc" => Direct::Call(realloc as *const () as usize, true),
         "__rust_no_alloc_shim_is_unstable_v2" => Direct::Nop,
-        _ => return None,
-    })
+        _ => return Ok(None),
+    }))
 }
 
 /// `None` : pas d'implémentation ici, le corps de secours de la bibliothèque sert.
@@ -298,6 +302,19 @@ pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[V
     let konst = |c: u128, n: usize| Ok(Some(vec![Op::Copy { d: d.clone(), s: Val::C(c), n }]));
     let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type attendu")?);
     match name {
+        // Les deux moitiés d'un pointeur large : `len`, `from_raw_parts`, découpage d'une slice.
+        "ptr_metadata" => Ok(match cx.size(ret)? {
+            0 => Some(vec![]),
+            8 => Some(vec![Op::Copy { d: d.clone(), s: match &args[0] { Val::C(c) => Val::C(c >> 64), Val::M(p) => Val::M(p.wrapping_add(8)), Val::P(p) => Val::P(crate::opt::at(p, 8)) }, n: 8 }]),
+            _ => None,
+        }),
+        "aggregate_raw_ptr" => {
+            let first = Op::Copy { d: d.clone(), s: args[0].clone(), n: 8 };
+            if cx.size(ret)? == 8 { return Ok(Some(vec![first])); }
+            // La première copie ne doit pas écraser la métadonnée.
+            let apart = match &args[1] { Val::P(p) => d.steps.is_empty() && p.steps.is_empty() && (p.base + 8 <= d.base || p.base >= d.base + 8), _ => true };
+            Ok(apart.then(|| vec![first, Op::Copy { d: crate::opt::at(d, 8), s: args[1].clone(), n: 8 }]))
+        }
         "wrapping_add" | "unchecked_add" | "fadd_algebraic" | "fadd_fast" => bin(Bin::Add),
         "wrapping_sub" | "unchecked_sub" | "fsub_algebraic" | "fsub_fast" => bin(Bin::Sub),
         "wrapping_mul" | "unchecked_mul" | "fmul_algebraic" | "fmul_fast" => bin(Bin::Mul),

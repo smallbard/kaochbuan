@@ -646,7 +646,7 @@ pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
                 let d = lp(d, base).0;
                 let mut c = 0;
                 let s = src(s, base, &mut c);
-                for i in 0..*count { std::ptr::copy(s, d.add(i * n), *n); }
+                if *n == 1 { std::ptr::write_bytes(d, *s, *count); } else { for i in 0..*count { std::ptr::copy(s, d.add(i * n), *n); } }
             }
             Op::SetTag { d, tag, variant } => set_tag(lp(d, base).0, tag, *variant),
             Op::Variant { d, p, tag, discr, size } => {

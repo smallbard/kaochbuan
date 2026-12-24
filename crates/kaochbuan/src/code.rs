@@ -651,7 +651,7 @@ impl<'db> Gen<'_, 'db> {
                         }
                         if let Some(ops) = intrinsics::simple(self.m, &n, ga, &args, &tys, &d, dt)? { self.ops.extend(ops); self.ops.push(Op::Jump(next)); return Ok(()); }
                         match intrinsics::native(self.m, &n, ga, &tys, dt)? {
-                            Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(&n) }); Op::Jump(next) }
+                            Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(self.cx, &n, ga)? }); Op::Jump(next) }
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
                             None => {
                                 let target = self.symbol(f)?;

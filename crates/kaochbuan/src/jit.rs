@@ -85,6 +85,7 @@ extern "C" fn pure_op(op: *const Op<'static>, base: *mut u8) { unsafe { pure(&*o
 /// Une appelée directe rend la main avant sa fin : l'interpréteur reprendra son cadre.
 extern "C" fn suspend(t: *const Thread, code: *const (), pc: u32, base: *mut u8, sp: usize, out: *mut u8) { unsafe { (*t).recs.borrow_mut().push(Rec { code, pc, base, sp, out }) } }
 extern "C" fn copy(d: *mut u8, s: *const u8, n: usize) { unsafe { std::ptr::copy(s, d, n) } }
+extern "C" fn fill(d: *mut u8, v: u64, n: usize) { unsafe { std::ptr::write_bytes(d, v as u8, n) } }
 extern "C" fn same(x: *const u8, nx: usize, y: *const u8, ny: usize) -> u8 { unsafe { (nx == ny && std::slice::from_raw_parts(x, nx) == std::slice::from_raw_parts(y, ny)) as u8 } }
 
 fn int(n: usize) -> Option<Type> { Some(match n { 1 => I8, 2 => I16, 4 => I32, 8 => I64, _ => return None }) }
@@ -358,6 +359,8 @@ impl<'db> Gen<'_, 'db> {
                 self.write(d, 1, r);
             }
             Op::Repeat { d, s, n, count } if int(*n).is_some() && *count <= 16 && d.steps.is_empty() => { let v = self.val(s, *n as u32); for i in 0..*count { self.set(d.base + (i * n) as u32, *n as u32, v); } }
+            Op::Repeat { d, s, n: 1, count } => { let v = self.val(s, 1); let v = self.wide(v, false); self.splat(d, v, *count); }
+            Op::Repeat { d, s: Val::C(c), n: n @ (2 | 4 | 8 | 16), count } if c.to_le_bytes()[..*n].iter().all(|b| *b == *c as u8) => { let v = self.c(*c as u8 as i64); self.splat(d, v, n * count); }
             Op::Variant { d, p, tag, discr, size } => { let Some(v) = self.variant(p, tag, discr, *size) else { return false }; self.write(d, *size as u32, v); }
             Op::Load { d, p, n } => { let a = self.val(p, 8); let v = self.b.ins().atomic_load(int(*n as usize).unwrap(), MemFlagsData::new(), a); self.write(d, *n as u32, v); }
             Op::Store { p, s, n } => { let a = self.val(p, 8); let v = self.val(s, *n as u32); self.b.ins().atomic_store(MemFlagsData::new(), v, a); }
@@ -365,6 +368,44 @@ impl<'db> Gen<'_, 'db> {
             _ => return false,
         }
         true
+    }
+    /// Écrit `n` fois l'octet `v` (0 à 255, sur 64 bits).
+    fn splat(&mut self, d: &Lp, v: Value, n: usize) {
+        if n == 0 { return; }
+        let slot = d.steps.is_empty().then_some(d.base);
+        let a = self.addr(d).0;
+        if let Some(b) = slot { self.flush(b, n as u32); }
+        if n > 64 { let n = self.c(n as i64); self.call(fill as *const () as usize, &[a, v, n], None); }
+        else {
+            let ones = self.c(0x0101_0101_0101_0101);
+            let v = self.b.ins().imul(v, ones);
+            for (o, k) in self.pieces(None, n as u32) { let v = self.fit(v, int(k as usize).unwrap()); self.b.ins().store(MEM, v, a, o as i32); }
+        }
+        if let Some(b) = slot { self.reload(b, n as u32); }
+    }
+    /// Copie de `count` éléments de `n` octets entre deux adresses, qui peuvent se recouvrir.
+    fn copy_many(&mut self, args: &[Val], n: usize) {
+        if n == 0 { return; }
+        let (s, d) = (self.val(&args[0], 8), self.val(&args[1], 8));
+        if let Val::C(c) = &args[2] && let Some(n) = (*c as usize).checked_mul(n) && n <= 64 {
+            let parts = self.pieces(None, n as u32);
+            // Tout est lu avant d'écrire.
+            let vals: Vec<Value> = parts.iter().map(|(o, k)| self.b.ins().load(int(*k as usize).unwrap(), MEM, s, *o as i32)).collect();
+            for ((o, _), v) in parts.into_iter().zip(vals) { self.b.ins().store(MEM, v, d, o as i32); }
+            return;
+        }
+        let c = self.val(&args[2], 8);
+        let len = self.muli(c, n);
+        self.call(copy as *const () as usize, &[d, s, len], None);
+    }
+    fn select(&mut self, args: &[Val], n: usize, d: &Lp) {
+        let k = n.min(8) as u32;
+        let c = self.val(&args[0], 1);
+        let half = |v: &Val, o: usize| match v { Val::C(c) => Val::C(c >> (o * 8)), Val::M(p) => Val::M(p.wrapping_add(o)), Val::P(p) => Val::P(at(p, o)) };
+        let vals: Vec<(usize, Value)> = (0..n).step_by(8).map(|o| { let (x, y) = (self.val(&half(&args[1], o), k), self.val(&half(&args[2], o), k)); (o, self.b.ins().select(c, x, y)) }).collect();
+        // L'adresse est calculée une seule fois : elle peut dépendre de ce qu'on écrit.
+        if d.steps.is_empty() { for (o, v) in vals { self.set(d.base + o as u32, k, v); } }
+        else { let a = self.addr(d).0; for (o, v) in vals { self.b.ins().store(MEM, v, a, o as i32); } }
     }
     /// Passe par une fonction d'aide, qui lit et écrit le cadre.
     fn helped(&mut self, op: &Op<'db>, f: usize, ret: Option<Type>) -> Option<Value> {
@@ -702,6 +743,8 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
                     let args: Vec<Value> = args.iter().map(|a| g.val(a, 8)).collect();
                     if let Some(r) = g.call(*f, &args, ret.then_some(I64)) { g.write(d, 8, r); }
                 }
+                Op::Native { direct: Some(Direct::Copy(n)), args, .. } => g.copy_many(args, *n),
+                Op::Native { direct: Some(Direct::Select(n)), args, d, .. } => g.select(args, *n, d),
                 Op::Native { .. } => {
                     let failed = g.helped(op, native_op as *const () as usize, Some(I8)).unwrap();
                     let (ok, bad) = (g.b.create_block(), g.b.create_block());

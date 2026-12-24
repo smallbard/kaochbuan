@@ -19,7 +19,10 @@ impl T {
 }
 /// Enregistre son numéro quand il est détruit.
 pub struct D<'a>(pub &'a T, pub u64);
-impl Drop for D<'_> { fn drop(&mut self) { self.0.p(self.1); } }
+/// Empreinte de nombreuses valeurs : la trace n'en garde que 32.
+    pub struct H(pub Cell<u64>);
+    impl H { pub fn p(&self, x: u64) { self.0.set(self.0.get().wrapping_mul(1_000_003).wrapping_add(x)); } }
+    impl Drop for D<'_> { fn drop(&mut self) { self.0.p(self.1); } }
 
 macro_rules! cases {
     ($($m:ident { $($name:ident => |$t:ident| $body:block)* })*) => {
@@ -312,5 +315,62 @@ cases! {
         wildcard_let => |t| { let _ = mk(t, 1); t.p(9); }
         and_temp => |t| { let b = val(&mk(t, 1)) == 1 && t.n.get() == 2; t.p(b as u64); }
         binding_guard => |t| { match Some(D(t, 1)) { Some(d) => t.p(9), None => {} } t.p(8); }
+    }
+    intrinsics {
+        copy_fixed => |t| {
+            fn go<const N: usize, T: Copy + Into<u64>>(t: &T2, a: &mut [T], from: usize, to: usize) { unsafe { let p = a.as_mut_ptr(); std::ptr::copy(p.add(from), p.add(to), N); } t.0.p(a.iter().fold(0u64, |h, x| h.wrapping_mul(31).wrapping_add((*x).into()))); }
+            struct T2<'a>(&'a H);
+            for k in 0..3u8 {
+                let h = H(Cell::new(0)); let out = t; let t = T2(&h);
+                let mut b: [u8; 90] = std::array::from_fn(|i| i as u8 + k);
+                go::<0, _>(&t, &mut b, 0, 5); go::<1, _>(&t, &mut b, 0, 5); go::<3, _>(&t, &mut b, 1, 2); go::<7, _>(&t, &mut b, 9, 6); go::<13, _>(&t, &mut b, 20, 22); go::<64, _>(&t, &mut b, 3, 10); go::<65, _>(&t, &mut b, 12, 2);
+                let mut w: [u32; 24] = std::array::from_fn(|i| i as u32 * 77 + k as u32);
+                go::<1, _>(&t, &mut w, 3, 4); go::<5, _>(&t, &mut w, 3, 4); go::<16, _>(&t, &mut w, 7, 1); go::<17, _>(&t, &mut w, 0, 6);
+                out.p(h.0.get());
+            }
+        }
+        copy_counted => |t| {
+            fn go(a: &mut [[u8; 3]], n: usize) { unsafe { let p = a.as_mut_ptr(); std::ptr::copy(p, p.add(2), n); } }
+            for n in [0usize, 1, 2, 5, 17, 30] { let h = H(Cell::new(0)); let out = t; let t = &h; let mut a: [[u8; 3]; 32] = std::array::from_fn(|i| [i as u8, 100 + i as u8, 200 + i as u8]); go(&mut a, n); for x in &a[..4] { t.p(x[0] as u64 * 1000 + x[2] as u64); } t.p(a[31][1] as u64); out.p(h.0.get()); }
+            let (a, mut b) = ([(); 4], [(); 4]);
+            for n in 0..4 { unsafe { std::ptr::copy_nonoverlapping(a.as_ptr(), b.as_mut_ptr(), n); } t.p(b.len() as u64); }
+        }
+        select => |t| {
+            use std::hint::select_unpredictable as sel;
+            fn two<T: Copy>(b: bool, x: T, y: T) -> (T, T) { (sel(b, x, y), sel(!b, x, y)) }
+            for i in 0..6u64 {
+                let h = H(Cell::new(0)); let out = t; let t = &h;
+                let b = i % 3 == 1;
+                let r = two(b, i as u8, 200); t.p(r.0 as u64); t.p(r.1 as u64);
+                let r = two(b, i as u16 * 300, 7); t.p(r.0 as u64); t.p(r.1 as u64);
+                let r = two(b, i as f32, -1.5); t.p(r.0.to_bits() as u64); t.p(r.1.to_bits() as u64);
+                let r = two(b, (i as u128) << 70 | 5, u128::MAX - i as u128); t.p((r.0 >> 64) as u64); t.p(r.0 as u64); t.p((r.1 >> 64) as u64); t.p(r.1 as u64);
+                let r = two(b, "abc", "defgh"); t.p(r.0.len() as u64); t.p(r.1.as_bytes()[0] as u64);
+                let r = two(b, [i, 2, 3], [4, 5, i]); t.p(r.0[0] * 100 + r.0[2]); t.p(r.1[0] * 100 + r.1[2]);
+                let r = two(b, [i as u8, 2, 3], [4, 5, 6]); t.p(r.0[2] as u64); t.p(r.1[0] as u64);
+                two(b, (), ());
+                let (mut x, mut y) = (i, 50); if i > 2 { (x, y) = (sel(b, x, y), sel(b, y, x)); } t.p(x); t.p(y); out.p(h.0.get());
+            }
+        }
+        select_drop => |t| { for i in 0..3 { let d = std::hint::select_unpredictable(i == 1, D(t, 1), D(t, 2)); t.p(d.1 + 10); } }
+        wide_parts => |t| {
+            fn cut(s: &[u16], a: usize, b: usize) -> &[u16] { &s[a..b] }
+            fn swap(mut s: &str) -> &str { for _ in 0..2 { s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s.as_ptr().add(1), s.len() - 1)) }; } s }
+            let v: Vec<u16> = (0..40).collect();
+            for i in 0..5 { let c = cut(&v, i, 40 - i * 3); t.p(c.len() as u64); t.p(c[c.len() - 1] as u64); t.p(swap("bonjour").len() as u64); t.p(swap("été").len() as u64); }
+            let mut m = [1u8, 2, 3, 4, 5];
+            for _ in 0..3 { let (a, b) = m.split_at_mut(2); a[0] += b.len() as u8; b[2] += a.len() as u8; }
+            for x in m { t.p(x as u64); }
+        }
+        fill => |t| {
+            fn arr<const N: usize, T: Copy>(x: T, at: usize) -> [T; N] { let mut a = [x; N]; let y = a[N - 1]; a[at] = y; a }
+            fn sum<T: Copy + Into<u64>>(a: &[T]) -> u64 { a.iter().fold(7, |h, x| h.wrapping_mul(33).wrapping_add((*x).into())) }
+            for k in 0..3u8 {
+                let h = H(Cell::new(0)); let out = t; let t = &h;
+                t.p(sum(&arr::<17, u8>(250 + k, 3))); t.p(sum(&arr::<20, u8>(k, 0))); t.p(sum(&arr::<23, bool>(k == 1, 5))); t.p(sum(&arr::<64, u8>(128 + k, 9))); t.p(sum(&arr::<65, u8>(255, 9))); t.p(sum(&arr::<1000, u8>(k, 999)));
+                t.p(sum(&arr::<40, u16>(0x101 * k as u16, 1))); t.p(sum(&arr::<40, u16>(300, 1))); t.p(sum(&arr::<33, u64>(0, 1))); t.p(sum(&[0u32; 100])); t.p(sum(&[u32::MAX; 19])); t.p(sum(&[1u32; 19]));
+                let mut s = (1u64, [k; 29], 2u64); s.1[28] = 9; let p = Box::new((s, [s.1[0]; 50])); t.p(p.0.0 + p.0.2 + sum(&p.0.1) % 1000 + sum(&p.1) % 1000); out.p(h.0.get());
+            }
+        }
     }
 }
