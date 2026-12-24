@@ -218,7 +218,7 @@ Pas encore fait : le vérificateur d'IL du mode debug.
 
 Terminées le 2026-12-23 ; appels directs et threads parallèles ajoutés le 2026-12-24.
 
-- **`std` et génériques (3) :** 185 cas du corpus sur 185 sont identiques au natif, avec et sans optimiseur ou JIT.
+- **`std` et génériques (3) :** 191 cas du corpus sur 191 sont identiques au natif, avec et sans optimiseur ou JIT.
   Threads, canaux, `HashMap`, fichiers et `catch_unwind` compris, avec le vrai code de panic de `std`. ripgrep
   s'exécute entièrement dans la VM ; ses recherches donnent les mêmes lignes qu'en natif sur les essais faits.
 - **Pont (2) :** appel natif, `dyn Trait` rappelé et panic dans chaque sens passent (`crates/cli/tests/bridge.rs`).
@@ -235,6 +235,9 @@ Terminées le 2026-12-23 ; appels directs et threads parallèles ajoutés le 202
 - **Allocateur :** le code machine appelle directement `alloc`, `dealloc` et `realloc`, ce qui retire 9 à 41 % du
   temps des quatre programmes d'allocation. Il ne vérifie plus le `Layout` : un `unsafe` fautif a un comportement
   indéfini, comme en natif, là où l'interpréteur peut signaler une erreur.
+- **Intrinsèques de `std` :** lire ou assembler un pointeur large (`len`, découpage d'une slice) est une copie que
+  l'optimiseur comprend. Le code machine fait lui-même `copy`, `copy_nonoverlapping`, `select_unpredictable` et
+  `[x; n]` : sur place jusqu'à 64 octets de taille connue, sinon par `memmove` ou `memset`.
 - **Threads :** le code déjà traduit s'exécute en parallèle, sans verrou. Traduire, optimiser et interroger
   rust-analyzer restent réservés à un thread à la fois. Un rechargement attend que chaque thread atteigne un point de
   passage (appel ou tour de boucle) ; avec 8 threads occupés à calculer, il a pris 7 ms sur un petit programme.
@@ -276,28 +279,29 @@ passages le 2026-12-24, machine peu chargée.
 
 | Programme | × natif debug | × natif release |
 |---|---|---|
-| Itérateurs et closures | 0,04 | 5 |
+| Itérateurs et closures | 0,04 | 6 |
 | `for` sur un intervalle | 0,1 | 1 |
+| Tri de `std` | 0,1 | 4 |
 | `Vec` : `push` et somme | 0,2 | 4 |
+| Crible (accès indexés) | 0,6 | 2 |
+| Lecture de texte | 0,6 | 12 |
+| Petits `Vec` gardés puis libérés | 0,7 | 1 |
 | Arithmétique | 0,8 | 1 |
 | Matrices de flottants | 0,9 | 22 |
-| Tri de `std` | 1,0 | 30 |
-| Petits `Vec` gardés puis libérés | 1,0 | 2 |
-| Crible (accès indexés) | 1,1 | 5 |
-| Une `Box` par tour | 1,5 | 5 |
-| Arbre de `Box` | 1,5 | 3 |
-| Appels virtuels | 1,6 | 2 (0,5 selon le binaire natif, qui prend 24 ou 112 µs) |
-| Appels récursifs | 2,2 | 5 |
-| Lecture de texte | 2,9 | 62 |
-| Chaînes courtes (`to_string`) | 4,2 | 17 |
-| **Moyenne géométrique** | **0,8** | **6** |
+| Chaînes courtes (`to_string`) | 0,9 | 4 |
+| Une `Box` par tour | 1,2 | 4 |
+| Arbre de `Box` | 1,4 | 2 |
+| Appels virtuels | 1,7 | 2 (0,5 selon le binaire natif, qui prend 24 ou 112 µs) |
+| Appels récursifs | 2,3 | 5 |
+| **Moyenne géométrique** | **0,5** | **3** |
 
-Sans les quatre programmes d'allocation, ajoutés après coup, les moyennes restent de 0,6 et 6.
+Sans les quatre programmes d'allocation, ajoutés après coup, les moyennes sont de 0,4 et 4.
 
 Sur les dix premiers programmes, les moyennes étaient de 50 et 530 sans optimisation de l'IL, de 10 et 86 avec
-l'optimiseur sans JIT, et de 1,0 et 10 quand chaque appel repassait par l'interpréteur (14 et 29 pour les appels
-récursifs). Le point faible est maintenant le code de `std` sur les octets et le texte, dont beaucoup d'opérations
-passent par des fonctions d'aide.
+l'optimiseur sans JIT, de 1,0 et 10 quand chaque appel repassait par l'interpréteur (14 et 29 pour les appels
+récursifs), et de 0,6 et 6 quand les intrinsèques de `std` sur les pointeurs et la mémoire passaient par une
+fonction d'aide (30 × release pour le tri, 60 pour la lecture de texte). Les points faibles sont maintenant les
+matrices de flottants et la lecture de texte.
 
 Avec plusieurs threads, mesuré une ou deux fois sur 16 cœurs partagés avec d'autres programmes :
 
