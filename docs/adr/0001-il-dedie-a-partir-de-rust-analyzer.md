@@ -221,16 +221,16 @@ Terminées le 2026-12-23.
 - **Pont (2) :** appel natif, `dyn Trait` rappelé et panic dans chaque sens passent (`crates/cli/tests/bridge.rs`).
   Comme `std` et les dépendances s'interprètent, le pont ne sert plus qu'à la vitesse. Sur ripgrep il s'applique
   peu : 8 fonctions acceptées, 92 refusées pour `bstr`, `ignore` et `termcolor`.
-- **Rechargement (4) :** 22 à 47 ms sur ripgrep, machine au repos, de la notification du fichier au nouveau code
+- **Rechargement (4) :** 22 à 44 ms sur ripgrep (30 mesures), machine au repos, de la notification du fichier au nouveau code
   actif. Ce délai comprend 5 ms d'attente, car un éditeur écrit en plusieurs fois.
 - **JIT (5) :** il compile sur un thread à part les fonctions déjà optimisées et toujours chaudes. Il rend la main
   à l'interpréteur pour chaque appel : pile, panics et rechargement n'ont ainsi qu'une seule réalisation.
 
 | Modification sur ripgrep | Délai mesuré |
 |---|---|
-| Corps, crate `rg` | 22 à 35 ms |
-| Corps, crate `searcher` | 27 à 43 ms |
-| Corps, crate `printer` | 38 à 47 ms |
+| Corps, crate `rg` | 22 à 23 ms (36 à 37 ms au premier rechargement) |
+| Corps, crate `searcher` | 27 à 30 ms |
+| Corps, crate `printer` | 39 à 44 ms |
 
 Le premier lancement reste plus lent : environ 1 s pour charger ripgrep dans rust-analyzer, puis 2 s de
 traduction pour une petite recherche. Une modification de type repasse par là.
@@ -248,21 +248,22 @@ Limites connues :
 
 ### Vitesse d'exécution
 
-Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Machine au repos.
+Dix petits programmes, temps CPU minimal, tout exécuté par la VM y compris `std`. Meilleur temps
+de deux à cinq passages, machine peu chargée.
 
 | Programme | × natif debug | × natif release |
 |---|---|---|
-| Itérateurs et closures | 0,05 | 6 |
+| Itérateurs et closures | 0,04 | 6 |
 | `for` sur un intervalle | 0,1 | 1 |
 | `Vec` : `push` et somme | 0,2 | 4 |
 | Arithmétique | 0,8 | 1 |
-| Matrices de flottants | 1,0 | 24 |
-| Tri de `std` | 1,3 | 40 |
-| Crible (accès indexés) | 1,4 | 3 |
-| Lecture de texte | 4,2 | 90 |
-| Appels virtuels | 11 | 4 |
-| Appels récursifs | 13 | 41 |
-| **Moyenne géométrique** | **1,0** | **8** |
+| Matrices de flottants | 1,1 | 25 |
+| Crible (accès indexés) | 1,2 | 5 |
+| Tri de `std` | 1,4 | 42 |
+| Lecture de texte | 4,4 | 93 |
+| Appels virtuels | 11 | 15 |
+| Appels récursifs | 14 | 29 |
+| **Moyenne géométrique** | **1,0** | **10** |
 
 Les moyennes étaient de 50 et 530 sans optimisation de l'IL, et de 10 et 86 avec l'optimiseur sans JIT. Les appels
 sont maintenant le point faible, puisqu'ils repassent par l'interpréteur.
