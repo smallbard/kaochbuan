@@ -4,7 +4,7 @@
 //!   pendant que les autres continuent d'exécuter ;
 //! - recharger : tous les threads s'arrêtent d'abord à un point de passage (`Machine::alone`). Un thread en appel
 //!   natif ne compte pas : il attendra à son retour.
-use std::{cell::{Cell, RefCell}, marker::PhantomData, sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}}}, time::Duration};
+use std::{cell::{Cell, RefCell}, marker::PhantomData, sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}}}, time::Duration};
 
 use crate::interp::{Fault, Machine, STACK};
 
@@ -58,6 +58,27 @@ impl World {
         }
     }
     fn leave(&self, t: &Thread) { t.active.store(false, Release); }
+}
+/// Un `fork` ne garde que le thread qui l'appelle. Si un autre traduisait, ou arrêtait tout le monde, l'enfant attendrait
+/// pour toujours : le `fork` attend donc son tour pour traduire, et l'enfant annule un arrêt demandé.
+pub fn guard_fork(w: &Arc<World>) {
+    static WORLD: AtomicPtr<World> = AtomicPtr::new(std::ptr::null_mut());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    thread_local! { static HELD: Cell<Option<MutexGuard<'static, ()>>> = const { Cell::new(None) }; }
+    extern "C" fn before() {
+        // Un thread en pleine traduction a déjà le verrou.
+        let (c, w) = (CURRENT.get(), WORLD.load(SeqCst));
+        if c.is_null() || unsafe { !std::ptr::eq(Arc::as_ptr(&(*c).world), w) || (*c).busy.get() != 0 } { return; }
+        let _ = HELD.try_with(|h| h.set(Some(grab(unsafe { &(*w).compiler }))));
+    }
+    extern "C" fn parent() { let _ = HELD.try_with(|h| h.take()); }
+    extern "C" fn child() {
+        parent();
+        if let Some(w) = unsafe { WORLD.load(SeqCst).as_ref() } { w.stop.store(0, SeqCst); }
+    }
+    // Gardé pour toujours : un `fork` peut venir après la fin de la machine.
+    if WORLD.load(SeqCst) != Arc::as_ptr(w) as *mut _ { WORLD.store(Arc::into_raw(w.clone()) as *mut _, SeqCst); }
+    ONCE.call_once(|| unsafe { libc::pthread_atfork(Some(before), Some(parent), Some(child)); });
 }
 /// Rend ce qui est pris, aussi en cas de panique.
 struct Finally<F: FnMut()>(F);

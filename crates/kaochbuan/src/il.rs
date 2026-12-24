@@ -3,7 +3,7 @@ use std::fmt;
 
 use hir_def::{ConstId, FunctionId, StaticId, VariantId};
 use hir_def::hir::ExprId;
-use hir_ty::{InferBodyId, db::InternedClosureId, next_solver::{self as ns, GenericArgs, Ty}};
+use hir_ty::{InferBodyId, db::{InternedClosureId, InternedCoroutineId}, next_solver::{self as ns, GenericArgs, Ty}};
 
 /// Registre. `0` est la valeur de retour, puis viennent les paramètres.
 pub type Local = u32;
@@ -82,7 +82,7 @@ pub enum Rvalue<'db> {
     BytesEq(Operand<'db>, Operand<'db>),
     Un(Un, Operand<'db>),
     Cast(Cast, Operand<'db>),
-    /// Tuple, tableau ou fermeture si la variante est absente.
+    /// Tuple, tableau, fermeture ou futur si la variante est absente.
     Aggregate(Option<VariantId>, Vec<Operand<'db>>),
     Union(u32, Operand<'db>),
     Repeat(Operand<'db>),
@@ -105,7 +105,9 @@ pub enum Callee<'db> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Check { Overflow(Bin), NegOverflow, /// Indice et longueur.
-    Bounds(Local, Local), DivZero, RemZero }
+    Bounds(Local, Local), DivZero, RemZero,
+    /// Futur déjà terminé, ou interrompu par un panic.
+    Resumed, ResumedPanic }
 
 /// Expression à l'origine d'un appel, pour en donner la position.
 pub type At = Option<ExprId>;
@@ -119,6 +121,8 @@ pub enum Term<'db> {
     Call { func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>, at: At },
     /// Lance le déroulement avec cette charge (`Box<dyn Any + Send>`).
     Raise(Operand<'db>),
+    /// Suspend un corps `async` : la suite est la reprise, ou l'abandon. Absent après `coroutine::split`.
+    Yield { target: Block, drop: Block },
     Return,
     /// Poursuit le déroulement chez l'appelant.
     Resume,
@@ -167,6 +171,8 @@ pub struct Body<'db> {
 pub enum Inst<'db> {
     Fn(FunctionId, GenericArgs<'db>),
     Closure(InternedClosureId<'db>, GenericArgs<'db>),
+    /// `Future::poll` d'un corps `async` ; `true` : voir `lower::Root::Coroutine`.
+    Poll(InternedCoroutineId<'db>, bool, GenericArgs<'db>),
     Const(ConstId, GenericArgs<'db>),
     Static(StaticId),
     /// Expression évaluée une fois ; `true` : sans ses ajustements (promotion).
@@ -254,6 +260,7 @@ impl fmt::Debug for Term<'_> {
                 let n = match func { Callee::Fn(id, _) => format!("{id:?}"), Callee::Ptr(o) => format!("*{o:?}"), Callee::Inst(_) => "shim".into() };
                 write!(f, "{dest:?} = call {n}{args:?} -> b{target}, déroule {unwind:?}")
             }
+            Term::Yield { target, drop } => write!(f, "yield -> b{target}, abandon b{drop}"),
             Term::Return => write!(f, "return"),
             Term::Resume => write!(f, "resume"),
             Term::Unreachable => write!(f, "unreachable"),

@@ -91,6 +91,25 @@ pub mod support {
     pub trait Sub_: Shape { fn sub(&self) -> u64 { self.area() + 1 } }
     impl Sub_ for Sq {}
     #[repr(i8)] #[derive(Clone, Copy)] pub enum Sig { A = -3, B, C = 7 }
+    pub use std::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+    /// Suspendu `n` fois, puis rend sa deuxième valeur.
+    pub struct Later<V>(pub u32, pub Option<V>);
+    impl<V: Unpin> Future for Later<V> { type Output = V; fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<V> { if self.0 == 0 { Poll::Ready(self.1.take().unwrap()) } else { self.0 -= 1; Poll::Pending } } }
+    pub fn later<V: Unpin>(n: u32, v: V) -> Later<V> { Later(n, Some(v)) }
+    pub fn step<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> { match f.poll(&mut Context::from_waker(Waker::noop())) { Poll::Ready(v) => Some(v), Poll::Pending => None } }
+    /// Résultat, et nombre d'appels à `poll`.
+    pub fn run<F: Future>(f: F) -> (F::Output, u64) { let mut f = pin!(f); let mut n = 1; loop { if let Some(v) = step(f.as_mut()) { return (v, n); } n += 1; } }
+    /// Empreinte d'une trace à part.
+    pub fn apart(f: impl FnOnce(&T)) -> u64 { let t = T::new(); f(&t); t.out().iter().fold(t.n.get() as u64, |h, x| h.wrapping_mul(1_000_003).wrapping_add(*x)) }
+    /// Une valeur par essai : le futur est abandonné après 0, 1, 2… `poll`, jusqu'à ce qu'il se termine.
+    pub fn abandon(t: &T, f: impl AsyncFn(&T)) {
+        for n in 0..32 {
+            let mut done = false;
+            let h = apart(|t| { let mut x = Box::pin(f(t)); for _ in 0..n { if step(x.as_mut()).is_some() { done = true; break; } } t.p(777); drop(x); t.p(778); });
+            t.p(h);
+            if done { return; }
+        }
+    }
     pub fn fnv(s: &[u8]) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); } h }
 }
 
@@ -417,6 +436,151 @@ cases! {
                 for v in [_mm_shuffle_epi32::<0b00_01_10_11>(a), _mm_shuffle_epi32(a, 2), _mm_shuffle_epi32(a, K * 8 + 1), _mm_slli_si128(a, K), _mm_srli_si128(a, K + 1), by::<5>(a), _mm_shufflelo_epi16(a, 27),
                     _mm_sad_epu8(_mm_set1_epi8(-3), _mm_setr_epi8(1, -2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16))] { let r: [u64; 2] = std::mem::transmute(v); t.p(r[0]); t.p(r[1]); }
             }
+        }
+    }
+    asynchrone {
+        simple => |t| {
+            async fn un() -> u64 { 1 }
+            async fn deux(a: u64, b: u32) -> u64 { let x = un().await; later(2, ()).await; x + a + later(b, 5u64).await }
+            for r in [run(un()), run(deux(10, 0)), run(deux(20, 3)), run(async { 4 }), run(async { let s = String::from("abc"); later(1, ()).await; s.len() as u64 })] { t.p(r.0); t.p(r.1); }
+        }
+        order => |t| {
+            async fn f(a: D<'_>, _: D<'_>, (b, _): (D<'_>, D<'_>), t: &T) { let c = D(t, 5); t.p(20); later(1, ()).await; t.p(21); let _ = D(t, 6); let _d = D(t, 7); }
+            fn g(a: D<'_>, _: D<'_>, (b, _): (D<'_>, D<'_>), t: &T) { let c = D(t, 5); t.p(20); t.p(21); let _ = D(t, 6); let _d = D(t, 7); }
+            g(D(t, 1), D(t, 2), (D(t, 3), D(t, 4)), t); t.p(99);
+            let x = f(D(t, 1), D(t, 2), (D(t, 3), D(t, 4)), t); t.p(30); run(x); t.p(31);
+        }
+        temporaries => |t| {
+            async fn v(d: &D<'_>) -> u64 { later(1, ()).await; d.1 }
+            run(async { t.p(v(&D(t, 1)).await); let x = v(&D(t, 2)).await + v(&D(t, 3)).await; t.p(x); match v(&D(t, 4)).await { n => t.p(n + 50) } if v(&D(t, 5)).await == 5 { t.p(60); } let r = &D(t, 6); later(1, ()).await; t.p(r.1 + 60); });
+        }
+        abandoned => |t| {
+            abandon(t, async |t: &T| { let a = D(t, 1); later(1, ()).await; let b = (D(t, 2), D(t, 3)); later(1, ()).await; drop(b.0); let c = D(t, 4); later(2, ()).await; drop(a); later(1, ()).await; });
+        }
+        abandoned_nested => |t| {
+            async fn inner(d: D<'_>, t: &T, n: u32) -> u64 { let e = D(t, d.1 + 10); later(n, ()).await; t.p(d.1 + 20); e.1 }
+            abandon(t, async |t: &T| { let a = D(t, 1); let x = inner(D(t, 2), t, 2).await; t.p(x); let y = (D(t, 3), inner(D(t, 4), t, 1).await, D(t, 5)); let z = inner(mk(t, 6), t, 1); later(1, ()).await; z.await; });
+        }
+        abandoned_flow => |t| {
+            for k in 0..3u64 { t.p(apart(|t| abandon(t, async |t: &T| {
+                let v = vec![D(t, 1), D(t, 2), D(t, 3)];
+                let keep = D(t, 4);
+                for (i, d) in v.into_iter().enumerate() { if i as u64 == k { drop(d); later(1, ()).await; continue; } let s = Some(D(t, 10 + i as u64)); if let Some(x) = s && later(1, d.1 < 3).await { t.p(x.1); } else { break; } }
+                let moved = if k == 1 { drop(keep); None } else { Some(keep) };
+                later(1, ()).await;
+                t.p(moved.map_or(0, |d| d.1));
+            }))); }
+        }
+        not_started => |t| {
+            async fn f(a: D<'_>, b: D<'_>) { drop(b); }
+            let d = D(t, 3); let e = D(t, 4);
+            { let x = f(D(t, 1), D(t, 2)); t.p(10); }
+            { let y = async move { let _k = &d; }; t.p(11); let z = async { let _k = &e; }; t.p(12); }
+            t.p(13);
+        }
+        panics => |t| {
+            async fn bad(t: &T, at: u32) { let a = D(t, 1); if at == 0 { boom(t); } later(1, ()).await; let b = D(t, 2); if at == 1 { boom(t); } async { let c = D(t, 3); later(1, ()).await; if at == 2 { boom(t); } }.await; t.p(9); }
+            for at in 0..4 { t.p(apart(|t| {
+                let mut f = Box::pin(bad(t, at));
+                for _ in 0..5 { let mut done = false; let p = caught(|| done = step(f.as_mut()).is_some()); t.p(100 + p as u64 * 10 + done as u64); }
+                drop(f); t.p(200);
+            })); }
+        }
+        panic_messages => |t| {
+            fn text(f: impl FnOnce()) -> u64 { let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err(); fnv(e.downcast_ref::<&str>().map(|s| s.to_string()).or(e.downcast_ref::<String>().cloned()).unwrap().as_bytes()) }
+            let mut f = Box::pin(async { later(1, ()).await }); while step(f.as_mut()).is_none() {} t.p(text(|| { step(f.as_mut()); })); t.p(text(|| { step(f.as_mut()); }));
+            let mut g = Box::pin(async { boom(t); }); t.p(text(|| { step(g.as_mut()); })); t.p(text(|| { step(g.as_mut()); }));
+        }
+        panic_in_drop => |t| {
+            t.p(apart(|t| { let mut f = Box::pin(async { let a = D(t, 1); let b = Bomb(t, 2); let c = D(t, 3); later(3, ()).await; }); step(f.as_mut()); t.p(caught(|| drop(f)) as u64); }));
+            t.p(apart(|t| { let mut f = Box::pin(async { let a = D(t, 1); async { let b = Bomb(t, 2); let c = D(t, 3); later(3, ()).await; }.await }); step(f.as_mut()); t.p(caught(|| drop(f)) as u64); }));
+        }
+        self_reference => |t| {
+            async fn f(n: usize) -> u64 { let mut a = [1u64; 20]; let (x, y) = a.split_at_mut(n); let p = &raw const x[0] as usize; for i in 0..4 { x[i % n] += y[i]; later(1, ()).await; y[0] += x[0]; } let same = p == &raw const x[0] as usize; a.iter().sum::<u64>() * 2 + same as u64 }
+            let mut v = vec![Box::pin(f(3)), Box::pin(f(5))]; for _ in 0..3 { for x in &mut v { t.p(step(x.as_mut()).is_none() as u64); } } v.reserve(100);
+            for x in v { t.p(run(x).0); }
+            let s = String::from("un deux trois"); t.p(run(async { let mut n = 0; for w in s.split(' ') { later(1, ()).await; n = n * 10 + w.len() as u64; } n }).0);
+        }
+        moved_before_start => |t| {
+            async fn f(a: [u64; 10], d: D<'_>) -> u64 { let r = &a; later(1, ()).await; r.iter().sum::<u64>() + d.1 }
+            let x = f([3; 10], D(t, 1)); let y = (1u8, x); let z = vec![y.1, f([4; 10], D(t, 2))]; for x in z { t.p(run(x).0); }
+        }
+        dynamic => |t| {
+            fn go(n: u64) -> Pin<Box<dyn Future<Output = u64>>> { Box::pin(async move { if n == 0 { 0 } else { later(1, ()).await; n + go(n - 1).await } }) }
+            let r = run(go(20)); t.p(r.0); t.p(r.1);
+            let mut v: Vec<Pin<Box<dyn Future<Output = u64> + '_>>> = vec![Box::pin(async { let d = D(t, 1); later(2, 7).await }), Box::pin(later(1, 8)), Box::pin(std::future::ready(9))];
+            while !v.is_empty() { v.retain_mut(|f| match step(f.as_mut()) { Some(x) => { t.p(x); false } None => true }); }
+            let f: Pin<Box<dyn Future<Output = u64> + '_>> = Box::pin(async { let d = D(t, 2); later(2, 7).await }); drop(f); t.p(50);
+        }
+        recursive => |t| {
+            async fn fib(n: u64) -> u64 { if n < 2 { later(1, ()).await; n } else { Box::pin(fib(n - 1)).await + Box::pin(fib(n - 2)).await } }
+            let r = run(fib(12)); t.p(r.0); t.p(r.1);
+        }
+        sizes => |t| {
+            async fn leaf(n: u32) -> u64 { let b = [n as u8; 100]; later(n, ()).await; b.iter().map(|x| *x as u64).sum() }
+            async fn a(n: u32) -> u64 { leaf(n).await + leaf(n + 1).await }
+            async fn b(n: u32) -> u64 { a(n).await + a(n + 1).await }
+            async fn c(n: u32) -> u64 { b(n).await + b(n + 1).await }
+            let f = c(1); let g: Box<dyn Future<Output = u64>> = Box::new(c(1));
+            t.p((size_of_val(&f) == size_of_val(&*g)) as u64); t.p((align_of_val(&f) == align_of_val(&*g)) as u64);
+            // Des futurs attendus l'un après l'autre partagent leur place : sinon, huit feuilles.
+            t.p((size_of_val(&f) < 400) as u64); t.p(run(f).0);
+            #[repr(align(64))] struct Big(u8); let h = async { let b = Big(3); later(1, ()).await; (&raw const b as usize % 64) as u64 + b.0 as u64 }; t.p((align_of_val(&h) >= 64) as u64); t.p(run(h).0);
+        }
+        flow => |t| {
+            async fn q(x: u64) -> Result<u64, u8> { later(1, ()).await; let v = later(1, fails(x)).await?; Ok(v * 2) }
+            t.p(run(q(3)).0.unwrap()); t.p(run(q(9)).0.unwrap_err() as u64);
+            let r = run(async {
+                let mut v = vec![1u64, 2, 3]; let i = 1usize; v[later(1, i).await] += later(1, 5).await; v[0] = later(1, 9).await;
+                let p = Rr { a: later(1, 1u8).await, b: 2, c: later(0, 3u16).await, d: v[1], e: 5 };
+                let mut n = 0; while later(1, n < 4).await { n += 1; if n == 2 { continue; } if n == 3 && later(1, true).await { break; } }
+                let s = 'a: { if later(1, n == 3).await { break 'a 40; } 41 };
+                let m = match later(1, Some(n)).await { Some(x) if later(1, x > 5).await => 1, Some(x) if later(1, x > 2).await => 2, _ => 3 };
+                let l = later(1, false).await && later(1, true).await || later(1, true).await;
+                if m == 7 { return 0; }
+                v.iter().sum::<u64>() + p.a as u64 + p.d * 100 + s * 1000 + m * 100_000 + l as u64 * 1_000_000
+            }); t.p(r.0); t.p(r.1);
+            async fn early(t: &T, k: u64) -> u64 { let a = D(t, 1); if k == 0 { return later(1, 3).await; } let b = D(t, 2); later(1, ()).await; if k == 1 { return 4; } drop(a); 5 }
+            for k in 0..3 { t.p(run(early(t, k)).0); }
+        }
+        joined => |t| {
+            async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) { let (mut a, mut b) = (pin!(a), pin!(b)); let (mut x, mut y) = (None, None); std::future::poll_fn(|cx| { if x.is_none() && let Poll::Ready(v) = a.as_mut().poll(cx) { x = Some(v); } if y.is_none() && let Poll::Ready(v) = b.as_mut().poll(cx) { y = Some(v); } if x.is_some() && y.is_some() { Poll::Ready(()) } else { Poll::Pending } }).await; (x.unwrap(), y.unwrap()) }
+            async fn first<'a>(t: &'a T, n: u32, d: u64) -> D<'a> { let _g = D(t, d + 50); later(n, ()).await; D(t, d) }
+            let ((a, b), n) = run(join(first(t, 3, 1), join(first(t, 1, 2), first(t, 2, 3)))); t.p(n); t.p(a.1 * 100 + b.0.1 * 10 + b.1.1);
+            async fn select<'a>(a: impl Future<Output = D<'a>>, b: impl Future<Output = D<'a>>) -> D<'a> { let (mut a, mut b) = (pin!(a), pin!(b)); std::future::poll_fn(move |cx| match a.as_mut().poll(cx) { Poll::Pending => b.as_mut().poll(cx), r => r }).await }
+            t.p(90); let r = run(select(first(t, 5, 4), first(t, 2, 5))); t.p(r.0.1); t.p(r.1);
+        }
+        traits => |t| {
+            trait Service { async fn call(&self, x: u64) -> u64; fn twice(&self, x: u64) -> impl Future<Output = u64> { async move { self.call(self.call(x).await).await } } }
+            struct Add(u64); impl Service for Add { async fn call(&self, x: u64) -> u64 { later(1, ()).await; x + self.0 } }
+            struct Mul<S>(S, u64); impl<S: Service> Service for Mul<S> { async fn call(&self, x: u64) -> u64 { self.0.call(x).await * self.1 } fn twice(&self, x: u64) -> impl Future<Output = u64> { later(2, x) } }
+            async fn use_it(s: impl Service) -> u64 { s.call(1).await * 1000 + s.twice(2).await }
+            t.p(run(use_it(Add(3))).0); t.p(run(use_it(Mul(Add(4), 5))).0);
+            struct Wait(u32); impl IntoFuture for Wait { type Output = u64; type IntoFuture = Later<u64>; fn into_future(self) -> Later<u64> { later(self.0, 77) } } let r = run(async { Wait(3).await }); t.p(r.0 + r.1);
+        }
+        held => |t| {
+            // Aucune capture à détruire, mais le futur garde une valeur qui l'est.
+            enum Stage<F: Future> { Run(F), Done(F::Output), Gone }
+            async fn f(t: &T) -> u64 { let d = D(t, 1); later(2, ()).await; d.1 }
+            for n in 0..4 { let mut s = Stage::Run(f(t)); for _ in 0..n { if let Stage::Run(f) = &mut s { if let Some(v) = step(unsafe { Pin::new_unchecked(f) }) { s = Stage::Done(v); } } } t.p(match &s { Stage::Run(_) => 10, Stage::Done(v) => 20 + v, Stage::Gone => 30 }); s = Stage::Gone; t.p(40); }
+            let mut o = Some(f(t)); step(unsafe { Pin::new_unchecked(o.as_mut().unwrap()) }); t.p(std::mem::needs_drop::<u8>() as u64); o = None; t.p(41);
+        }
+        closures => |t| {
+            async fn thrice(f: impl AsyncFn(u64) -> u64) -> u64 { f(1).await + f(2).await * 10 + f(3).await * 100 }
+            async fn muts(mut f: impl AsyncFnMut(u64)) { f(1).await; f(2).await; }
+            async fn once(f: impl AsyncFnOnce(u64) -> u64) -> u64 { f(5).await }
+            async fn plain(x: u64) -> u64 { later(1, x + 1).await }
+            let k = 7; let s = String::from("abcd");
+            t.p(run(thrice(async |x| { later(1, ()).await; x * k + s.len() as u64 })).0); t.p(run(thrice(plain)).0); t.p(run(thrice(|x| later(1, x))).0);
+            let mut v = vec![]; run(muts(async |x| { v.push(x); later(1, ()).await; v.push(x * 10); })); t.p(v.iter().fold(0, |h, x| h * 100 + x));
+            let d = D(t, 1); t.p(run(once(async move |x| { let d = d; later(1, ()).await; d.1 + x })).0);
+            let e = D(t, 2); t.p(run(once(async move |x| { later(1, ()).await; e.1 + x })).0);
+            let g = D(t, 3); let p = (D(t, 4), 9); let c = async |x: u64| { later(1, ()).await; g.1 + p.1 + x }; t.p(run(c(1)).0); t.p(run(once(&c)).0); t.p(run(once(c)).0);
+        }
+        many => |t| {
+            async fn work(id: u64, n: u32) -> u64 { let mut s = id; for i in 0..n { s = s.wrapping_mul(31).wrapping_add(later(i % 3, i as u64).await); } s }
+            let mut v: Vec<_> = (0..200).map(|i| Some(Box::pin(work(i, i as u32 % 17 + 40)))).collect(); let (mut h, mut left) = (0u64, v.len());
+            while left > 0 { for f in &mut v { if let Some(x) = f && let Some(r) = step(x.as_mut()) { h = h.wrapping_mul(1_000_003).wrapping_add(r); *f = None; left -= 1; } } } t.p(h);
         }
     }
 }

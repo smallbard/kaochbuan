@@ -207,6 +207,7 @@ pub fn succ(t: &Term<'_>, mut f: impl FnMut(Block)) {
         Term::Goto(b) => f(*b),
         Term::Switch { cases, other, .. } => { cases.iter().for_each(|c| f(c.1)); f(*other); }
         Term::Assert { target, unwind, .. } | Term::Drop { target, unwind, .. } | Term::Call { target, unwind, .. } => { f(*target); if let Some(u) = unwind { f(*u); } }
+        Term::Yield { target, drop } => { f(*target); f(*drop); }
         Term::Return | Term::Resume | Term::Unreachable | Term::Raise(_) => {}
     }
 }

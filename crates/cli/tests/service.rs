@@ -161,3 +161,57 @@ fn sessions_reload_on_their_own() {
     drop(b_child);
     assert_eq!(r.bases(), 1);
 }
+
+const FUTURS: &str = r#"
+use std::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+mod aide;
+pub struct Cede(bool);
+impl Future for Cede { type Output = (); fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> { if self.0 { Poll::Ready(()) } else { self.0 = true; Poll::Pending } } }
+pub fn cede() -> Cede { Cede(false) }
+async fn dehors() -> String { let garde = [1u64; 4]; let t = aide::dedans().await; format!("{t} {}", garde.iter().sum::<u64>()) }
+// Une fonction en cours garde les futurs qu'elle connaît : `main` ne doit pas en créer.
+fn tour() {
+    let mut f = pin!(dehors());
+    let t = loop { if let Poll::Ready(t) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) { break t; } };
+    println!("{t}");
+}
+fn main() {
+    let boucle = std::env::args().nth(1).is_some_and(|a| a == "boucle");
+    loop {
+        tour();
+        if !boucle { return; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+/// Un futur contient ceux qu'il attend : sa disposition suit un corps modifié ailleurs, dans la base comme dans une session.
+#[test]
+fn futures_follow_their_worktree() {
+    let r = Repo::new("futurs");
+    let inner = |n: usize, t: &str| format!("pub async fn dedans() -> String {{ let t = [7u64; {n}]; crate::cede().await; format!(\"{t} {{}}\", t.iter().sum::<u64>()) }}\n");
+    std::fs::write(r.tree("a/src/main.rs"), FUTURS).unwrap();
+    std::fs::write(r.tree("a/src/aide.rs"), inner(1, "A")).unwrap();
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=essai", "-c", "user.email=essai@example.invalid", "commit", "-q", "-m", "futurs"]);
+    for t in ["b", "d"] { r.git(&["worktree", "add", "-q", "--detach", &format!("../{t}")]); }
+    std::fs::write(r.tree("b/src/aide.rs"), inner(50, "B")).unwrap();
+    // Ici, le graphe change aussi.
+    std::fs::write(r.tree("d/Cargo.toml"), std::fs::read_to_string(r.tree("a/Cargo.toml")).unwrap() + "[features]\ndefault = [\"x\"]\nx = []\n").unwrap();
+    std::fs::write(r.tree("d/src/aide.rs"), inner(30, "D")).unwrap();
+    let run = |t: &str, want: &str| {
+        let o = r.command(&["run", "--quiet", "--service", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    for _ in 0..2 { run("a", "A 7 4\n"); run("b", "B 350 4\n"); run("d", "D 210 4\n"); }
+    for t in ["a", "b", "d"] {
+        let (_c, l) = r.watch(t);
+        expect(&l, match t { "a" => "A 7 4", "b" => "B 350 4", _ => "D 210 4" });
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(r.tree(t).join("src/aide.rs"), inner(100, "neuf")).unwrap();
+        expect(&l, "neuf 700 4");
+        std::fs::write(r.tree(t).join("src/aide.rs"), inner(2, "fin")).unwrap();
+        expect(&l, "fin 14 4");
+    }
+    run("a", "fin 14 4\n");
+    assert_eq!(r.bases(), 1);
+}

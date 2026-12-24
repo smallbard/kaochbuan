@@ -5,6 +5,7 @@
 //! et `interp` l'exécute. `opt` et `fast` accélèrent les fonctions chaudes.
 pub mod bridge;
 mod code;
+mod coroutine;
 mod elaborate;
 mod fast;
 mod ffi;
@@ -19,6 +20,7 @@ mod layout;
 mod libs;
 mod lower;
 mod macros;
+pub mod memory;
 mod opt;
 pub mod project;
 pub mod reload;

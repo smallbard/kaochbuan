@@ -8,7 +8,7 @@ use std::cmp;
 
 use hir_def::{AdtId, StructId, VariantId, attrs::AttrFlags, signatures::{StructFlags, StructSignature}};
 use hir_ty::{layout::{Layout, RustcFieldIdx, RustcEnumVariantIdx}, next_solver::{GenericArgs, Ty, TyKind, infer::DbInternerInferExt, TypingMode}};
-use rustc_abi::{Integer, LayoutCalculator, ReprOptions, StructKind, TargetDataLayout};
+use rustc_abi::{AbiAlign, Align, FieldsShape, Integer, LayoutCalculator, ReprOptions, Size, StructKind, TargetDataLayout};
 use rustc_index::IndexVec;
 use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
 
@@ -33,8 +33,38 @@ impl<'db> Cx<'db> {
             TyKind::Array(e, n) => calc.array_like::<_, _, ()>(self.layout(e)?, Some(self.len(n)?)).map_err(|e| err(&e))?,
             TyKind::Slice(e) => calc.array_like::<_, _, ()>(self.layout(e)?, None).map_err(|e| err(&e))?,
             TyKind::Closure(_, a) => self.layout(self.norm(a.as_closure().tupled_upvars_ty()))?.clone(),
+            TyKind::CoroutineClosure(_, a) => self.layout(self.norm(a.as_coroutine_closure().tupled_upvars_ty()))?.clone(),
+            TyKind::Coroutine(..) => self.future_layout(t)?,
             _ => self.delegate(t)?,
         })
+    }
+    /// Place chaque champ au premier endroit libre : deux champs qui ne servent jamais en même temps peuvent se
+    /// recouvrir. Les plus grands d'abord, ce sont les futurs attendus l'un après l'autre.
+    fn future_layout(&self, t: Ty<'db>) -> Res<Layout> {
+        let Some((id, by_move, _)) = crate::coroutine::of(t) else { bail!("futur attendu") };
+        let c = self.coroutine(id, by_move)?;
+        let fields = self.future(t)?;
+        let parts = fields.iter().map(|t| { let l = self.layout(*t)?; Ok((l.size.bytes(), l.align.bytes())) }).collect::<Res<Vec<_>>>()?;
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by_key(|i| (*i != crate::coroutine::STATE as usize, cmp::Reverse(parts[*i]), *i));
+        let mut at = vec![0u64; parts.len()];
+        for (n, &i) in order.iter().enumerate() {
+            let (size, align) = parts[i];
+            if size == 0 { continue; }
+            let mut taken: Vec<(u64, u64)> = order[..n].iter().filter(|j| parts[**j].0 != 0 && (**j == crate::coroutine::STATE as usize || c.clash(i, **j))).map(|j| (at[*j], at[*j] + parts[*j].0)).collect();
+            taken.sort();
+            for (a, b) in taken { if at[i] + size > a { at[i] = cmp::max(at[i], b).next_multiple_of(align); } }
+        }
+        // Une structure vide donne la forme générale ; tout ce qui dépend des champs est remplacé.
+        let mut l = self.layout(self.unit())?.clone();
+        let align = Align::from_bytes(parts.iter().map(|p| p.1).max().unwrap_or(1)).map_err(|e| format!("{e:?}"))?;
+        let size = at.iter().zip(&parts).map(|(a, p)| a + p.0).max().unwrap_or(0);
+        order.sort_by_key(|i| (at[*i], *i));
+        l.fields = FieldsShape::Arbitrary { offsets: at.iter().map(|o| Size::from_bytes(*o)).collect(), in_memory_order: order.into_iter().map(RustcFieldIdx::new).collect() };
+        l.size = Size::from_bytes(size).align_to(align);
+        l.align = AbiAlign::new(align);
+        l.unadjusted_abi_align = align;
+        Ok(l)
     }
     fn delegate(&self, t: Ty<'db>) -> Res<Layout> {
         self.db.layout_of_ty(t.store(), self.env.store()).map(|l| (*l).clone()).map_err(|e| format!("layout de {t:?} : {e:?}"))

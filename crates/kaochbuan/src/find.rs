@@ -48,6 +48,11 @@ fn value(v: &[String], attr: &str) -> Option<String> {
     v.iter().find_map(|a| { let (n, v) = a.split_once('=')?; (n.trim() == attr).then(|| v.trim().trim_matches('"').to_owned()) })
 }
 pub fn is_track_caller(db: &dyn HirDatabase, f: FunctionId) -> bool { has(&attrs(db, f.krate(db), &f.lookup(db).source(db).value), "track_caller") }
+/// Fonction constante de `std` dont `&f(…)` désigne une statique, comme `RawWakerVTable::new`.
+pub fn is_promotable(db: &dyn HirDatabase, f: FunctionId) -> bool {
+    let k = f.krate(db);
+    k.data(db).origin.is_lang() && has(&attrs(db, k, &f.lookup(db).source(db).value), "rustc_promotable")
+}
 /// Nom du symbole d'une fonction externe.
 pub fn symbol(db: &dyn HirDatabase, f: FunctionId, plain: &str) -> String { link_name(db, f.module(db), f.lookup(db).source(db)).unwrap_or_else(|| plain.to_owned()) }
 /// Valeur de `#[link_name = …]`, qui peut être calculée par des macros du programme.

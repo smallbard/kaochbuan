@@ -15,6 +15,7 @@ chaud à chaque enregistrement. Sur ripgrep, un corps de fonction modifié est a
 Avec `--service`, `run` et `watch` passent par un service commun, qui garde les projets en mémoire et les partage entre
 leurs worktrees ([ADR 0002](docs/adr/0002-service-central-et-sessions-par-fork.md)). Il démarre tout seul.
 
+`run` et `watch` rendent au système la mémoire du chargement quelques secondes après le lancement.
 `watch` recharge les fonctions modifiées pendant que le programme tourne, ou relance `main` s'il est terminé.
 Le code C compilé par les `build.rs` des dépendances est chargé à la demande (il faut une commande `cc`).
 
@@ -22,6 +23,7 @@ Le code C compilé par les `build.rs` des dépendances est chargé à la demande
 |---|---|
 | `--no-check` | Ne lance pas `cargo check` en arrière-plan : le code que rustc refuserait n'est plus signalé |
 | `--natif a,b` | Exécute en code optimisé les fonctions chaudes de ces dépendances ; `a!` accepte aussi celles qui ont un état global |
+| `--eco` | Limite la mémoire pendant le lancement, qui devient plus long |
 | `--quiet` | Masque les messages de chargement |
 
 - [`docs/adr/`](docs/adr/) : décisions d'architecture
