@@ -312,7 +312,7 @@ impl<'db> Machine<'db> {
     /// # Safety
     /// Comme `reload`.
     pub unsafe fn tidy(&self, db: *mut RootDatabase) -> bool {
-        let done = self.alone(|| unsafe { salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW); self.cx.refresh(); }).is_some();
+        let done = self.alone(|| unsafe { salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW); self.version.set(self.version.get() + 1); self.cx.refresh(); }).is_some();
         // Les arbres syntaxiques sont détruits par un autre thread.
         if done { std::thread::sleep(std::time::Duration::from_millis(100)); unsafe { libc::malloc_trim(0); } }
         done

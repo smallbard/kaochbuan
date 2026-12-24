@@ -50,7 +50,7 @@ pub struct Machine<'db> {
     /// Le programme peut être rechargé : son code n'est pas intégré chez les appelants, et une erreur de
     /// traduction devient une panique au lieu d'arrêter la machine.
     pub live: bool,
-    /// Nombre de rechargements.
+    /// Nombre de rechargements et de ménages : chaque thread vide alors son cache du solveur.
     pub version: Cell<u32>,
     /// État initial des statiques, pour relancer `main`.
     initial: RefCell<Vec<(*mut u8, Box<[u8]>)>>,
@@ -80,6 +80,10 @@ pub struct Machine<'db> {
     /// Positions données aux appels `#[track_caller]`, remplies à la première lecture.
     pub locations: RefCell<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
     pub tracked: RefCell<HashMap<FunctionId, bool>>,
+    /// Fonctions traduites à leur premier appel.
+    pub translated: std::sync::atomic::AtomicUsize,
+    /// Voir `memory`.
+    pub economy: Option<crate::memory::Economy>,
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub enum Key<'db> { Item(hir_ty::InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(hir_ty::InferBodyId<'db>, hir_def::hir::ExprId, bool) }
@@ -90,7 +94,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default() })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
     }
     /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
@@ -121,6 +125,7 @@ impl<'db> Machine<'db> {
     }
     /// Exécute un `main` comme le ferait un binaire, par `std::rt::lang_start`. Renvoie le code de sortie.
     pub fn main(&self, f: FunctionId, args: &[std::ffi::CString]) -> Result<i32, Fault> {
+        crate::sync::guard_fork(&self.world);
         self.inside(|| {
             let (start, main) = self.locked(|| {
                 let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]).ok_or_else(|| "lang_start introuvable".to_owned())?;
@@ -204,7 +209,7 @@ impl<'db> Machine<'db> {
     }
     /// Premier appel : dans un programme rechargeable, une fonction qui ne se traduit pas panique.
     #[cold]
-    fn first(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> { self.locked(|| self.first_alone(e)) }
+    fn first(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> { self.relieve(self.thread()); self.locked(|| self.first_alone(e)) }
     fn first_alone(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         match self.code(e) {
             Err(m) if self.live => {

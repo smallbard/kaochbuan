@@ -18,6 +18,7 @@ mod jit;
 mod layout;
 mod libs;
 mod lower;
+pub mod memory;
 mod opt;
 pub mod project;
 pub mod reload;

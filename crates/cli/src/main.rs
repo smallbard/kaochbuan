@@ -9,19 +9,20 @@ use hir_def::DefWithBodyId;
 use ide_db::RootDatabase;
 use kaochbuan::{Fault, Machine, included, project::{Front, load}, reload::{Edit, Report, syntax_error}};
 
-pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, natives: Vec<String> }
+pub struct Options { project: PathBuf, bin: Option<String>, args: Vec<String>, quiet: bool, watch: bool, check: bool, eco: bool, natives: Vec<String> }
 
 fn options() -> anyhow::Result<Options> {
-    let usage = "usage : kaochbuan run|watch [--bin <nom>] [--quiet] [--no-check] [--natif <dépendances>] [<projet>] [-- <arguments>]";
+    let usage = "usage : kaochbuan run|watch [--bin <nom>] [--quiet] [--no-check] [--eco] [--natif <dépendances>] [<projet>] [-- <arguments>]";
     let mut a = std::env::args().skip(1);
     let watch = match a.next().as_deref() { Some("run") => false, Some("watch") => true, _ => bail!(usage) };
-    let mut o = Options { project: ".".into(), bin: None, args: vec![], quiet: false, watch, check: true, natives: vec![] };
+    let mut o = Options { project: ".".into(), bin: None, args: vec![], quiet: false, watch, check: true, eco: false, natives: vec![] };
     while let Some(x) = a.next() {
         match x.as_str() {
             "--" => { o.args = a.collect(); break; }
             "--bin" => o.bin = Some(a.next().context(usage)?),
             "--natif" => o.natives = a.next().context(usage)?.split(',').map(str::to_owned).collect(),
             "--no-check" => o.check = false,
+            "--eco" => o.eco = true,
             "--quiet" => o.quiet = true,
             x if x.starts_with('-') => bail!("option inconnue : {x}\n{usage}"),
             x => o.project = x.into(),
@@ -67,7 +68,8 @@ fn main() -> anyhow::Result<()> {
 
 fn run(o: Options) -> anyhow::Result<i32> {
     let t = Instant::now();
-    let Front { db, vfs, .. } = load(&o.project)?;
+    let Front { mut db, vfs, .. } = load(&o.project)?;
+    if o.eco { kaochbuan::memory::resolve(&mut db, o.bin.as_deref()); }
     if !o.quiet { eprintln!("[kaochbuan] projet chargé en {:.1?}", t.elapsed()); }
     // La base vit autant que le processus, et ne change que par `Machine::reload`.
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));
@@ -76,7 +78,12 @@ fn run(o: Options) -> anyhow::Result<i32> {
     let args = std::iter::once(name).chain(o.args.iter().cloned()).map(CString::new).collect::<Result<Vec<_>, _>>()?;
     let bin = args[0].to_str()?.to_owned();
     let vm = Machine::new(shared, krate.into()).with_libs(&o.project).with_natives(&o.project, &bin, &o.natives).map_err(anyhow::Error::msg)?;
+    let vm = if o.eco { unsafe { vm.with_economy(db) } } else { vm };
     if !o.watch {
+        // La fin du programme n'attend pas le ménage : la machine reste valable jusqu'au bout.
+        let vm: &'static Machine<'static> = Box::leak(vm);
+        let shared = Shared(vm, db);
+        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn(move || { let s = shared; unsafe { s.vm().keep_tidy(s.1) } })?;
         return match vm.main(main, &args) { Ok(code) => Ok(code), Err(e) => bail!("{e:?}") };
     }
     watch(&o, db, vfs, vm.live(), main, &args)
@@ -162,11 +169,7 @@ fn watch(o: &Options, db: *mut RootDatabase, mut vfs: vfs::Vfs, vm: Box<Machine<
             state.1.notify_all();
         } })?;
         // Une fois le programme lancé, le chargement laisse beaucoup de mémoire inutile : un tiers sur ripgrep.
-        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || {
-            std::thread::sleep(Duration::from_secs(5));
-            // Le second passage prend ce que le premier a rendu inutile.
-            for _ in 0..2 { while !unsafe { vm.vm().tidy(vm.1) } { std::thread::sleep(Duration::from_millis(100)); } }
-        })?;
+        std::thread::Builder::new().name("ménage".into()).stack_size(1 << 30).spawn_scoped(s, move || unsafe { vm.vm().keep_tidy(vm.1) })?;
         // Chaque exécution a son thread : ses `thread_local!` repartent de zéro.
         for turn in 0.. {
             let start = Instant::now();
