@@ -211,6 +211,22 @@ pub(super) fn lower_path(
             None => break,
         };
     }
+    // kaochbuan : dans une macro 2.0 (`macro m {}`), un élément se cherche là où la macro est définie.
+    if kind == PathKind::Plain
+        && type_anchor.is_none()
+        && let Some(first) = segments.last()
+        && let Some(token) = path.segment().and_then(|it| it.name_ref())
+        && let Some((krate, modules)) = macro_definition_module(
+            collector,
+            token.syntax().text_range(),
+            first,
+            segments.len() == 1,
+        )
+    {
+        kind = PathKind::DollarCrate(krate);
+        segments.extend(modules);
+    }
+
     segments.reverse();
     if !generic_args.is_empty() || type_anchor.is_some() {
         generic_args.resize(segments.len(), None);
@@ -335,4 +351,43 @@ pub fn hir_segment_to_ast_segment(path: &ast::Path, segment_idx: u32) -> Option<
             })
             .nth(segment_idx as usize)
     }
+}
+
+/// kaochbuan : si ce nom vient du texte d'une macro 2.0, et désigne un élément visible là où elle est définie, la crate
+/// de ce module et son chemin, du plus profond à la racine, suivi de `FROM_MACRO`.
+fn macro_definition_module(
+    collector: &ExprCollector<'_>,
+    range: syntax::TextRange,
+    name: &Name,
+    alone: bool,
+) -> Option<(base_db::Crate, Vec<Name>)> {
+    // Un nom seul en minuscules peut être une variable de la macro : on ne le sait pas encore.
+    if alone && !name.as_str().starts_with(|c: char| c.is_uppercase()) {
+        return None;
+    }
+    let db = collector.db;
+    let ctx = collector.expander.ctx_for_range(range);
+    if ctx.is_root() || ctx.outer_transparency(db) != hir_expand::hygiene::Transparency::Opaque {
+        return None;
+    }
+    let def = hir_expand::MacroCallId::from(ctx.outer_expn(db)?).loc(db).def;
+    let hir_expand::MacroDefKind::Declarative(id, _) = def.kind else { return None };
+    let map = crate::nameres::crate_def_map(db, def.krate);
+    let (mut module, data) = map.modules().find(|(_, data)| {
+        data.definition_source_file_id() == id.file_id
+            && data.scope.macros().any(|(_, it)| {
+                matches!(it.def, crate::MacroId::Macro2Id(it) if it.loc(db).id.erase() == id.erase())
+            })
+    })?;
+    let found = data.scope.get(name);
+    if found.types.is_none() && found.values.is_none() {
+        return None;
+    }
+    let mut names = vec![];
+    while let Some(parent) = map[module].parent {
+        names.push(module.name(db)?);
+        module = parent;
+    }
+    names.push(Name::new_symbol_root(intern::Symbol::intern(crate::nameres::FROM_MACRO)));
+    Some((def.krate, names))
 }

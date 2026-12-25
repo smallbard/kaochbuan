@@ -455,7 +455,12 @@ impl DefMap {
         shadow: BuiltinShadowMode,
         original_module: ModuleId,
     ) -> ResolvePathResult {
+        // kaochbuan : voir `FROM_MACRO`.
+        let from_macro = path.segments().first().is_some_and(|it| it.as_str() == super::FROM_MACRO);
         while let Some((i, segment)) = segments.next() {
+            if from_macro && i == 0 {
+                continue;
+            }
             let curr = match curr_per_ns.take_types_full() {
                 Some(r) => r,
                 None => {
@@ -475,7 +480,10 @@ impl DefMap {
                         // FIXME: Inefficient
                         let path = ModPath::from_segments(
                             PathKind::SELF,
-                            path.segments()[i..].iter().cloned(),
+                            path.segments()[..usize::from(from_macro)]
+                                .iter()
+                                .chain(&path.segments()[i..])
+                                .cloned(),
                         );
                         tracing::debug!("resolving {:?} in other crate", path);
                         let defp_map = module.def_map(db);
@@ -495,7 +503,7 @@ impl DefMap {
                         return ResolvePathResult::new(
                             resolution.resolved_def,
                             ReachedFixedPoint::Yes,
-                            resolution.segment_index.map(|s| s + i),
+                            resolution.segment_index.map(|s| s + i - usize::from(from_macro)),
                             ResolvePathResultPrefixInfo {
                                 differing_crate: true,
                                 enum_variant: resolution.prefix_info.enum_variant,
@@ -608,6 +616,9 @@ impl DefMap {
                 }
             };
 
+            if from_macro {
+                continue;
+            }
             curr_per_ns = curr_per_ns
                 .filter_visibility(|vis| vis.is_visible_from_def_map(db, self, original_module));
         }

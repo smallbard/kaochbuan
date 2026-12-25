@@ -318,6 +318,21 @@ cases! {
         assoc_consts => |t| { trait Z { const N: usize; const M: usize = Self::N * 2; fn arr() -> [u8; 4] { [Self::M as u8; 4] } } impl Z for u8 { const N: usize = 3; } impl Z for u16 { const N: usize = 4; const M: usize = 1; } fn s<X: Z>() -> u64 { X::arr().iter().map(|x| *x as u64).sum() } t.p(s::<u8>()); t.p(s::<u16>()); t.p(<u8 as Z>::M as u64); }
     }
     // Sondes minimales : une seule construction par cas, sans `for` quand ce n'est pas le sujet.
+    system {
+        command => |t| {
+            use std::{io::{Read, Write}, process::{Command, Stdio}};
+            t.p(Command::new("sh").args(["-c", "exit 3"]).status().unwrap().code().unwrap() as u64);
+            let o = Command::new("sh").args(["-c", "echo $A; pwd; echo err >&2"]).env("A", "bonjour").current_dir("/usr").output().unwrap();
+            t.p(o.status.success() as u64); t.p(fnv(&o.stdout)); t.p(fnv(&o.stderr));
+            let mut c = Command::new("tr").args(["a-z", "A-Z"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(b"abc").unwrap();
+            let mut s = String::new(); c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
+            t.p(fnv(s.as_bytes())); t.p(c.wait().unwrap().success() as u64);
+            t.p((Command::new("/n/existe/pas").spawn().unwrap_err().kind() == std::io::ErrorKind::NotFound) as u64);
+        }
+        split_paths => |t| { for p in std::env::split_paths("/a:/b/c::d") { t.p(fnv(p.as_os_str().as_encoded_bytes())); } }
+        backtrace => |t| { let b = std::backtrace::Backtrace::disabled(); t.p((b.status() == std::backtrace::BacktraceStatus::Disabled) as u64); let _ = std::backtrace::Backtrace::force_capture(); t.p(1); }
+    }
     probes {
         for_array_2 => |t| { for x in [11u64, 12] { t.p(x); } }
         for_array_4 => |t| { for x in [11u64, 12, 13, 14] { t.p(x); } }

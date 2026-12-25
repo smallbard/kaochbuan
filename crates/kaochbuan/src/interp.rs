@@ -418,6 +418,14 @@ impl<'db> Machine<'db> {
     pub fn extern_fn(&self, f: FunctionId) -> Res<usize> {
         let db = self.cx.db;
         let name = crate::find::symbol(db, f, FunctionSignature::of(db, f).name.as_str());
+        // `std` est lue avec `cfg(miri)` et demande sa pile à Miri : sans trame, elle la dit « non prise en charge ».
+        extern "C" fn no_frames(_: u64) -> usize { 0 }
+        extern "C" fn no_frame(_: u64, _: *mut *mut ()) {}
+        match name.as_str() {
+            "miri_backtrace_size" => return Ok(no_frames as *const () as usize),
+            "miri_get_backtrace" => return Ok(no_frame as *const () as usize),
+            _ => {}
+        }
         self.libs.find(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("fonction native {name} introuvable"))
     }
     /// Statique d'un bloc `extern`.

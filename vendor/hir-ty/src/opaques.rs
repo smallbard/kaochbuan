@@ -4,7 +4,12 @@ use hir_def::{
     AssocItemId, AssocItemLoc, DefWithBodyId, FunctionId, HasModule, ItemContainerId, TypeAliasId,
     signatures::ImplSignature,
 };
-use hir_expand::name::Name;
+use hir_def::{
+    ModuleDefId, expr_store::{Body, path::Path}, resolver::{HasResolver, TypeNs}, src::HasSource, unstable_features::UnstableFeatures,
+};
+use hir_expand::{HirFileId, MacroCallKind, mod_path::{ModPath, PathKind}, name::Name};
+use intern::Symbol;
+use syntax::{AstNode, ast::HasAttrs};
 use la_arena::ArenaMap;
 use rustc_type_ir::inherent::Ty as _;
 use syntax::ast;
@@ -33,6 +38,18 @@ pub(crate) fn opaque_types_defined_by<'db>(
             |opaque_idx| ImplTraitId::ReturnTypeImplTrait(func, opaque_idx),
             result,
         );
+    }
+
+    // kaochbuan : `#[define_opaque]`.
+    if let Some(func) = def_id.as_function() {
+        for &alias in defined_opaques(db, func) {
+            extend_with_opaques(
+                db,
+                SelfAndAssocBounds::type_alias_impl_traits(db, alias),
+                |opaque_idx| ImplTraitId::TypeAliasImplTrait(alias, opaque_idx),
+                result,
+            );
+        }
     }
 
     let extend_with_taits = |type_alias| {
@@ -76,8 +93,6 @@ pub(crate) fn opaque_types_defined_by<'db>(
         | InferBodyId::DefWithBodyId(DefWithBodyId::VariantId(_))
         | InferBodyId::AnonConstId(_) => {}
     }
-
-    // FIXME: Collect opaques from `#[define_opaque]`.
 
     fn extend_with_opaques<'db>(
         db: &'db dyn HirDatabase,
@@ -210,6 +225,105 @@ fn tait_defining_bodies(
         _ => {}
     }
 
-    // FIXME: Support general TAITs, or decisively decide not to.
-    Vec::new()
+    general_tait_definers(db, loc)
+}
+
+/// kaochbuan : alias nommés par le `#[define_opaque(…)]` de cette fonction.
+#[salsa::tracked(returns(ref))]
+fn defined_opaques(db: &dyn HirDatabase, func: FunctionId) -> Box<[TypeAliasId]> {
+    let loc = func.loc(db);
+    if !UnstableFeatures::query(db, loc.module(db).krate(db)).is_enabled(&Symbol::intern("type_alias_impl_trait"))
+        || !mentions_define_opaque(db, loc.id.file_id)
+    {
+        return Box::default();
+    }
+    let resolver = func.resolver(db);
+    let mut result = Vec::new();
+    // `define_opaque` est une macro d'attribut : la fonction est dans ce qu'elle produit, l'attribut dans son appel.
+    let mut attrs: Vec<ast::Attr> = loc.source(db).value.attrs().collect();
+    let mut file = loc.id.file_id;
+    while let Some(call) = file.macro_file()
+        && let MacroCallKind::Attr { ast_id, .. } = &call.loc(db).kind
+    {
+        attrs.extend(ast_id.to_node(db).attrs());
+        file = ast_id.file_id;
+    }
+    for attr in attrs {
+        let Some(ast::Meta::TokenTreeMeta(meta)) = attr.meta() else { continue };
+        if meta.path().is_none_or(|it| it.syntax().text() != "define_opaque") {
+            continue;
+        }
+        let Some(args) = meta.token_tree() else { continue };
+        let args = args.syntax().text().to_string();
+        for path in args.trim_matches(['(', ')']).split(',').map(str::trim).filter(|it| !it.is_empty()) {
+            let mut segments: Vec<_> = path.split("::").map(|it| it.trim().to_owned()).collect();
+            let kind = match &*segments[0] {
+                "crate" => PathKind::Crate,
+                "self" => PathKind::SELF,
+                "super" => PathKind::Super(1),
+                _ => PathKind::Plain,
+            };
+            if kind != PathKind::Plain {
+                segments.remove(0);
+            }
+            let path = ModPath::from_segments(
+                kind,
+                segments.iter().map(|it| Name::new_symbol_root(Symbol::intern(it))),
+            );
+            let path = Path::from_known_path_with_no_generic(path);
+            if let Some(TypeNs::TypeAliasId(alias)) = resolver.resolve_path_in_type_ns_fully(db, &path) {
+                result.push(alias);
+            }
+        }
+    }
+    result.into_boxed_slice()
+}
+
+/// Évite de lire les attributs de toutes les fonctions.
+fn mentions_define_opaque(db: &dyn HirDatabase, file: HirFileId) -> bool {
+    db.file_text(file.original_file(db).file_id(db)).text(db).contains("define_opaque")
+}
+
+/// Fonctions du même fichier, ou définies dans leurs corps, qui donnent son type à cet alias.
+fn general_tait_definers(db: &dyn HirDatabase, loc: &AssocItemLoc<ast::TypeAlias>) -> Vec<DefWithBodyId> {
+    let alias = loc.id;
+    let file = alias.file_id.original_file(db);
+    if !mentions_define_opaque(db, alias.file_id) {
+        return Vec::new();
+    }
+    let mut todo: Vec<FunctionId> = Vec::new();
+    let collect = |scope: &hir_def::item_scope::ItemScope, todo: &mut Vec<FunctionId>| {
+        todo.extend(scope.declarations().filter_map(|it| match it {
+            ModuleDefId::FunctionId(it) => Some(it),
+            _ => None,
+        }));
+        for it in scope.impls() {
+            todo.extend(it.impl_items(db).items.iter().filter_map(|&(_, it)| match it {
+                AssocItemId::FunctionId(it) => Some(it),
+                _ => None,
+            }));
+        }
+    };
+    for (_, module) in loc.module(db).def_map(db).modules() {
+        if module.definition_source_file_id().original_file(db) == file {
+            collect(&module.scope, &mut todo);
+        }
+    }
+    let mut result = Vec::new();
+    while let Some(func) = todo.pop() {
+        let func_loc = func.loc(db);
+        let defines = !defined_opaques(db, func).is_empty();
+        if func_loc.id.file_id.original_file(db) != file
+            || !defines && !func_loc.source(db).value.syntax().text().to_string().contains("define_opaque")
+        {
+            continue;
+        }
+        if defined_opaques(db, func).iter().any(|it| it.loc(db).id == alias) {
+            result.push(func.into());
+        }
+        for (_, map) in Body::of(db, func.into()).blocks(db) {
+            map.modules().for_each(|(_, module)| collect(&module.scope, &mut todo));
+        }
+    }
+    result
 }

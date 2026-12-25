@@ -161,6 +161,10 @@ impl LocalDefMap {
     }
 }
 
+/// kaochbuan : premier segment d'un chemin écrit par une macro 2.0. La suite part de la racine de la crate, sans
+/// contrôle de visibilité : la macro voit ce que voit le module qui la définit.
+pub(crate) const FROM_MACRO: &str = "<macro>";
+
 /// Contains the results of (early) name resolution.
 ///
 /// A `DefMap` stores the module tree and the definitions that are in scope in every module after
