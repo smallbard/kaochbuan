@@ -104,7 +104,11 @@ fn worktrees_share_one_base() {
     std::fs::write(r.tree("d/sous/src/lib.rs"), "pub fn texte() -> &'static str { concat!(\"D\", env!(\"CARGO_PKG_NAME\")) }\n").unwrap();
     std::fs::write(r.tree("d/Cargo.toml"), std::fs::read_to_string(r.tree("a/Cargo.toml")).unwrap() + "[dependencies]\nsous = { path = \"sous\" }\n").unwrap();
     std::fs::write(r.tree("d/Cargo.lock"), "version = 4\n\n[[package]]\nname = \"essai\"\nversion = \"0.1.0\"\ndependencies = [\n \"sous\",\n]\n\n[[package]]\nname = \"sous\"\nversion = \"0.1.0\"\n").unwrap();
-    std::fs::write(r.tree("d/src/aide.rs"), AIDE.replace("\"A\"", "sous::texte()")).unwrap();
+    std::fs::write(r.tree("d/src/aide.rs"), AIDE.replace("\"A\"", "{ assert_eq!((genere::G, AUTRE), (5, 6)); sous::texte() }") + "include!(concat!(env!(\"OUT_DIR\"), \"/genere.rs\"));\ninclude!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/autre.rs\"));\n").unwrap();
+    // Un script de construction écrit le vrai chemin de ce worktree.
+    std::fs::write(r.tree("d/build.rs"), "fn main() { let d = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap(); std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/genere.rs\", format!(\"#[path = \\\"{d}/src/genere.rs\\\"] mod genere;\")).unwrap(); }\n").unwrap();
+    std::fs::write(r.tree("d/src/genere.rs"), "pub const G: u32 = 5;\n").unwrap();
+    std::fs::write(r.tree("d/src/autre.rs"), "const AUTRE: u32 = 6;\n").unwrap();
     for _ in 0..2 { r.check("b", "B", "note A"); r.check("c", "C", "note C"); r.check("d", "Dsous", "note A"); r.check("a", "A", "note A"); }
     assert_eq!(r.bases(), 1);
     // La base suit son propre worktree, y compris ce qu'elle avait inclus et le manifeste.

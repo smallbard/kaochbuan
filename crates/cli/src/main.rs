@@ -91,7 +91,7 @@ fn argv(name: String, o: &Options) -> anyhow::Result<Vec<CString>> { Ok(std::ite
 fn run(o: Options) -> anyhow::Result<i32> {
     let t = Instant::now();
     let Front { mut db, vfs, .. } = load(&o.project)?;
-    if o.eco { kaochbuan::memory::resolve(&mut db, o.bin.as_deref()); }
+    if o.eco { kaochbuan::memory::resolve(&mut db, o.bin.as_deref()); } else { kaochbuan::names::resolve(&db, o.bin.as_deref()); }
     if !o.quiet { eprintln!("[kaochbuan] projet chargé en {:.1?}", t.elapsed()); }
     // La base vit autant que le processus, et ne change que par `Machine::reload`.
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));

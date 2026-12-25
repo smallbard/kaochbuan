@@ -15,17 +15,10 @@ fn resident() -> usize { std::fs::read_to_string("/proc/self/statm").ok().and_th
 /// Résout les noms du binaire crate par crate, avec un ménage de temps en temps : d'un seul coup, c'est le premier pic
 /// de mémoire du lancement.
 pub fn resolve(db: &mut RootDatabase, bin: Option<&str>) {
-    let all: Vec<_> = base_db::all_crates(db).to_vec();
-    let mut used = std::collections::HashSet::new();
-    for k in &all {
-        if !k.data(db).origin.is_local() { continue; }
-        let Some(name) = k.extra_data(db).display_name.as_ref().map(|n| n.canonical_name().as_str().replace('-', "_")) else { continue };
-        // Les autres crates ne serviront pas : les résoudre doublerait le travail.
-        if bin.map_or(!name.starts_with("build_script"), |b| b.replace('-', "_") == name) { used.extend(k.transitive_deps(db)); }
-    }
+    let used = crate::names::used(db, bin);
     let mut last = resident();
     // Les dépendances viennent avant les crates qui les utilisent.
-    for k in all.into_iter().filter(|k| used.contains(k)) {
+    for k in used {
         hir_ty::attach_db(db, || { hir_def::nameres::crate_def_map(db, k); });
         if resident() < last + STEP { continue; }
         forget(db);

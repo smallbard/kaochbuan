@@ -763,7 +763,7 @@ fn relative_file(
 ) -> Result<EditionedFileId, ExpandError> {
     let lookup = call_id.loc(db);
     let call_site = lookup.kind.file_id().original_file_respecting_includes(db).file_id(db);
-    let path = AnchoredPath { anchor: call_site, path: path_str };
+    let path = AnchoredPath { anchor: call_site, path: &crate::written(path_str) };
     let res: FileId = db
         .resolve_path(path)
         .ok_or_else(|| ExpandError::other(err_span, format!("failed to load file `{path_str}`")))?;

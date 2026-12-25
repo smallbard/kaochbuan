@@ -88,8 +88,7 @@ Mémoire privée d'une session après une exécution, mesurée le 2026-12-24. La
 | projet-backend (`projet-backend --help`), mémoire | 1 720 Mo | 1 712 Mo | 88 à 238 Mo | 235 Mo | 1 150 à 1 190 Mo |
 | projet-backend, prêt puis exécuté | 17 s | | moins de 1 s | 6 s | 8 à 10 s |
 
-Le binaire principal, `projet-backend --help`, s'exécute depuis que la VM accepte `async` (ADR 0003) : 58 s sans service et au
-premier lancement avec service, 1 s ensuite. La base occupe alors 2,8 Go, et une session du même worktree 162 Mo.
+Le binaire principal, `projet-backend --help`, s'exécute depuis que la VM accepte `async` (ADR 0003). Ses mesures sont plus bas.
 
 Les cinq worktrees réels d'projet-backend, mesurés avec `projet-backend`, occupent 5,7 Go au lieu d'environ 8,6 Go. Cette seconde
 valeur est estimée à partir d'un seul processus mesuré. Avec cinq worktrees proches de `main`, ce serait environ 2,7 Go.
@@ -105,6 +104,29 @@ Ce que ces mesures ont appris :
   projet-backend. Les sessions notent donc les fonctions utilisées, et la base ne traduit que celles-là.
 - **La base répète un rechargement** avant le premier `fork`, pour que ses tables soient déjà remplies.
 - **Une dépendance est déclarée stable** à rust-analyzer. Sinon, tout changement de graphe la fait revérifier.
+
+## Premier lancement en parallèle
+
+Mesuré le 2026-12-25 avec `projet-backend --help`, 16 cœurs. « Avant » : `main` au commit `4acc132`.
+
+| | Avant | Après |
+|---|---|---|
+| Sans service | 35,8 s | 12,8 s |
+| Premier lancement avec service | non mesuré au calme | 15 s |
+| Lancements suivants, même worktree | 1 s | 1,1 s |
+| Worktree à 5 commits | 16 s | 8 à 11 s |
+| Worktree en retard de plusieurs centaines de commits | 26 à 28 s | 9 à 12 s |
+
+- **Les deux tiers du temps** servaient à résoudre les noms de 812 crates, l'une après l'autre. `names::resolve` le fait à
+  8 threads au plus, dans l'ordre des dépendances et la plus longue chaîne d'abord. Au-delà de 8, rien ne change : cette
+  chaîne demande 7 s de calcul. Les `impl` de traits et la retouche des sources sont aussi traités en parallèle.
+- **Un serveur de macros par thread** : chacun ne répond qu'à une demande à la fois. Une crate garde toujours le même, car
+  une macro peut se souvenir de ses appels précédents. Huit serveurs occupent environ 120 Mo.
+- **Une session résolvait deux fois** les crates locales : l'environnement des crates déplacées était corrigé après coup.
+- **Mémoire.** Une session de ce binaire occupe 1,5 Go pour un worktree à 5 commits, et 2,7 Go pour un ancien ; la base,
+  2,7 Go. Le nombre de threads n'y change presque rien : 1,4 Go avec un seul.
+
+`KAO_THREADS` fixe le nombre de threads.
 
 ## Limites connues
 
@@ -134,8 +156,8 @@ Ce que ces mesures ont appris :
    de `--natif` et le nettoyage.
 3. **Service et sessions** : fait. `run` et `watch` acceptent `--service` (ou `KAO_SERVICE=1`), `list` et `stop` pilotent
    le service. Une base sans programme s'arrête après 30 minutes.
-4. **Préparation des bases** : la traduction est faite. Restent le code machine préparé d'avance, l'analyse des
-   dépendances en parallèle (11 s sur les 17 du premier lancement d'projet-backend) et `cargo check` à tour de rôle.
+4. **Préparation des bases** : la traduction et l'analyse en parallèle sont faites. Restent le code machine préparé
+   d'avance et `cargo check` à tour de rôle.
 5. **API** pour les éditeurs et les agents : lancer, arrêter, lister, lire les erreurs, suivre les rechargements.
 
 Le service deviendra le mode par défaut quand il aura servi quelque temps sur de vrais projets.

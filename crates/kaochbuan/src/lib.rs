@@ -21,6 +21,7 @@ mod libs;
 mod lower;
 mod macros;
 pub mod memory;
+pub mod names;
 mod opt;
 pub mod project;
 pub mod reload;

@@ -75,6 +75,7 @@ impl World {
         let front = Box::into_raw(Box::new(kaochbuan::project::load(project)?));
         // La base de rust-analyzer vit autant que le processus, et ne change que quand aucun programme ne tourne.
         let db: &'static RootDatabase = unsafe { &(*front).db };
+        kaochbuan::names::resolve(db, bin);
         let (main, krate, _) = hir::attach_db(db, || main_of(db, bin))?;
         let vm = Box::into_raw(Machine::new(db, krate.into()).live());
         let top = tree(project).0;
@@ -93,10 +94,12 @@ impl World {
         self.front().open(project)?;
         self.project = project.to_owned();
         if !moved { self.top = tree(project).0; }
+        // Avant de résoudre les noms : changer l'environnement d'une crate oblige à les résoudre de nouveau.
+        let mut lost = self.front().refresh_macros(&data, moved).into_iter().collect::<HashSet<_>>();
+        kaochbuan::names::resolve(self.db(), bin);
         let (main, krate, _) = hir::attach_db(self.db(), || main_of(self.db(), bin))?;
         (self.main, self.krate) = (main, krate);
         crate::memory::trim();
-        let mut lost = self.front().refresh_macros(&data, moved).into_iter().collect::<HashSet<_>>();
         lost.extend(hir::Crate::all(self.db()).into_iter().map(base_db::Crate::from).filter(|k| !unsafe { &*self.front }.kept.contains(k)));
         let kept = self.front().without(&lost);
         self.switch(&kept);
@@ -146,7 +149,12 @@ impl World {
         touched.extend(self.front().refresh_macros(&data, moved));
         any |= !touched.is_empty();
         // Seules ces crates et celles qui s'en servent sont à retraduire.
-        if !touched.is_empty() { let kept = self.front().without(&touched); self.switch(&kept); }
+        if !touched.is_empty() {
+            let bin = self.krate.display_name(self.db()).map(|n| n.to_string());
+            kaochbuan::names::resolve(self.db(), bin.as_deref());
+            let kept = self.front().without(&touched);
+            self.switch(&kept);
+        }
         if moved { unsafe { (*self.vm).relocate(); } }
         any
     }

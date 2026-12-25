@@ -22,12 +22,7 @@ pub fn cargo_dir() -> PathBuf { cache().join("cargo") }
 
 /// Analyse le worktree `to` comme une modification de `from`, dont les fichiers gardent leur nom.
 pub fn alias(dirs: Option<(PathBuf, PathBuf)>) { *hir_expand::REAL.write().unwrap_or_else(|e| e.into_inner()) = dirs; }
-pub use hir_expand::{digest, moved, real};
-/// Le nom sous lequel la base connaît ce fichier : l'inverse de `real`.
-pub fn logical(p: &Path) -> PathBuf {
-    let r = hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner());
-    r.as_ref().and_then(|(from, to)| moved(p, to, from)).unwrap_or_else(|| p.to_owned())
-}
+pub use hir_expand::{digest, logical, moved, real};
 /// Fichiers inclus par le code (`include_str!`…), et l'empreinte de ce qui y a été lu.
 pub fn all_included() -> Vec<(PathBuf, u64)> { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, h)| (p.clone(), *h)).collect() }
 
@@ -137,11 +132,8 @@ impl Front {
 
         let mut change = ChangeWithProcMacros::default();
         let mut any = false;
-        for (file, _) in self.vfs.iter() {
-            if !self.vfs.exists(file) { continue; }
-            let text = self.db.file_text(file).text(&self.db);
-            if let Some(t) = fix(&self.db, file, text) { change.change_file(file, Some(t)); any = true; }
-        }
+        let files: Vec<_> = self.vfs.iter().map(|f| f.0).filter(|f| self.vfs.exists(*f)).collect();
+        for (file, t) in crate::names::each(&self.db, &files, |db, f| Some((*f, fix(db, *f, db.file_text(*f).text(db))?))) { change.change_file(file, Some(t)); any = true; }
         if any { self.db.apply_change(change); }
         let after = facts(&self.db);
         self.kept.clear();
