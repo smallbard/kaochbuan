@@ -33,6 +33,16 @@ pub fn real(p: &std::path::Path) -> std::path::PathBuf {
     let r = REAL.read().unwrap_or_else(|e| e.into_inner());
     r.as_ref().and_then(|(from, to)| moved(p, from, to)).unwrap_or_else(|| p.to_owned())
 }
+/// Le nom sous lequel la base connaît ce fichier : l'inverse de `real`.
+pub fn logical(p: &std::path::Path) -> std::path::PathBuf {
+    let r = REAL.read().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().and_then(|(from, to)| moved(p, to, from)).unwrap_or_else(|| p.to_owned())
+}
+/// kaochbuan : chemin écrit dans une source. Un script de construction ou `env!` y met le vrai dossier du projet.
+pub fn written(p: &str) -> std::borrow::Cow<'_, str> {
+    if !p.starts_with('/') { return p.into(); }
+    logical(p.as_ref()).into_os_string().into_string().map_or(p.into(), Into::into)
+}
 
 pub mod attrs;
 pub mod builtin;

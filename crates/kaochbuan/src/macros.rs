@@ -1,6 +1,6 @@
-//! Macros procédurales, par le serveur de rust-analyzer. Chaque processus a le sien : après un `fork`, le tuyau
-//! hérité servirait à plusieurs processus à la fois. Il n'est relancé que si une macro doit être développée.
-use std::{sync::{Arc, Mutex}, time::SystemTime};
+//! Macros procédurales, par le serveur de rust-analyzer. Chaque processus a les siens : après un `fork`, le tuyau
+//! hérité servirait à plusieurs processus à la fois. Ils ne sont relancés que si une macro doit être développée.
+use std::{collections::HashMap, sync::{Arc, Mutex}, thread::ThreadId, time::{Duration, Instant, SystemTime}};
 
 use base_db::{Env, ProcMacroLoadingError, SourceDatabase};
 use hir_expand::{proc_macro::{ProcMacro, ProcMacroExpander, ProcMacroExpansionError, ProcMacroLoadResult}, tt::TopSubtree};
@@ -11,37 +11,64 @@ use vfs::{AbsPath, AbsPathBuf};
 /// De quoi lancer le serveur.
 #[derive(Debug)]
 pub struct Server { pub path: AbsPathBuf, pub env: rustc_hash::FxHashMap<String, Option<String>>, pub version: Option<semver::Version> }
-static RUNNING: Mutex<Option<(u32, AbsPathBuf, Arc<ProcMacroClient>)>> = Mutex::new(None);
+/// Un serveur en marche, et qui s'en est servi en dernier.
+struct Running { client: Arc<ProcMacroClient>, user: ThreadId, last: Instant }
+/// Serveurs de ce processus. Une crate garde toujours le même : comme avec rustc, une macro peut s'y souvenir de ses
+/// appels précédents.
+struct Pool { pid: u32, path: AbsPathBuf, all: Vec<Running>, place: HashMap<String, usize> }
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 impl Server {
-    fn client(&self) -> Result<Arc<ProcMacroClient>, String> {
-        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((pid, path, c)) = &*r && *pid == std::process::id() && *path == self.path { return Ok(c.clone()); }
-        let c = Arc::new(ProcMacroClient::spawn(&self.path, &self.env, self.version.as_ref(), 1).map_err(|e| e.to_string())?);
-        // Détruire l'ancien client arrêterait un serveur dont l'autre processus se sert.
-        std::mem::forget(r.replace((std::process::id(), self.path.clone(), c.clone())));
-        Ok(c)
+    /// Serveur de cette crate, et son numéro. Un serveur ne répond qu'à une demande à la fois : il en faut un par thread
+    /// qui résout des noms, mais pas plus.
+    fn client(&self, krate: &str) -> Result<(usize, Arc<ProcMacroClient>), String> {
+        let mut p = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if p.as_ref().is_none_or(|p| p.pid != std::process::id() || p.path != self.path) {
+            // Détruire les anciens clients arrêterait des serveurs dont l'autre processus se sert.
+            std::mem::forget(p.replace(Pool { pid: std::process::id(), path: self.path.clone(), all: vec![], place: HashMap::new() }));
+        }
+        let p = p.as_mut().expect("posé ci-dessus");
+        let (me, now) = (std::thread::current().id(), Instant::now());
+        let known = p.place.get(krate).copied().or_else(|| p.all.iter().position(|r| r.user == me));
+        let oldest = || p.all.iter().enumerate().min_by_key(|r| r.1.last).filter(|r| p.all.len() >= crate::names::threads() || now - r.1.last > Duration::from_secs(1)).map(|r| r.0);
+        let i = match known.or_else(oldest) {
+            Some(i) => i,
+            None => {
+                let c = ProcMacroClient::spawn(&self.path, &self.env, self.version.as_ref(), 1).map_err(|e| e.to_string())?;
+                p.all.push(Running { client: Arc::new(c), user: me, last: now });
+                p.all.len() - 1
+            }
+        };
+        if !p.place.contains_key(krate) { p.place.insert(krate.to_owned(), i); }
+        (p.all[i].user, p.all[i].last) = (me, now);
+        Ok((i, p.all[i].client.clone()))
     }
-    fn load(&self, dylib: &AbsPath) -> ProcMacroLoadResult {
-        let c = self.client().map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.into()))?;
-        // Le client passe par rayon, dont les threads communs dureraient plus que cet appel.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.to_string().into()))?;
-        pool.install(|| load_cargo::load_proc_macro(&c, dylib, &[]))
-    }
+}
+fn load_in(c: &ProcMacroClient, dylib: &AbsPath) -> ProcMacroLoadResult {
+    // Le client passe par rayon, dont les threads communs dureraient plus que cet appel.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.to_string().into()))?;
+    pool.install(|| load_cargo::load_proc_macro(c, dylib, &[]))
 }
 
 /// Une macro, retrouvée dans le serveur du processus courant.
-struct Macro { server: Arc<Server>, dylib: AbsPathBuf, date: Option<SystemTime>, index: usize, loaded: Mutex<(u32, ProcMacro)> }
+struct Macro { server: Arc<Server>, dylib: AbsPathBuf, date: Option<SystemTime>, index: usize, /// Processus, et la macro dans chacun de ses serveurs.
+    loaded: Mutex<(u32, HashMap<usize, ProcMacro>)> }
 impl std::fmt::Debug for Macro { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}#{}", self.dylib, self.index) } }
 impl ProcMacroExpander for Macro {
     fn expand(&self, db: &dyn SourceDatabase, subtree: &TopSubtree, attrs: Option<&TopSubtree>, env: &Env, def_site: Span, call_site: Span, mixed_site: Span, dir: String) -> Result<TopSubtree, ProcMacroExpansionError> {
-        let m = {
+        let krate = ["CARGO_MANIFEST_DIR", "CARGO_CRATE_NAME"].map(|k| env.get(k).unwrap_or_default()).join(" ");
+        let (n, client) = self.server.client(&krate).map_err(ProcMacroExpansionError::System)?;
+        let known = {
             let mut l = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-            if l.0 != std::process::id() {
-                let all = self.server.load(&self.dylib).map_err(|e| ProcMacroExpansionError::System(e.to_string()))?;
+            if l.0 != std::process::id() { std::mem::forget(std::mem::replace(&mut *l, (std::process::id(), HashMap::new()))); }
+            l.1.get(&n).map(|m| m.expander.clone())
+        };
+        let m = match known {
+            Some(m) => m,
+            None => {
+                let all = load_in(&client, &self.dylib).map_err(|e| ProcMacroExpansionError::System(e.to_string()))?;
                 let new = all.into_iter().nth(self.index).ok_or_else(|| ProcMacroExpansionError::System("macro disparue".into()))?;
-                std::mem::forget(std::mem::replace(&mut *l, (std::process::id(), new)));
+                self.loaded.lock().unwrap_or_else(|e| e.into_inner()).1.entry(n).or_insert(new).expander.clone()
             }
-            l.1.expander.clone()
         };
         // Une macro qui lit des fichiers doit lire ceux du vrai worktree.
         let real = |p: &str| hir_expand::real(p.as_ref()).to_string_lossy().into_owned();
@@ -56,9 +83,11 @@ impl ProcMacroExpander for Macro {
 
 pub fn load(server: &Arc<Server>, dylib: &AbsPath) -> ProcMacroLoadResult {
     let date = std::fs::metadata(dylib).and_then(|m| m.modified()).ok();
-    let wrap = |(index, m): (usize, ProcMacro)| ProcMacro {
+    let wrap = |n: usize, (index, m): (usize, ProcMacro)| ProcMacro {
         name: m.name.clone(), kind: m.kind, disabled: m.disabled,
-        expander: Arc::new(Macro { server: server.clone(), dylib: dylib.to_path_buf(), date, index, loaded: Mutex::new((std::process::id(), m)) }),
+        expander: Arc::new(Macro { server: server.clone(), dylib: dylib.to_path_buf(), date, index, loaded: Mutex::new((std::process::id(), HashMap::from([(n, m)]))) }),
     };
-    Ok(server.load(dylib)?.into_iter().enumerate().map(wrap).collect())
+    let (n, client) = server.client("").map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.into()))?;
+    let wrap = |m| wrap(n, m);
+    Ok(load_in(&client, dylib)?.into_iter().enumerate().map(wrap).collect())
 }

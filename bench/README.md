@@ -42,6 +42,7 @@ Variables utiles, aussi pour `kaochbuan` :
 | Variable | Effet |
 |---|---|
 | `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Sans optimiseur (donc sans JIT), ou sans JIT |
+| `KAO_THREADS=n` | Nombre de threads pour résoudre les noms (8 au plus par défaut) ; 1 : tout à la suite |
 | `KAO_OPT_MAX=n` | N'optimise que n fonctions, pour isoler un défaut |
 | `KAO_CODE=nom` | Affiche le code d'une fonction, avant et après optimisation |
 | `KAO_JIT_LOG=1`, `KAO_PONT_LOG=1` | Échecs du JIT ; fonctions prises ou refusées par le pont |
