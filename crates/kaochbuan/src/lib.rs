@@ -24,10 +24,14 @@ pub mod last;
 pub mod memory;
 pub mod names;
 mod opt;
+#[cfg(test)]
+mod passes;
 pub mod project;
 pub mod prepare;
 pub mod reload;
 pub mod signal;
+#[cfg(test)]
+mod scalars;
 mod shims;
 mod ty;
 

@@ -773,3 +773,84 @@ pub fn at(d: &Lp, o: usize) -> Lp {
     if d.steps.is_empty() { d.base += o as u32; } else if o != 0 { let mut s = d.steps.to_vec(); if let Some(Step::Off(p)) = s.last_mut() { *p = p.wrapping_add(o); } else { s.push(Step::Off(o)); } d.steps = s.into(); }
     d
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::il::Bin;
+
+    fn reg(base: u32) -> Lp { Lp { base, steps: [].into() } }
+    fn copy(d: u32, s: u32) -> Op<'static> { Op::Copy { d: reg(d), s: Val::P(reg(s)), n: 8 } }
+    fn add(d: u32, a: u32, b: u32) -> Op<'static> { let t = Num { kind: Kind::U, size: 8 }; Op::Bin { op: Bin::Add, t, u: t, d: reg(d), a: Val::P(reg(a)), b: Val::P(reg(b)) } }
+    /// Eight-byte registers, one every eight bytes.
+    fn ir(blocks: Vec<Vec<Op<'static>>>) -> Ir<'static> { Ir { blocks, locals: (0..8).map(|i| (i * 8, 8)).collect(), frame: 64, roots: vec![], inlined: vec![], weight: 0 } }
+    fn seen(ops: &[Op<'_>]) -> Vec<(u32, Vec<u32>)> {
+        ops.iter().filter_map(|op| {
+            let (mut d, mut s) = (None, vec![]);
+            for a in accesses(&mut op.clone()) { match a { A::Write(p, _) => d = Some(p.base), A::Read(Val::P(p), _) => s.push(p.base), _ => {} } }
+            Some((d?, s))
+        }).collect()
+    }
+
+    #[test]
+    fn part_of_a_fact() {
+        let mut f = Facts { v: vec![] };
+        f.add(8, 8, Src::C(0x8877_6655_4433_2211));
+        assert_eq!((f.find(8, 8), f.find(10, 2), f.find(15, 1)), (Some(Src::C(0x8877_6655_4433_2211)), Some(Src::C(0x4433)), Some(Src::C(0x88))));
+        assert_eq!((f.find(7, 2), f.find(15, 2)), (None, None));
+        f.add(16, 8, Src::Slot(40));
+        assert_eq!(f.find(20, 4), Some(Src::Slot(44)));
+        // An address is only known whole.
+        f.add(24, 8, Src::Addr(reg(48)));
+        assert_eq!((f.find(24, 8), f.find(24, 4)), (Some(Src::Addr(reg(48))), None));
+        // A constant is better than another register, whichever comes last.
+        f.add(16, 8, Src::C(5)); f.add(16, 8, Src::Slot(56));
+        assert_eq!(f.find(16, 8), Some(Src::C(5)));
+    }
+    #[test]
+    fn forgotten_bytes() {
+        let known = |src: Src, at: u32, n: u32| { let mut f = Facts { v: vec![] }; f.add(8, 8, src); f.forget(at, n); f };
+        // The middle changes: both ends remain.
+        let f = known(Src::C(0x8877_6655_4433_2211), 10, 2);
+        assert_eq!((f.find(8, 2), f.find(12, 4), f.find(8, 8), f.find(10, 1), f.find(11, 2)), (Some(Src::C(0x2211)), Some(Src::C(0x8877_6655)), None, None, None));
+        // Same thing if the copied register changes, or both of them.
+        let f = known(Src::Slot(32), 32, 4);
+        assert_eq!((f.find(8, 4), f.find(12, 4)), (None, Some(Src::Slot(36))));
+        let mut f = known(Src::Slot(32), 33, 1);
+        f.forget(14, 2);
+        assert_eq!((f.find(8, 1), f.find(9, 1), f.find(10, 4), f.find(14, 1)), (Some(Src::Slot(32)), None, Some(Src::Slot(34)), None));
+        // What depends on a changed register to compute an address is entirely lost.
+        let through = Lp { base: 32, steps: [Step::Deref].into() };
+        assert!(known(Src::Addr(through.clone()), 39, 1).v.is_empty());
+        assert_eq!(known(Src::Addr(through), 40, 8).v.len(), 1);
+        // Neighbors, and nothing at all.
+        for (at, n) in [(0, 8), (16, 8), (12, 0)] { assert_eq!(known(Src::C(1), at, n).find(8, 8), Some(Src::C(1)), "{at} {n}"); }
+    }
+    #[test]
+    fn a_copy_gives_way_to_its_computation() {
+        // `s` (16) is only computed to be copied to the result.
+        let run = |ops: Vec<Op<'static>>| { let mut i = ir(vec![ops]); i.backward(8); seen(&i.blocks[0]) };
+        assert_eq!(run(vec![add(16, 8, 24), copy(0, 16), Op::Return]), [(0, vec![8, 24])]);
+        // It is read again afterwards: the copy stays.
+        assert_eq!(run(vec![add(16, 8, 24), copy(0, 16), add(0, 0, 16), Op::Return]).len(), 3);
+        // The destination is read in between: writing it earlier would change that read.
+        assert_eq!(run(vec![copy(0, 8), add(16, 8, 24), add(32, 0, 0), copy(0, 16), add(0, 0, 32), Op::Return])[1..3], [(16, vec![8, 24]), (32, vec![0, 0])]);
+        // The computation itself can read the destination: it reads before it writes.
+        assert_eq!(run(vec![copy(0, 8), add(16, 0, 0), copy(0, 16), Op::Return]).last(), Some(&(0, vec![0, 0])));
+        // `Repeat` writes before it has read everything.
+        let fill = Op::Repeat { d: reg(16), s: Val::P(reg(0)), n: 4, count: 2 };
+        assert_eq!(run(vec![copy(0, 8), fill, copy(0, 16), Op::Return]).len(), 3);
+    }
+    #[test]
+    fn blocks_are_renumbered() {
+        // Block 1 is no longer reached; 3 is where the interpreter can enter.
+        let t = Num { kind: Kind::U, size: 8 };
+        let branch = Op::Switch { a: Val::P(reg(8)), t, cases: [(1, 4)].into(), other: 2 };
+        let mut i = ir(vec![vec![branch], vec![Op::Resume], vec![copy(0, 8), Op::Return], vec![Op::Jump(2)], vec![Op::Raise { a: Val::P(reg(0)), unwind: 3 }]]);
+        i.roots = vec![(77, 3)];
+        i.compact();
+        assert_eq!(i.blocks.len(), 4);
+        let ends: Vec<Vec<u32>> = i.blocks.iter_mut().map(|b| { let mut v = vec![]; targets(b.last_mut().unwrap(), |t, _| v.push(*t)); v }).collect();
+        assert_eq!((ends, i.roots), (vec![vec![3, 1], vec![], vec![1], vec![2]], vec![(77, 2)]));
+    }
+}

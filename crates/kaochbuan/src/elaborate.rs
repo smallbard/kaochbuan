@@ -234,3 +234,46 @@ fn fold_flags(body: &mut Body<'_>, flags: &[Local]) {
     }
     for b in &mut body.blocks { b.stmts.retain(|s| index.get(&s.dest.local).is_none_or(|i| used[*i])); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const X: Local = 1;
+    const FLAG: Local = 2;
+    /// Folds the flag `_2`; `_1` is an ordinary condition.
+    fn folded(blocks: impl for<'a> Fn(&dyn Fn(u128) -> Stmt<'a>, &dyn Fn(Local, Block, Block) -> Term<'a>, Ty<'a>) -> Vec<Bb<'a>>) -> String {
+        let db = ide_db::RootDatabase::new(None);
+        hir_ty::attach_db(&db, || {
+            let ty: Ty<'_> = rustc_type_ir::inherent::Ty::new_bool(hir_ty::next_solver::DbInterner::new_no_crate(&db));
+            let set = |v| Stmt { dest: FLAG.into(), rv: Rvalue::Use(Operand::Const(Const::Bits(v), ty)) };
+            let test = |l: Local, no, yes| Term::Switch { op: Operand::Copy(l.into()), cases: vec![(0, no)], other: yes };
+            let mut b = Body { locals: vec![ty; 3], args: 1, blocks: blocks(&set, &test, ty), same: vec![], keep: false };
+            fold_flags(&mut b, &[FLAG]);
+            b.verify("fold_flags", false);
+            b.blocks.iter().map(|b| format!("{:?} {:?}; ", b.stmts.iter().map(|s| format!("{:?} = {:?}", s.dest, s.rv)).collect::<Vec<_>>(), b.term)).collect::<String>().replace('"', "")
+        })
+    }
+    fn bb<'a>(stmts: Vec<Stmt<'a>>, term: Term<'a>) -> Bb<'a> { Bb { stmts, term } }
+
+    #[test]
+    fn a_known_flag_disappears() {
+        let s = folded(|set, test, _| vec![bb(vec![set(1)], Term::Goto(1)), bb(vec![], test(FLAG, 3, 2)), bb(vec![set(0)], Term::Goto(3)), bb(vec![], Term::Return)]);
+        assert_eq!(s, "[] goto b1; [] goto b2; [] goto b3; [] return; ");
+        // Never set: false from the start. What only the other branch reached is erased.
+        let s = folded(|_, test, _| vec![bb(vec![], test(FLAG, 2, 1)), bb(vec![], Term::Return), bb(vec![], Term::Return)]);
+        assert_eq!(s, "[] goto b2; [] unreachable; [] return; ");
+    }
+    #[test]
+    fn an_uncertain_flag_stays() {
+        let s = folded(|set, test, _| vec![bb(vec![set(0)], test(X, 1, 2)), bb(vec![set(1)], Term::Goto(2)), bb(vec![], test(FLAG, 4, 3)), bb(vec![], test(FLAG, 4, 4)), bb(vec![], Term::Return)]);
+        // Once tested, it is known: the second test disappears.
+        assert_eq!(s, "[_2 = 0] switch _1 [(0, 1)] else b2; [_2 = 1] goto b2; [] switch _2 [(0, 4)] else b3; [] goto b4; [] return; ");
+    }
+    #[test]
+    fn a_loop_brings_back_the_other_value() {
+        // Known at the first turn only: the value that comes back through the loop counts too.
+        let s = folded(|set, test, _| vec![bb(vec![set(1)], Term::Goto(1)), bb(vec![], test(FLAG, 3, 2)), bb(vec![set(0)], Term::Goto(1)), bb(vec![], Term::Return)]);
+        assert_eq!(s, "[_2 = 1] goto b1; [] switch _2 [(0, 3)] else b2; [_2 = 0] goto b1; [] return; ");
+    }
+}
