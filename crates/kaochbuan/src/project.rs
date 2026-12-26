@@ -371,9 +371,10 @@ pub fn fix(db: &dyn SourceDatabase, file: vfs::FileId, text: &str) -> Option<Str
     let krate = *relevant_crates(db, file).first()?;
     let tree = SourceFile::parse(text, Edition::CURRENT).tree();
     let mut cuts = vec![];
-    for m in tree.syntax().descendants().filter_map(ast::MacroCall::cast) {
-        if m.path().is_none_or(|p| p.syntax().text() != "vec") { continue; }
-        let Some(t) = m.token_tree() else { continue };
+    // By the tokens: a `vec!` inside another macro is not a call in the tree.
+    for t in tree.syntax().descendants().filter_map(ast::TokenTree::cast) {
+        let mut before = std::iter::successors(t.syntax().first_token(), |t| t.prev_token()).skip(1).filter(|t| !t.kind().is_trivia());
+        if before.next().is_none_or(|t| t.kind() != SyntaxKind::BANG) || before.next().is_none_or(|t| t.text() != "vec") { continue; }
         elements(t.syntax(), &|p| active(p, krate.cfg_options(db)), &mut cuts);
     }
     if cuts.is_empty() { return None; }
