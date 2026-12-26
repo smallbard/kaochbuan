@@ -1,0 +1,163 @@
+# ADR 0002: a central service and sessions created by `fork`
+
+- **Status:** accepted, on trial behind `--service`. Steps 1 and 3 done, steps 2 and 4 partly done.
+- **Date:** 2026-12-24
+
+## Context
+
+Target usage: 2 or 3 projects open at the same time, with 4 or 5 worktrees for the largest ones, i.e. 8 to 15 programs.
+Today, each one requires a complete kaochbuan process, which reloads and reanalyzes `std` and the dependencies.
+A "hello world" takes about 550 MB, ripgrep 1,060 MB.
+
+What the projects really share, observed on a large backend project and its neighbours:
+
+- **Between worktrees of one project:** four different `Cargo.lock` files for five worktrees of the backend project, but all the
+  external dependencies of the other worktrees (833 to 847) are present in `main`.
+- **Source differences:** one worktree is identical to `main`, three are 400 to 560 commits behind with about a thousand
+  different files.
+- **Between projects:** 27 to 89% of the packages of the smaller one have the same version in the other. Features reduce
+  this sharing further: after the backend project, ripgrep finds only 29 crates out of 85, mostly those of `std`.
+
+## Decision
+
+1. **One service per user** keeps *bases* in memory: rust-analyzer, IL and machine code, all ready.
+2. **One process per program**, called a *session*, created by `fork` from a base. Memory is shared until it is first
+   modified, and the machine code remains valid because addresses do not change.
+3. **The session adapts to its worktree after the `fork`.** Its files take the identity of those of the base, and only
+   the differences are reloaded:
+   - *as a modification*, if the manifests and the Cargo configuration are the same;
+   - *by graph change* otherwise: Cargo is queried, and only the affected crates are retranslated;
+   - *reloaded*, if a file read by `include_str!` differs: the project then keeps its own file names.
+4. **The base never runs the program.** It prepares itself by translating and compiling the functions that
+   previous sessions used.
+5. **A shared disk cache**, `~/.cache/kaochbuan`, serves all projects.
+
+```mermaid
+flowchart TB
+    CLI[kaochbuan run / watch, editor, agent] -->|Unix socket| S[Service]
+    S --> B1[Base project 1]
+    S --> B2[Base project 2]
+    B1 -->|fork| W1[Session worktree 1]
+    B1 -->|fork| W2[Session worktree 2]
+    B2 -->|fork| W3[Session]
+    W1 -.->|functions used| B1
+    B1 & B2 --- D[(Shared disk cache)]
+```
+
+## What was rejected
+
+| Option | Reason |
+|---|---|
+| A single VM for all programs | Current directory, environment, signals, `exit` and C state belong to the process; a segfault would stop everything |
+| One rust-analyzer for all and lightweight executors | Shares more, but requires code that can be moved between processes, and one modification blocks the other projects. To be reconsidered if `fork` is not enough |
+| One base per identical `Cargo.lock` | Almost every worktree would have its own |
+
+## Results of step 1
+
+Measurements from 2026-12-24 on ripgrep, on a loaded machine: memory figures are reliable, durations are orders of
+magnitude. "Private" is the memory the session does not share.
+
+| Situation | Private memory after launch | After 50 reloads |
+|---|---|---|
+| Independent process, before this step | 1,060 MB | not measured |
+| Independent process, after cleanup | about 730 MB | not measured |
+| Session on the same worktree | 48 MB | 265 MB |
+| Session *as a modification* (5 files, 13 functions) | 270 MB | 330 MB |
+| Session *by graph change* | 526 MB | 575 MB |
+
+- **Sharing erodes in a step, not along a slope.** The first reload copied 220 MB, because salsa
+  then forgets its surplus results. Doing this cleanup in the base before the `fork` brings this cost down to 75 MB. Memory
+  still grows by about 90 MB over the next 10 reloads, then hardly at all.
+- **The cleanup also benefits `watch` alone**: one third less memory, 5 s after launch.
+- **`OUT_DIR` prevented sharing**: each worktree had its own, so 23 more dependencies seemed
+  different. With a shared build directory, all the external dependencies of ripgrep are kept.
+- **Five ripgrep worktrees** would take about 2.4 GB, against 5.3 GB before this step and 3.7 GB with the
+  cleanup alone. This is an estimate: one base of 710 MB and five sessions of 330 MB.
+- **A large backend project loads**: 951 crates, 445 MB before any execution. The first time, 43 s, of which 39 s to compile
+  its build scripts and macros; then 21 s, but on a saturated machine. Its execution was not
+  measured.
+
+## Results of step 3
+
+Private memory of a session after one run, measured on 2026-12-24. The base is added once.
+
+| | Without service | Base | Same worktree | Close worktree | Worktree 400 to 560 commits behind |
+|---|---|---|---|---|---|
+| ripgrep, memory | 730 MB | 698 MB | 159 to 184 MB | 215 MB | |
+| ripgrep, ready then run | about 3 s | | 0.45 s | 0.6 s | |
+| Backend project, memory | 1,720 MB | 1,712 MB | 88 to 238 MB | 235 MB | 1,150 to 1,190 MB |
+| Backend project, ready then run | 17 s | | less than 1 s | 6 s | 8 to 10 s |
+
+The main binary of the backend project has been running since the VM started accepting `async` (ADR 0003). Its measurements are below.
+
+The five real worktrees of the backend project take 5.7 GB instead of about 8.6 GB. The latter
+value is estimated from a single measured process. With five worktrees close to `main`, it would be about 2.7 GB.
+
+The planned stopping point is therefore passed, clearly for close worktrees, and by only a third for old ones:
+when a shared dependency changes options there, rust-analyzer rechecks everything that follows from it.
+
+What these measurements taught us:
+
+- **`malloc` destroys sharing.** It fills the holes in the base's memory, and each small block causes a page to be
+  copied. A session therefore has its own allocator (`crates/cli/src/memory.rs`), and never frees inherited blocks.
+- **Prepare only what is useful.** Everything reachable from `main` amounts to 188,000 functions and 4.5 GB on
+  the backend project. Sessions therefore record the functions they use, and the base translates only those.
+- **The base rehearses a reload** before the first `fork`, so that its tables are already filled.
+- **A dependency is declared stable** to rust-analyzer. Otherwise, any graph change causes it to be rechecked.
+
+## Parallel first launch
+
+Measured on 2026-12-25 with the backend project, 16 cores. "Before": `main` at commit `4acc132`.
+
+| | Before | After |
+|---|---|---|
+| Without service | 35.8 s | 12.8 s |
+| First launch with service | not measured on a quiet machine | 15 s |
+| Subsequent launches, same worktree | 1 s | 1.1 s |
+| Worktree 5 commits away | 16 s | 8 to 11 s |
+| Worktree several hundred commits behind | 26 to 28 s | 9 to 12 s |
+
+- **Two thirds of the time** went into resolving the names of 812 crates, one after the other. `names::resolve` does it on
+  at most 8 threads, in dependency order and longest chain first. Beyond 8, nothing changes: that
+  chain needs 7 s of computation. Trait `impl`s and source patching are also processed in parallel.
+- **One macro server per thread**: each answers only one request at a time. A crate always keeps the same one, because
+  a macro may remember its previous calls. Eight servers take about 120 MB.
+- **A session resolved the local crates twice**: the environment of the moved crates was fixed after the fact.
+- **Memory.** A session of this binary takes 1.5 GB for a worktree 5 commits away, and 2.7 GB for an old one; the base,
+  2.7 GB. The number of threads hardly changes this: 1.4 GB with a single one.
+
+`KAO_THREADS` sets the number of threads.
+
+## Known limits
+
+- `--natif` and `--eco` are not accepted with `--service`.
+- The program has no controlling terminal: it does read from and write to the terminal, but cannot open `/dev/tty`.
+- A worktree shares the outputs of the base's build scripts if their inputs are identical. A script that
+  reads something else, such as the commit number, will give the base's value.
+- The first reload of a program launched without the service takes about 200 ms if it comes before the first cleanup,
+  at least 5 s after launch. The following ones take 20 to 40 ms on ripgrep.
+
+## Points to watch
+
+- **Threads.** `fork` keeps only the calling thread. The base therefore has no other at that moment. The JIT and the macro
+  server are restarted in the session, and rust-analyzer is compiled without its destruction threads
+  (`.cargo/config.toml`).
+- **Paths.** Files bear the names of those of the base. `project::real` returns the real path for positions,
+  `CARGO_MANIFEST_DIR`, included files and macros.
+- **C state.** A C library loaded in the base would keep its state: it must only be loaded in the session.
+- **Terminal.** The client passes on its descriptors, its directory, its environment and signals.
+- **Cargo.** The shared directory is locked during a build: a first compilation makes the others wait.
+- **Disk space.** Nothing empties the shared cache yet.
+
+## Steps
+
+1. **Feasibility**: done, see above. The `project::Front` loader and `Machine::switch` came out of it.
+2. **Shared disk cache**: done for build scripts, macros and C libraries. The `--natif` bridges
+   and the cleanup remain.
+3. **Service and sessions**: done. `run` and `watch` accept `--service` (or `KAO_SERVICE=1`), `list` and `stop` control
+   the service. A base without a program stops after 30 minutes.
+4. **Preparing the bases**: parallel translation and analysis are done. Machine code prepared
+   in advance and `cargo check` taking turns remain.
+5. **API** for editors and agents: launch, stop, list, read errors, follow reloads.
+
+The service will become the default mode once it has been used for some time on real projects.

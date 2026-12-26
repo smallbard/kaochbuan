@@ -1,49 +1,49 @@
 # rust-vm-bench
 
-Mesure le délai « fichier modifié → MIR à jour » avec rust-analyzer (tag 2026-12-21), et le compare
-à cargo incrémental sur les mêmes modifications. Travailler sur une **copie** du projet : les sources
-sont modifiées puis restaurées (pas en cas de kill). Lancer les commandes une par une, machine au repos.
+Measures the "file modified → MIR up to date" delay with rust-analyzer (tag 2026-12-21), and compares it
+with incremental cargo on the same modifications. Work on a **copy** of the project: the sources
+are modified then restored (but not if the process is killed). Run the commands one at a time, on an idle machine.
 
-    cargo build --release                      # depuis la racine du dépôt ou bench/
+    cargo build --release                      # from the repository root or bench/
     cd bench; X=../target/release/rust-vm-bench
-    $X ra    <projet> scenarios/ripgrep.json 10          # --deps : ajoute le MIR des dépendances et de std (~1 min)
-    $X cargo <projet> scenarios/ripgrep.json 10 /tmp/t-check check
-    $X cargo <projet> scenarios/ripgrep.json 10 /tmp/t-build build
+    $X ra    <project> scenarios/ripgrep.json 10          # --deps: adds the MIR of the dependencies and std (~1 min)
+    $X cargo <project> scenarios/ripgrep.json 10 /tmp/t-check check
+    $X cargo <project> scenarios/ripgrep.json 10 /tmp/t-build build
 
-Un scénario = un fichier, une ancre unique après laquelle insérer du code, et la fonction attendue.
+A scenario = a file, a unique anchor after which to insert code, and the expected function.
 
-Limites : un MIR produit n'est pas forcément identique à celui de rustc ; la monomorphisation, la
-génération de l'IL et la latence de surveillance des fichiers ne sont pas mesurées.
+Limits: a MIR that is produced is not necessarily identical to rustc's; monomorphization, IL
+generation and file-watching latency are not measured.
 
-## Vitesse de l'interpréteur
+## Interpreter speed
 
-    $X speed conformance          # temps CPU de la VM, comparé au natif debug et release (~1 min)
+    $X speed conformance          # CPU time of the VM, compared with native debug and release (~1 min)
     $X speed conformance arith --il
 
-Les programmes sont dans `conformance/src/speed.rs`. « jit » = fonctions compilées en code machine.
+The programs are in `conformance/src/speed.rs`. "jit" = functions compiled to machine code.
 
-## Test d'exactitude
+## Correctness test
 
-    $X exact conformance                 # tout le corpus (223 cas) sur la VM kaochbuan
-    $X exact conformance drops:: --il    # filtre par nom, avec notre IL
-    $X exact conformance drops:: --ra    # interpréteur MIR de rust-analyzer ; --mir affiche son MIR
-    KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # trace des appels sur stderr
+    $X exact conformance                 # the whole corpus (223 cases) on the kaochbuan VM
+    $X exact conformance drops:: --il    # filter by name, with our IL
+    $X exact conformance drops:: --ra    # rust-analyzer's MIR interpreter; --mir prints its MIR
+    KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # call trace on stderr
 
-`conformance/` contient des cas qui renvoient une trace (valeurs, ordre des drops). Chaque cas est exécuté
-en natif puis par la VM. « DIVERGENT » = résultat faux sans erreur ;
-« échec » = pas de résultat. Une divergence peut venir de la traduction **ou** de l'interpréteur : lire l'IL pour trancher.
+`conformance/` contains cases that return a trace (values, drop order). Each case is run
+natively, then by the VM. "DIVERGENT" = wrong result without an error;
+"échec" (failure) = no result. A divergence can come from the translation **or** from the interpreter: read the IL to decide.
 
-Chaque cas passe aussi par une machine qui optimise et compile tout dès le deuxième appel.
+Each case also goes through a machine that optimizes and compiles everything from the second call on.
 
-    $X scan conformance                  # macros que rust-analyzer ne résout pas, dans tout le graphe de crates
+    $X scan conformance                  # macros that rust-analyzer does not resolve, in the whole crate graph
 
-Variables utiles, aussi pour `kaochbuan` :
+Useful variables, also for `kaochbuan`:
 
-| Variable | Effet |
+| Variable | Effect |
 |---|---|
-| `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Sans optimiseur (donc sans JIT), ou sans JIT |
-| `KAO_THREADS=n` | Nombre de threads pour résoudre les noms (8 au plus par défaut) ; 1 : tout à la suite |
-| `KAO_OPT_MAX=n` | N'optimise que n fonctions, pour isoler un défaut |
-| `KAO_CODE=nom` | Affiche le code d'une fonction, avant et après optimisation |
-| `KAO_JIT_LOG=1`, `KAO_PONT_LOG=1` | Échecs du JIT ; fonctions prises ou refusées par le pont |
-| `MALLOC_PERTURB_=170` | (glibc) Salit la mémoire libérée : révèle les lectures après libération |
+| `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Without the optimizer (hence without the JIT), or without the JIT |
+| `KAO_THREADS=n` | Number of threads used to resolve names (at most 8 by default); 1: everything in sequence |
+| `KAO_OPT_MAX=n` | Optimizes only n functions, to isolate a defect |
+| `KAO_CODE=name` | Prints the code of a function, before and after optimization |
+| `KAO_JIT_LOG=1`, `KAO_PONT_LOG=1` | JIT failures; functions accepted or refused by the bridge |
+| `MALLOC_PERTURB_=170` | (glibc) Scribbles over freed memory: reveals reads after free |

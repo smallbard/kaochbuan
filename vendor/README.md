@@ -1,19 +1,19 @@
-# Copies corrigées de rust-analyzer
+# Patched copies of rust-analyzer
 
-Crates de rust-analyzer 2026-12-21 (commit `93f4803`), sans leurs tests, branchées par `[patch]` dans `Cargo.toml`. À
-reprendre à chaque changement de version ; `grep -rn "kaochbuan :" vendor` montre les corrections.
+Crates from rust-analyzer 2026-12-21 (commit `93f4803`), without their tests, wired in through `[patch]` in `Cargo.toml`. To
+be redone at each version change; `grep -rn "kaochbuan :" vendor` shows the fixes.
 
-| Crate | Correction |
+| Crate | Fix |
 |---|---|
-| `hir-def` | Le constructeur d'une structure tuple disparaissait quand elle et ses champs étaient réservés à deux modules différents (`pub(in super::super) struct S(pub(super) u8)`) |
-| `hir-def` | Un type nommé par une macro 2.0 (`pub macro weak(…)`) n'était pas cherché dans le module qui la définit : `std::process::Command` ne se traduisait pas |
-| `hir-expand` | `include_bytes!` ne lisait pas le fichier, et `include_str!` rendait une chaîne vide pour tout fichier autre que Rust |
-| `hir-expand` | `println!`, `eprintln!` et `writeln!` perdaient le saut de ligne quand leur format était une chaîne brute ou une macro (`println!(concat!(…))`) |
-| `hir-expand` | Ajouts pour le service (ADR 0002) : vrai chemin d'un fichier vu sous un autre nom, et table des macros réécrite seulement si elle change |
-| `hir-def`, `hir-expand` | Pour le service aussi : un chemin absolu dans `#[path]` ou `include!` désigne le fichier du worktree de la session |
-| `hir-ty` | Une variante écrite par un alias de type (`type A = Cow<str>; A::Borrowed("")`) faisait perdre les captures de la fermeture |
-| `hir-ty` | Un type associé hérité de l'implémentation spécialisée (`Fuse<I>` pour `I: FusedIterator`) restait inconnu |
-| `hir-ty` | Un paramètre générique constant passé comme argument (`_mm_slli_si128(a, 2)`) n'avait pas de valeur |
-| `hir-ty` | Le type caché d'un alias `type T = impl …` défini par `#[define_opaque(T)]` restait inconnu : `Backtrace`, `env::split_paths` |
+| `hir-def` | The constructor of a tuple struct disappeared when the struct and its fields were restricted to two different modules (`pub(in super::super) struct S(pub(super) u8)`) |
+| `hir-def` | A type named by a 2.0 macro (`pub macro weak(…)`) was not looked up in the module that defines the macro: `std::process::Command` could not be translated |
+| `hir-expand` | `include_bytes!` did not read the file, and `include_str!` returned an empty string for any non-Rust file |
+| `hir-expand` | `println!`, `eprintln!` and `writeln!` lost the newline when their format was a raw string or a macro (`println!(concat!(…))`) |
+| `hir-expand` | Additions for the service (ADR 0002): real path of a file seen under another name, and macro table rewritten only if it changes |
+| `hir-def`, `hir-expand` | Also for the service: an absolute path in `#[path]` or `include!` refers to the file in the session's worktree |
+| `hir-ty` | A variant written through a type alias (`type A = Cow<str>; A::Borrowed("")`) made the closure lose its captures |
+| `hir-ty` | An associated type inherited from the specialized implementation (`Fuse<I>` for `I: FusedIterator`) remained unknown |
+| `hir-ty` | A const generic parameter passed as an argument (`_mm_slli_si128(a, 2)`) had no value |
+| `hir-ty` | The hidden type of an alias `type T = impl …` defined by `#[define_opaque(T)]` remained unknown: `Backtrace`, `env::split_paths` |
 
-Si une version de rust-analyzer corrige un de ces points, supprimer la copie et sa ligne dans `[patch]`.
+If a rust-analyzer release fixes one of these points, delete the copy and its line in `[patch]`.

@@ -1,31 +1,31 @@
-<img src="assets/logo.svg" alt="Logo de kaochbuan : un goéland en vol rapide, qui traîne un crabe dans ses pattes" width="160">
+<img src="assets/logo.svg" alt="kaochbuan logo: a gull in fast flight, dragging a crab in its feet" width="160">
 
 # kaochbuan
 
-Machine virtuelle de développement pour Rust : exécuter un projet sans le compiler, et recharger son code à
-chaud à chaque enregistrement. Sur ripgrep, un corps de fonction modifié est actif en 20 à 38 ms.
+A development virtual machine for Rust: run a project without compiling it, and hot-reload its code on every
+save. On ripgrep, a modified function body is live in 20 to 38 ms.
 
-État : prototype, Linux x86-64 seulement.
+Status: prototype, Linux x86-64 only.
 
     cargo build --release
-    target/release/kaochbuan run   [--bin <nom>] [<projet>] [-- <arguments>]
-    target/release/kaochbuan watch [--bin <nom>] [<projet>] [-- <arguments>]
+    target/release/kaochbuan run   [--bin <name>] [<project>] [-- <arguments>]
+    target/release/kaochbuan watch [--bin <name>] [<project>] [-- <arguments>]
     target/release/kaochbuan list | stop
 
-Avec `--service`, `run` et `watch` passent par un service commun, qui garde les projets en mémoire et les partage entre
-leurs worktrees ([ADR 0002](docs/adr/0002-service-central-et-sessions-par-fork.md)). Il démarre tout seul.
+With `--service`, `run` and `watch` go through a shared service, which keeps projects in memory and shares them between
+their worktrees ([ADR 0002](docs/adr/0002-central-service-and-fork-sessions.md)). It starts by itself.
 
-`run` et `watch` rendent au système la mémoire du chargement quelques secondes après le lancement.
-`watch` recharge les fonctions modifiées pendant que le programme tourne, ou relance `main` s'il est terminé.
-Le code C compilé par les `build.rs` des dépendances est chargé à la demande (il faut une commande `cc`).
+`run` and `watch` give the memory used for loading back to the system a few seconds after launch.
+`watch` reloads modified functions while the program is running, or runs `main` again if it has finished.
+C code compiled by the dependencies' `build.rs` is loaded on demand (this needs a `cc` command).
 
-| Option | Effet |
+| Option | Effect |
 |---|---|
-| `--no-check` | Ne lance pas `cargo check` en arrière-plan : le code que rustc refuserait n'est plus signalé |
-| `--natif a,b` | Exécute en code optimisé les fonctions chaudes de ces dépendances ; `a!` accepte aussi celles qui ont un état global |
-| `--eco` | Limite la mémoire pendant le lancement, qui devient plus long |
-| `--quiet` | Masque les messages de chargement |
+| `--no-check` | Does not run `cargo check` in the background: code that rustc would reject is no longer reported |
+| `--natif a,b` | Runs the hot functions of these dependencies as optimized code; `a!` also accepts those that have global state |
+| `--eco` | Limits memory use during launch, which then takes longer |
+| `--quiet` | Hides loading messages |
 
-- [`docs/adr/`](docs/adr/) : décisions d'architecture
-- Cache commun à tous les projets : `~/.cache/kaochbuan`, ou le dossier donné par `KAO_CACHE`
-- [`bench/`](bench/) : mesures de vitesse et test d'exactitude
+- [`docs/adr/`](docs/adr/): architecture decisions
+- Cache shared by all projects: `~/.cache/kaochbuan`, or the directory given by `KAO_CACHE`
+- [`bench/`](bench/): speed measurements and correctness test
