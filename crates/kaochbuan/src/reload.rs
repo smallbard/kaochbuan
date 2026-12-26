@@ -59,6 +59,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     /// Reason to restart. The sources are up to date, but the code may be only partly replaced: the program must not go on.
     pub restart: Option<String>,
+    /// The initial value of a static in use changed: this program keeps the old one.
+    pub statics: bool,
     /// Functions that no longer exist.
     pub gone: Vec<FunctionId>,
     /// Only files that no `mod` references changed.
@@ -780,7 +782,7 @@ impl<'db> Machine<'db> {
         self.look_at_modules(moved, files, &mut r);
         self.version.set(self.version.get() + 1);
         self.cx.refresh();
-        let Some(gone) = self.gone(&mut r) else { return r };
+        let Some(gone) = self.gone(files, &mut r) else { return r };
 
         let start = Instant::now();
         unsafe {
@@ -876,13 +878,25 @@ impl<'db> Machine<'db> {
         }
     }
     /// Bodies that no longer exist, forgotten everywhere. `None`: the program must be restarted.
-    fn gone(&self, r: &mut Report) -> Option<HashSet<InferBodyId<'db>>> {
+    fn gone(&self, files: &[Edit], r: &mut Report) -> Option<HashSet<InferBodyId<'db>>> {
         // Asking rust-analyzer about them would make it panic. A dependency loses nothing, and
         // checking it would rebuild the tree of all its files.
         let mut modules: HashMap<base_db::Crate, HashSet<ModuleId>> = HashMap::new();
         let mut nodes: HashMap<(HirFileId, span::ErasedFileAstId), bool> = HashMap::new();
+        // When only bodies changed, what the other files define is still there: checking it all would take longer than the
+        // rest of the reload.
+        let (wide, mut edited) = (r.wide, HashMap::<HirFileId, bool>::new());
+        let mut within = |p: &Place| {
+            p.nodes.iter().any(|(f, _)| {
+                *edited.entry(*f).or_insert_with(|| {
+                    let f = f.original_file(self.cx.db).file_id(self.cx.db);
+                    files.iter().any(|e| e.file == f)
+                })
+            })
+        };
         let mut lost = |p: &Place| {
             self.is_local(p.krate)
+                && (wide || within(p))
                 && (!modules
                     .entry(p.krate)
                     .or_insert_with(|| crate_def_map(self.cx.db, p.krate).modules().map(|m| m.0).collect())
@@ -1021,6 +1035,7 @@ impl<'db> Machine<'db> {
                 InferBodyId::DefWithBodyId(DefWithBodyId::StaticId(s)) => {
                     let name = StaticSignature::of(self.cx.db, s).name.as_str().to_owned();
                     if self.constants.borrow().contains_key(&Inst::Static(s)) {
+                        r.statics = true;
                         r.warnings.push(format!("the new initial value of {name} needs a restart"));
                     }
                 }

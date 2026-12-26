@@ -18,7 +18,7 @@ use hir_ty::{
 use rustc_type_ir::{ExistentialPredicate, TypeSuperVisitable, TypeVisitable, TypeVisitor, inherent::IntoKind};
 
 use crate::{
-    code::{Entry, To, resolve},
+    code::{Code, Entry, Op, To, resolve},
     il::Inst,
     interp::Machine,
 };
@@ -215,6 +215,10 @@ impl<'a, 'db> Prints<'a, 'db> {
     }
 }
 
+fn is_machine(c: &Code<'_>) -> bool {
+    matches!(c.ops.first(), Some(Op::Jit { .. }))
+}
+
 impl<'db> Machine<'db> {
     /// A value of type `t` becomes a `dyn`.
     pub(crate) fn note_object(&self, t: Ty<'db>, object: Ty<'db>) {
@@ -256,21 +260,62 @@ impl<'db> Machine<'db> {
             }
         }
     }
+    /// Number of translations and compilations made so far.
+    pub fn work(&self) -> (usize, u32) {
+        (self.translated.load(std::sync::atomic::Ordering::Relaxed), self.compiled.get())
+    }
     /// Translated functions, hence called at least once or prepared, for `prepare`.
     pub fn used(&self) -> Vec<u64> {
+        self.prints(|_| true)
+    }
+    /// Those that became machine code, for `heat`.
+    pub fn hot(&self) -> Vec<u64> {
+        self.prints(is_machine)
+    }
+    fn prints(&self, which: impl Fn(&Code<'db>) -> bool) -> Vec<u64> {
         self.locked(|| {
             let mut p = Prints::new(self);
             let mut v: Vec<u64> = self
                 .entries
                 .borrow()
                 .values()
-                .filter(|e| e.code.get().is_some())
+                .filter(|e| e.code.get().is_some_and(&which))
                 .map(|e| self.known_print(&e.inst).unwrap_or_else(|| p.inst(&e.inst)))
                 .collect();
             v.sort();
             v.dedup();
             v
         })
+    }
+    /// Turns these functions into machine code, if they are translated, for about `budget`. True when nothing remains.
+    pub fn heat(&self, wanted: &HashSet<u64>, budget: Duration) -> bool {
+        let end = Instant::now() + budget;
+        let mut asked = vec![];
+        let done = self.locked(|| {
+            let mut p = Prints { m: self, memo: std::mem::take(&mut self.virtuals.borrow_mut().1) };
+            let all: Vec<&'db Entry<'db>> = self.entries.borrow().values().copied().collect();
+            let mut done = true;
+            for e in all {
+                let Some(c) = e.code.get().filter(|c| !is_machine(c) && !c.settled.get()) else { continue };
+                if !wanted.contains(&p.inst(&e.inst)) {
+                    continue;
+                }
+                if Instant::now() > end {
+                    done = false;
+                    break;
+                }
+                let c = self.speed_up(e, c);
+                if c.opt.is_some() {
+                    self.compile_alone(c);
+                    asked.push(c);
+                }
+            }
+            self.virtuals.borrow_mut().1 = p.memo;
+            done
+        });
+        crate::jit::settle();
+        self.locked(|| asked.iter().for_each(|c| self.compile_alone(c)));
+        done
     }
     /// Translates ahead of time the functions of `wanted`, for about `budget`. True when nothing remains.
     /// Only runs constants. `tried`: what has already been seen, failures included: those will be tried again at the call.

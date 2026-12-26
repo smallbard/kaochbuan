@@ -133,6 +133,8 @@ fn main_of(db: &RootDatabase, bin: Option<&str>) -> anyhow::Result<(hir_def::Fun
 
 /// Reopens the program from scratch, in place of this process.
 fn restart(why: &str) -> ! {
+    // The process of a target: the one that started it reopens them all.
+    test::again(why);
     // In a session, the client is the one that asks for the program again.
     base::again(why);
     eprintln!("[kaochbuan] restarting: {why}");
@@ -284,7 +286,7 @@ struct Reloader<'a> {
 }
 impl<'a> Reloader<'a> {
     fn new(
-        o: &'a Options,
+        project: &'a Path,
         vm: &'a Shared,
         vfs: &'a mut vfs::Vfs,
         main: hir_def::FunctionId,
@@ -292,27 +294,28 @@ impl<'a> Reloader<'a> {
         let known: HashMap<PathBuf, vfs::FileId> = vfs
             .iter()
             .filter_map(|(f, p)| Some((kaochbuan::project::real(p.as_path()?.as_ref()), f)))
-            .filter(|(p, f)| ours(&o.project, p) && vfs.exists(*f))
+            .filter(|(p, f)| ours(project, p) && vfs.exists(*f))
             .collect();
         let mut dirs: Vec<PathBuf> = known.keys().filter_map(|p| p.parent().map(Path::to_owned)).collect();
         dirs.extend(
-            std::fs::read_dir(&o.project)?.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !watch::skipped(p)),
+            std::fs::read_dir(project)?.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !watch::skipped(p)),
         );
         dirs.sort();
         // A folder is watched with its subfolders.
         let dirs = dirs.into_iter().fold(vec![], |mut v: Vec<PathBuf>, d| {
-            if d != o.project && v.last().is_none_or(|l| !d.starts_with(l)) {
+            if d != project && v.last().is_none_or(|l| !d.starts_with(l)) {
                 v.push(d);
             }
             v
         });
-        let sources = watch::Sources::new(&o.project, &dirs)?;
-        Ok(Reloader { project: &o.project, vm, vfs, main, sources, known, todo: BTreeSet::new() })
+        let sources = watch::Sources::new(project, &dirs)?;
+        Ok(Reloader { project, vm, vfs, main, sources, known, todo: BTreeSet::new() })
     }
-    /// Waits for modifications and adds them to those that remain; returns the time of the first one.
-    fn wait(&mut self) -> Instant {
+    /// Waits for modifications and adds them to those that remain; returns the time of the first one. `None`: nothing
+    /// changed `within` this time.
+    fn wait(&mut self, within: Option<Duration>) -> Option<Instant> {
         let (project, known) = (self.project, &self.known);
-        let (paths, seen) = self.sources.next(|p| {
+        let (paths, seen) = self.sources.next(within, |p| {
             ours(project, p)
                 && !(p.is_dir() && watch::skipped(p))
                 && (is_c(p)
@@ -321,7 +324,7 @@ impl<'a> Reloader<'a> {
                     || is(p, "toml")
                     || p.is_dir()
                     || known.keys().any(|k| k.starts_with(p)))
-        });
+        })?;
         // Cargo will rebuild the library at the next load; the one that is loaded cannot be replaced.
         if let Some(p) = paths.iter().find(|p| {
             p.file_name().is_some_and(|n| n == "build.rs") && known.contains_key(*p)
@@ -344,7 +347,7 @@ impl<'a> Reloader<'a> {
                 self.todo.extend(known.keys().filter(|k| k.starts_with(&p) && !k.exists()).cloned());
             }
         }
-        seen
+        Some(seen)
     }
     /// Reads the modified files. `None`: one of them is half written, everything will be taken up again next time.
     fn read(&mut self) -> Option<Vec<File>> {
@@ -384,11 +387,15 @@ impl<'a> Reloader<'a> {
             }
         }
     }
+    /// Reads the modified files and prepares them for the machine. Empty: nothing to apply for now.
+    fn edits(&mut self) -> Vec<Edit> {
+        let Some(files) = self.read() else { return vec![] };
+        edits(self.vfs, &mut self.known, files)
+    }
     /// Waits for modifications and applies them. True if the program is no longer the same.
     fn turn(&mut self) -> bool {
-        let seen = self.wait();
-        let Some(files) = self.read() else { return false };
-        let edits = edits(self.vfs, &mut self.known, files);
+        let Some(seen) = self.wait(None) else { return false };
+        let edits = self.edits();
         if edits.is_empty() {
             return false;
         }
@@ -420,7 +427,7 @@ fn watch(
     args: &[CString],
 ) -> anyhow::Result<i32> {
     let vm = Shared(vm, db);
-    let mut reloader = Reloader::new(o, &vm, vfs, main)?;
+    let mut reloader = Reloader::new(&o.project, &vm, vfs, main)?;
     // Number of versions applied.
     let state = (Mutex::new(0u64), Condvar::new());
     std::thread::scope(|s| {

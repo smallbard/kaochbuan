@@ -38,6 +38,7 @@ mod simd;
 mod source;
 mod sync;
 mod ty;
+mod type_name;
 
 pub use interp::{Fault, Machine, traps};
 pub use jit::settle;

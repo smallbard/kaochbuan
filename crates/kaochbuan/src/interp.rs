@@ -465,7 +465,7 @@ impl<'db> Machine<'db> {
         }
         if c.stale.get() { None } else { c.machine.get() }
     }
-    fn compile_alone(&self, c: &'db Code<'db>) {
+    pub(crate) fn compile_alone(&self, c: &'db Code<'db>) {
         if c.stale.get() || c.settled.get() {
             return;
         }
@@ -503,7 +503,7 @@ impl<'db> Machine<'db> {
     }
     /// Optimizes a function, after those it calls and that have already been used.
     #[cold]
-    fn speed_up(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> {
+    pub(crate) fn speed_up(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> {
         if self.optimize && !c.stale.get() { self.locked(|| self.speed_up_alone(e, c)) } else { c }
     }
     fn speed_up_alone(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> {
@@ -806,7 +806,8 @@ impl<'db> Machine<'db> {
     }
     fn c_symbol(&self, name: &str, link: impl FnOnce() -> Vec<crate::libs::Lib>) -> Res<Option<usize>> {
         let r = self.libs.find(name, link);
-        if self.preparing.get() && !matches!(r, Ok(Some(_))) {
+        // In a base, which does not know yet for which project.
+        if self.preparing.get() && !self.libs.has_project() && !matches!(r, Ok(Some(_))) {
             self.lacking.set(self.lacking.get() + 1);
         }
         r

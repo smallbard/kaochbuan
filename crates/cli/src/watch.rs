@@ -1,7 +1,7 @@
 //! Watching the sources.
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
     time::{Duration, Instant},
 };
 
@@ -56,13 +56,21 @@ impl Sources {
         }
         Ok(Sources { project: project.to_owned(), events, watcher: w })
     }
-    /// Waits for the next burst of modifications.
-    pub fn next(&mut self, wanted: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, Instant) {
+    /// Waits for the next burst of modifications. `None`: nothing changed `within` this time.
+    pub fn next(
+        &mut self,
+        within: Option<Duration>,
+        wanted: impl Fn(&Path) -> bool,
+    ) -> Option<(Vec<PathBuf>, Instant)> {
+        let end = within.map(|d| Instant::now() + d);
         let first = loop {
-            match self.events.recv() {
+            let left = end.map_or(Duration::from_secs(3600), |e| e.saturating_duration_since(Instant::now()));
+            match self.events.recv_timeout(left) {
                 Ok(p) if wanted(&p) => break p,
                 Ok(_) => {}
-                Err(_) => std::thread::sleep(Duration::from_secs(3600)),
+                Err(RecvTimeoutError::Timeout) if end.is_some() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(left),
             }
         };
         let seen = Instant::now();
@@ -79,6 +87,6 @@ impl Sources {
             let _ = self.watcher.watch(d, RecursiveMode::Recursive);
         }
         crate::check::changed();
-        (all, seen)
+        Some((all, seen))
     }
 }

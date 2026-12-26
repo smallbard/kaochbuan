@@ -69,6 +69,9 @@ impl Libs {
     pub fn of(project: &Path) -> Libs {
         Libs { project: Some(project.to_owned()), state: Default::default() }
     }
+    pub fn has_project(&self) -> bool {
+        self.project.is_some()
+    }
     /// A library of the project is loaded.
     pub fn used(&self) -> bool {
         self.state.borrow().loaded.iter().any(|l| l.fixed)

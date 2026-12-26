@@ -1,9 +1,13 @@
 //! `kaochbuan test`: the same verdicts as `cargo test`, and nothing left out in silence.
 mod common;
 
-use std::process::{Command, Output};
+use std::{
+    process::{Child, Command, Output},
+    sync::mpsc::Receiver,
+    time::Duration,
+};
 
-use common::{Sample, alone, kaochbuan, package, text};
+use common::{Sample, alone, follow, kaochbuan, package, text};
 
 const LIB: &str = r##"
 //! ```
@@ -151,4 +155,130 @@ fn no_false_success() {
         "{}",
         text(&o.stderr)
     );
+    let p = Sample::new(
+        "test-own-harness",
+        &[
+            ("Cargo.toml", &alone("sample", "[lib]\nharness = false # comment\n")),
+            ("src/lib.rs", "#[cfg(test)] fn main() {}\n#[test] fn one() {}\n"),
+        ],
+    );
+    let o = vm(&p, &["--no-check"]);
+    assert!(
+        text(&o.stderr).contains("not run: unit tests of src/lib.rs: has its own test harness"),
+        "{}",
+        text(&o.stderr)
+    );
+}
+
+/// `--watch`: what it writes, until the tests of a target are over.
+struct Watch {
+    child: Child,
+    lines: Receiver<String>,
+}
+impl Watch {
+    fn new(p: &Sample, args: &[&str]) -> Watch {
+        let mut c = kaochbuan();
+        c.args(["test", "--watch", "--no-check"]).args(args).current_dir(&p.dir);
+        let (child, lines) = follow(&mut c);
+        Watch { child, lines }
+    }
+    /// Everything until a line that contains `end`.
+    fn until(&self, end: &str) -> String {
+        let mut all = String::new();
+        loop {
+            match self.lines.recv_timeout(Duration::from_secs(60)) {
+                Ok(l) => all += &format!("{l}\n"),
+                Err(e) => panic!("no `{end}`: {e}\n{all}"),
+            }
+            if all.lines().next_back().is_some_and(|l| l.contains(end)) {
+                // The two outputs do not have the same pipe.
+                while let Ok(l) = self.lines.recv_timeout(Duration::from_millis(100)) {
+                    all += &format!("{l}\n");
+                }
+                return all;
+            }
+        }
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn watched_tests_follow_the_sources() {
+    let lib = |body: &str, tests: &str| {
+        format!(
+            "mod other;\npub struct Shape {{ pub side: u8 }}\npub fn area(s: &Shape) -> u32 {{ {body} }}\npub fn unused() -> u32 {{ 1 }}\n#[cfg(test)] mod tests {{ use super::*;\n{tests}\n}}\n"
+        )
+    };
+    let (good, one) =
+        ("s.side as u32 * s.side as u32", "#[test] fn square() { assert_eq!(area(&Shape { side: 3 }), 9) }");
+    // Everything that a test leaves behind and that the next run must not see.
+    let messy = "#[test] fn messy() { use std::sync::atomic::*; static N: AtomicU32 = AtomicU32::new(0); assert_eq!(N.fetch_add(1, Ordering::SeqCst), 0); std::env::set_current_dir(\"/\").unwrap(); let l = std::net::TcpListener::bind(\"127.0.0.1:0\").unwrap(); std::thread::spawn(move || l.accept()); }";
+    let two = format!("{one} {messy}");
+    let p = Sample::new(
+        "test-watch",
+        &[("Cargo.toml", &alone("sample", "")), ("src/lib.rs", &lib(good, &two)), ("src/other.rs", "")],
+    );
+    let w = Watch::new(&p, &["--lib"]);
+    let expect = |end: &str, wanted: &[&str]| {
+        let all = w.until(end);
+        for l in wanted {
+            assert!(all.contains(l), "`{l}` not in {all}");
+        }
+        all
+    };
+    expect(": ok, in", &["test tests::square ... ok", "test tests::messy ... ok"]);
+    p.write("src/lib.rs", &lib("s.side as u32 * 4", &two));
+    expect(": failed, in", &["test tests::square ... FAILED", "test tests::messy ... ok", "left: 12"]);
+    p.write("src/lib.rs", &lib(good, &two));
+    expect(": ok, in", &["test tests::square ... ok", "test tests::messy ... ok"]);
+    // The list of tests follows: one appears, then another one disappears.
+    let new = format!("{two} #[test] fn new() {{ assert_eq!(unused(), 1) }}");
+    p.write("src/lib.rs", &lib(good, &new));
+    expect(": ok, in", &["test tests::new ... ok", "3 passed"]);
+    let new = new.replace(messy, "");
+    p.write("src/lib.rs", &lib(good, &new));
+    expect(": ok, in", &["test tests::new ... ok", "2 passed"]);
+    // A type changes: here, no run in progress can hold a value of the old one.
+    p.write("src/lib.rs", &lib(good, &new).replace("side: u8", "side: u64"));
+    let all = expect(": ok, in", &["type Shape changed", "2 passed"]);
+    assert!(!all.contains("restarting"), "{all}");
+    // A syntax error does not lose anything, and a run that never ends gives way to the next version.
+    p.write("src/lib.rs", "pub fn area(");
+    expect("the previous version keeps running", &[]);
+    p.write("src/lib.rs", &lib("loop {}", &new));
+    expect("running 2 tests", &[]);
+    p.write("src/lib.rs", &lib(good, &new));
+    expect(": ok, in", &["2 passed"]);
+}
+
+/// Tests that do not use what changed are not run again, and this is said.
+#[test]
+fn watched_tests_unused_change() {
+    let lib = |n: u32| {
+        format!(
+            "pub fn used() -> u32 {{ 1 }}\npub fn unused() -> u32 {{ {n} }}\n#[test] fn one() {{ assert_eq!(used(), 1) }}\n"
+        )
+    };
+    let p = Sample::new("test-watch-unused", &[("Cargo.toml", &alone("sample", "")), ("src/lib.rs", &lib(1))]);
+    let w = Watch::new(&p, &[]);
+    w.until(": ok, in");
+    // Until the process has all that the tests use, it runs them each time.
+    let mut last = String::new();
+    for n in 2..30 {
+        std::thread::sleep(Duration::from_millis(500));
+        p.write("src/lib.rs", &lib(n));
+        last = w.until("unit tests of src/lib.rs: ");
+        if last.contains("not run again, they do not use what changed") {
+            break;
+        }
+    }
+    assert!(last.contains("not run again, they do not use what changed"), "{last}");
+    p.write("src/lib.rs", &lib(1).replace("{ 1 }\npub fn unused", "{ 2 }\npub fn unused"));
+    let all = w.until(": failed, in");
+    assert!(all.contains("test one ... FAILED"), "{all}");
 }

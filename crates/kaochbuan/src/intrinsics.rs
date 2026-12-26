@@ -350,6 +350,14 @@ pub fn native<'db>(
                 Ok(())
             })
         }
+        "type_name" => {
+            let s: &'static str = crate::type_name::type_name(cx, ty()?).leak();
+            Rc::new(move |_, d| unsafe {
+                us_w(d, s.as_ptr() as usize);
+                us_w(d.add(8), s.len());
+                Ok(())
+            })
+        }
         "type_id_eq" => {
             let n = cx.size(tys[0])?;
             Rc::new(move |a, d| unsafe {
@@ -743,7 +751,8 @@ pub fn simple<'db>(
         | "assert_zero_valid"
         | "assert_mem_uninitialized_valid" => Ok(Some(vec![])),
         "likely" | "unlikely" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: 1 }])),
-        "transmute" | "transmute_unchecked" | "black_box" => {
+        // The last two are the methods of `FnPtr`.
+        "transmute" | "transmute_unchecked" | "black_box" | "as_ptr" | "from_ptr" => {
             Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: cx.size(ret)? }]))
         }
         "atomic_load" => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: atomic_size(cx, ret)? }])),

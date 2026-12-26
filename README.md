@@ -109,7 +109,7 @@ functions that it awaits directly.
 
     kaochbuan run   [options] [<project>] [-- <arguments>]
     kaochbuan watch [options] [<project>] [-- <arguments>]
-    kaochbuan test  [<filter>] [-- <options of libtest>]
+    kaochbuan test  [--watch] [<filter>] [-- <options of libtest>]
     kaochbuan list | stop | clean
 
 `<project>` is the current directory by default. `list` shows what the service keeps in memory, and `stop` stops it.
@@ -139,8 +139,11 @@ The variables used to debug kaochbuan itself are in [`bench/README.md`](bench/RE
 ### Tests
 
 `kaochbuan test` runs the unit and integration tests of the package in the current directory, with the options and the output
-of `cargo test`. It names what it leaves to cargo, such as documentation tests. It is on trial, and slower than `cargo test`
-for now: see [ADR 0004](docs/adr/0004-running-tests.md).
+of `cargo test`. It names what it leaves to cargo, such as documentation tests.
+
+With `--watch`, it stays there and runs them again after each modification, unless they do not use what changed. This is where
+time is saved, on large packages: a single run is slower than `cargo test`. Snapshot tests made with `insta` do not work yet.
+The command is on trial: see [ADR 0004](docs/adr/0004-running-tests.md) for the measurements and the limits.
 
 ### Errors of rustc
 

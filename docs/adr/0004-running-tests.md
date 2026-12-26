@@ -1,6 +1,6 @@
 # ADR 0004: `kaochbuan test` hands the tests to `libtest`
 
-- **Status:** on trial. Step 1 done; its results decide whether the others follow.
+- **Status:** on trial. Single runs and `--watch` are done.
 - **Date:** 2026-12-26
 
 ## Decision
@@ -11,30 +11,48 @@
    compiles a library twice for the same reason.
 3. **Nothing is left out in silence.** What is not run is named, a test that reached code that cannot run never counts as a
    success, and the exit code also depends on `cargo check --tests`.
+4. **With `--watch`, the process of a target never runs anything.** It keeps the translated code, follows the sources, and
+   creates a new process by `fork` for each run. Nothing of a run reaches the next one: statics, threads, current directory.
+   A change stops the run in progress, even if it would never have ended.
+5. **A run tells what it had to translate and compile**, and the process of the target does the same work once and for all.
+   Without the machine code, each run would interpret again the initialization that all the tests wait for.
+6. **A change of type does not restart anything**: no value of the old type is alive, so only the code that uses it goes away.
+7. **Tests that do not use what changed are not run again**, only if the process has all that the last run used.
 
 Left to cargo: documentation tests, targets that need a compiled binary (`CARGO_BIN_EXE_…`), crates that replace `test`.
 
-## Results of step 1
+## Results of single runs
 
 On eight public packages (semver, indexmap, bstr, itoa, serde_json, and globset, ignore and searcher of ripgrep), the 933
-tests that both run give the same verdict.
+tests that both run give the same verdict. But loading takes 2.5 to 8 s, then `libtest` and the tests are translated: from
+5 s for one test of semver to 14 s for all those of indexmap, where `cargo test` needs 0.2 and 0.5 s.
 
-Time after a modification, medians of 2 or 3 measurements on 2026-12-26. "Again" runs the tests a second time in a machine
-that stays loaded: it is what a `--watch` would cost, without the reload itself.
+## Results of `--watch`
 
-| | `cargo test` | `kaochbuan test` | Again |
-|---|---|---|---|
-| semver, one test | 0.2 s | 5.0 s | 0.02 to 0.07 s |
-| serde_json, `--test test` | not measured | not measured | 0.09 to 0.25 s, one test fails |
-| indexmap, library and integration tests | 0.5 s | 14.1 s | 0.05 to 0.11 s, library only |
-| ignore, library and integration tests | 0.4 s | 12.5 s | 0.10 to 0.21 s, library only |
-| `hir-ty` of rust-analyzer, almost no test | 2.1 s | 11.6 s | less than 0.04 s |
+Time from the writing of the file to the verdict, after a change in the body of a function, on 2026-12-26. Medians of 3
+measurements, except where a single one is given as such.
 
-- **A single run loses everywhere**: loading takes 2.5 to 8 s, then the first run translates `libtest` and the tests.
-- **Only a machine that stays loaded can win**, and mostly on large packages, where cargo needs seconds.
+| | `cargo test` | `--watch` |
+|---|---|---|
+| ruff_linter, one test | 4.0 s | 0.63 s |
+| ruff_linter, the 93 tests of `pyflakes` | 4.0 s | 2.9 s, but half of them fail: see the limits |
+| indexmap, 140 tests (single measurement) | 0.5 s with the integration tests | 0.50 s |
+| ignore, 141 tests (single measurement) | 0.4 s with the integration tests | 1.2 s |
+
+Other changes, for one test of ruff_linter (single measurements): 1.7 s for a new test or a type that changes, 0.1 to 0.9 s
+to find that the test does not use the change. The start takes 15 s, and the processes hold about 2.7 GB, largely shared.
+
+- **It pays on large packages**, where cargo spends seconds on compiling and linking, and for a few tests.
+- **It does not pay on small ones**, where cargo needs less than half a second.
+- **Tests that compute a lot lose part of the gain**: the code runs more slowly than that of rustc.
 
 ## Known limits
 
-- `syntax`, of rust-analyzer, does not run: `as_ptr` on an `unsafe fn` pointer is missing.
-- The tests of nushell, which have their own harness, made the machine panic endlessly. Cause not found.
+- Tests with `insta`, or that rely on `line!()`, `file!()` or `module_path!()`: rust-analyzer gives these macros a dummy
+  value. `insta` then looks for its snapshots in the wrong place, fails, and writes new files next to the sources.
+- Code registered before `main` (`inventory`, `ctor`) is not run: most tests of rust-analyzer fail for this reason.
+- A C library with a lot of thread-local memory, such as jemalloc, can be refused by the libc. ruff_linter was measured with
+  `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
+- A library or a binary with `harness = false` is not run.
 - A development dependency that itself uses the tested library is not seen: rust-analyzer refuses the cycle.
+- The snapshots and the other files that tests read are not watched.

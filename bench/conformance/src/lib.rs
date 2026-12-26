@@ -599,6 +599,21 @@ cases! {
         iters => |t| { let a = [3u64, 1, 4, 1, 5]; t.p(a.iter().zip(a.iter().skip(1)).filter(|(x, y)| x < y).count() as u64); t.p(a.windows(2).map(|w| w[0] * w[1]).sum()); t.p(a.iter().enumerate().min_by_key(|(_, x)| **x).unwrap().0 as u64); t.p(a.iter().take_while(|x| **x != 4).count() as u64); t.p(a.iter().rev().position(|x| *x == 1).unwrap() as u64); t.p((1..4u64).flat_map(|i| (0..i).map(move |j| i * j)).sum()); let mut p = a.iter().peekable(); let mut n = 0; while let Some(x) = p.next() { if p.peek().is_some_and(|y| *y > x) { n += 1; } } t.p(n); t.p(a.iter().any(|x| *x == 5) as u64); t.p((0..10u64).chain(20..22).skip_while(|x| *x < 8).fold(0, |s, x| s * 3 + x)); }
         text => |t| { t.p("héé".chars().rev().map(|c| c as u64).sum()); t.p("a,b,,c".split(',').count() as u64); t.p("  x y ".trim().len() as u64); t.p("-123".parse::<i64>().unwrap() as u64); t.p("2.5".parse::<f64>().unwrap().to_bits()); t.p('f'.to_digit(16).unwrap() as u64); t.p("z9".bytes().fold(0, |a, b| a * 256 + b as u64)); t.p("abc".cmp("abd") as i8 as u64); t.p("x".parse::<u8>().is_err() as u64); t.p("é".is_char_boundary(1) as u64); }
         numbers => |t| { t.p(7u64.pow(3)); t.p(10u32.isqrt() as u64); t.p((-7i32).div_euclid(2) as u64); t.p(200u8.checked_mul(2).is_none() as u64); t.p(u8::try_from(300i32).is_err() as u64); t.p(12345u32.reverse_bits() as u64); t.p(5i8.signum() as u64); t.p(i16::from_str_radix("-7f", 16).unwrap() as u64); t.p((3.7f32 as i8) as u64); t.p((0.1f32 + 0.2f32) as f64 as u64); t.p(1e300f64.powi(2).is_infinite() as u64); t.p((-1i128 as u128 >> 100) as u64); t.p(9u64.abs_diff(20)); t.p(1u64.leading_zeros() as u64); }
+        foreign_comparisons => |t| {
+            macro_rules! all { ($($x:ident)*) => { $(t.p(((3 as $x) == foreign::V(3)) as u64 + (((3 as $x) < foreign::V(4)) as u64) * 2);)* } }
+            all!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64);
+        }
+        type_names => |t| {
+            use std::any::{type_name, type_name_of_val};
+            fn of<T>(_: T) -> &'static str { type_name::<T>() }
+            for n in [type_name::<u8>(), type_name::<Option<String>>(), type_name::<&mut [(char, [i32; 3])]>(), type_name::<std::collections::HashMap<&str, ()>>(), type_name::<*const (f32,)>(), type_name::<crate::T>(), type_name::<Box<dyn std::fmt::Debug + Send>>(), type_name::<dyn Fn(u8) -> bool>(), type_name::<dyn Iterator<Item = u8>>(), type_name::<fn(u8, char) -> u64>(), type_name::<unsafe fn()>(), type_name_of_val("x"), of(std::mem::size_of::<u8>), of(crate::speed::arith)] { t.p(fnv(n.as_bytes())); }
+        }
+        fn_pointers => |t| {
+            fn a() {} fn b(_: u8) -> u8 { 1 } unsafe fn c(_: *const ()) {}
+            let (x, y): (fn(), fn(u8) -> u8) = (a, b); let z: unsafe fn(*const ()) = c;
+            t.p((x == a as fn()) as u64); t.p((z == c as unsafe fn(*const ())) as u64); t.p((format!("{y:?}") == format!("{:p}", b as *const ())) as u64);
+            t.p(std::collections::HashSet::from([z, c, z]).len() as u64); t.p((z as usize == c as *const () as usize) as u64);
+        }
         // Like the events of `tracing`: each one contains the address of the other.
         type_ids => |t| {
             use std::any::{Any, TypeId};
@@ -925,6 +940,26 @@ cases! {
             while left > 0 { for f in &mut v { if let Some(x) = f && let Some(r) = step(x.as_mut()) { h = h.wrapping_mul(1_000_003).wrapping_add(r); *f = None; left -= 1; } } } t.p(h);
         }
     }
+}
+
+/// Seen from `core`, each of these types can only be compared to itself.
+mod foreign {
+    pub struct V(pub u64);
+    macro_rules! all {
+        ($($x:ident)*) => { $(
+            impl PartialEq<V> for $x {
+                fn eq(&self, v: &V) -> bool {
+                    *self as u64 == v.0
+                }
+            }
+            impl PartialOrd<V> for $x {
+                fn partial_cmp(&self, v: &V) -> Option<std::cmp::Ordering> {
+                    (*self as u64).partial_cmp(&v.0)
+                }
+            }
+        )* };
+    }
+    all!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64);
 }
 
 /// Struct and field restricted to two different modules: the constructor follows the narrower one.

@@ -14,9 +14,13 @@ pub fn enable(db: &mut RootDatabase, k: Crate) {
 pub fn has_feature(db: &RootDatabase, k: Crate, name: &str) -> bool {
     k.cfg_options(db).check_atom(&CfgAtom::KeyValue { key: sym::feature, value: Symbol::intern(name) })
 }
-/// Adds this text to the root module of the crate.
-pub fn append(db: &mut RootDatabase, k: Crate, text: &str) {
+/// Adds this text to the root module of the crate. Returns the file, and its text without the addition.
+pub fn append(db: &mut RootDatabase, k: Crate, text: &str) -> (vfs::FileId, String) {
     let file = k.data(db).root_file_id;
-    let all = format!("{}\n{text}", db.file_text(file).text(db));
-    db.set_file_text(file, &all);
+    let old = db.file_text(file).text(db).to_string();
+    db.set_file_text(file, &with(&old, text));
+    (file, old)
+}
+pub fn with(root: &str, harness: &str) -> String {
+    format!("{root}\n{harness}")
 }

@@ -3,6 +3,9 @@
 //! The project is loaded once. Each target then has its own process, created by `fork`, where only its crate is seen with
 //! `cfg(test)`: cargo compiles a library twice for the same reason. As rustc does with `--test`, this process adds a
 //! `main` that hands the test functions to `libtest`, whose options and output are thus those of `cargo test`.
+//!
+//! With `--watch`, the process of a target keeps the translated code and follows the sources, but never runs anything
+//! itself: each run is a new `fork`, that nothing of the previous ones can disturb.
 use std::{
     ffi::CString,
     fmt::Write,
@@ -15,7 +18,7 @@ use std::{
 use anyhow::{Context, bail};
 use base_db::{CrateOrigin, SourceDatabase, TargetKind};
 use hir::{Crate, DefWithBody, HasSource, ModuleDef};
-use hir_def::{DefWithBodyId, TEST_HARNESS as HARNESS};
+use hir_def::{DefWithBodyId, FunctionId, TEST_HARNESS as HARNESS};
 use hir_expand::attrs::{AstKeyValueMetaExt, expand_cfg_attr};
 use ide_db::RootDatabase;
 use kaochbuan::{
@@ -26,9 +29,12 @@ use syntax::ast::{self, HasAttrs};
 
 use crate::{Options, check};
 
+mod watch;
+pub use watch::again;
+
 /// Exit code of `cargo test` when a test fails.
 const FAILED: i32 = 101;
-const USAGE: &str = "usage: kaochbuan test [--project <folder>] [--lib] [--bin <name>] [--test <name>] [--no-fail-fast] [--quiet] [--no-check | --full-errors] [<filter>] [-- <options of libtest>]";
+const USAGE: &str = "usage: kaochbuan test [--project <folder>] [--lib] [--bin <name>] [--test <name>] [--watch | --no-fail-fast] [--quiet] [--no-check | --full-errors] [<filter>] [-- <options of libtest>]";
 
 struct Asked {
     options: Options,
@@ -52,6 +58,7 @@ fn parse(a: &[String]) -> anyhow::Result<Asked> {
             "--bin" => asked.targets.push(("bin", Some(a.next().context(USAGE)?))),
             "--test" => asked.targets.push(("test", Some(a.next().context(USAGE)?))),
             "--no-fail-fast" => asked.fail_fast = false,
+            "--watch" => o.watch = true,
             "--no-check" => o.check = false,
             "--full-errors" => o.full_errors = true,
             "--quiet" => o.quiet = true,
@@ -76,6 +83,8 @@ struct Target {
     features: Vec<String>,
     /// Its documentation can contain tests.
     documented: bool,
+    /// `harness = false`, which cargo does not tell.
+    own_harness: bool,
 }
 impl Target {
     /// What `cargo test` would write.
@@ -115,6 +124,7 @@ fn targets(project: &Path) -> anyhow::Result<Vec<Target>> {
     }
     let mut all = vec![];
     for p in &packages {
+        let manifest = std::fs::read_to_string(text(&p["manifest_path"])).unwrap_or_default();
         for t in list(&p["targets"]) {
             let kinds: Vec<String> = list(&t["kind"]).iter().map(text).collect();
             let kind = match kinds.first().map_or("", |k| k) {
@@ -131,6 +141,7 @@ fn targets(project: &Path) -> anyhow::Result<Vec<Target>> {
                     root: text(&t["src_path"]).into(),
                     features: list(&t["required-features"]).iter().map(text).collect(),
                     documented: t["doctest"] == true,
+                    own_harness: without_harness(&manifest, kind, &text(&t["name"])),
                 });
             }
         }
@@ -138,6 +149,21 @@ fn targets(project: &Path) -> anyhow::Result<Vec<Target>> {
     // The order of cargo.
     all.sort_by_key(|t| (t.dir.clone(), ["lib", "bin", "test"].iter().position(|k| *k == t.kind), t.name.clone()));
     Ok(all)
+}
+
+/// Does the section of this target, in `Cargo.toml`, contain `harness = false`?
+fn without_harness(manifest: &str, kind: &str, name: &str) -> bool {
+    let section = if kind == "lib" { "[lib]".to_owned() } else { format!("[[{kind}]]") };
+    let plain = |l: &str| l.split('#').next().unwrap_or_default().replace([' ', '\t'], "").replace('\'', "\"");
+    let lines: Vec<String> = manifest.lines().map(plain).collect();
+    lines
+        .split(|l| l.starts_with('['))
+        .zip(std::iter::once("").chain(lines.iter().filter(|l| l.starts_with('[')).map(String::as_str)))
+        .any(|(body, head)| {
+            head == section
+                && body.iter().any(|l| l == "harness=false")
+                && (kind == "lib" || body.contains(&format!("name=\"{name}\"")))
+        })
 }
 
 /// Text of the files of the crate, its modules only.
@@ -245,7 +271,7 @@ fn harness(tests: &[String]) -> String {
 }
 
 /// `main` declared by this module.
-fn main_in(db: &RootDatabase, m: hir::Module) -> Option<hir_def::FunctionId> {
+fn main_in(db: &RootDatabase, m: hir::Module) -> Option<FunctionId> {
     m.declarations(db).into_iter().find_map(|d| match d {
         ModuleDef::Function(f) if f.name(db).as_str() == "main" => {
             match DefWithBodyId::try_from(DefWithBody::from(f)) {
@@ -259,28 +285,14 @@ fn main_in(db: &RootDatabase, m: hir::Module) -> Option<hir_def::FunctionId> {
 
 /// In the process of this target: runs its tests, and gives the exit code.
 fn run(o: &Options, mut db: RootDatabase, k: Crate, t: &Target) -> anyhow::Result<i32> {
-    std::env::set_current_dir(&t.dir).with_context(|| t.dir.display().to_string())?;
-    let env: Vec<(String, String)> = base_db::Crate::from(k).env(&db).clone().into();
-    // No other thread is running yet.
-    for (k, v) in env.iter().filter(|(k, _)| k.starts_with("CARGO_") || k == "OUT_DIR") {
-        unsafe { std::env::set_var(k, v) }
-    }
+    settle_in(&db, k, t)?;
     harness::enable(&mut db, k.into());
     let tests = hir::attach_db(&db, || collect(&db, k));
     if !tests.is_empty() {
         harness::append(&mut db, k.into(), &harness(&tests));
     }
     let shared: &'static RootDatabase = Box::leak(Box::new(db));
-    let main = hir::attach_db(shared, || {
-        let root = k.root_module(shared);
-        if tests.is_empty() {
-            // A target with `harness = false` runs its own `main`.
-            return (t.kind == "test").then(|| main_in(shared, root)).flatten();
-        }
-        root.children(shared)
-            .find(|m| m.name(shared).is_some_and(|n| n.as_str() == HARNESS))
-            .and_then(|m| main_in(shared, m))
-    });
+    let main = hir::attach_db(shared, || entry(shared, k, t, !tests.is_empty()));
     let Some(main) = main else {
         if !tests.is_empty() {
             bail!("the tests cannot be found again");
@@ -290,17 +302,39 @@ fn run(o: &Options, mut db: RootDatabase, k: Crate, t: &Target) -> anyhow::Resul
         }
         return Ok(0);
     };
-    let args = std::iter::once(t.name.clone()).chain(o.args.iter().cloned()).map(CString::new);
-    let args: Vec<CString> = args.collect::<Result<_, _>>()?;
+    let args = crate::argv(t.name.clone(), o)?;
     // A test that cannot be translated fails like the others.
     let vm: &'static Machine<'static> = Box::leak(Machine::new(shared, k.into()).with_libs(&o.project).live());
-    let code = vm.main(main, &args).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    execute(vm, main, &args)
+}
+fn execute(vm: &Machine<'static>, main: FunctionId, args: &[CString]) -> anyhow::Result<i32> {
+    let before = kaochbuan::traps().len();
+    let code = vm.main(main, args).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     // It panics: enough for a `should_panic` test to pass.
-    let traps = kaochbuan::traps();
+    let traps = kaochbuan::traps().split_off(before);
     for t in &traps {
         eprintln!("[kaochbuan] code that cannot run: {t}");
     }
     Ok(if code == 0 && !traps.is_empty() { FAILED } else { code })
+}
+/// The `main` to run, with or without the harness.
+fn entry(db: &RootDatabase, k: Crate, t: &Target, harness: bool) -> Option<FunctionId> {
+    let root = k.root_module(db);
+    if !harness {
+        // A target with `harness = false` runs its own `main`.
+        return (t.kind == "test").then(|| main_in(db, root)).flatten();
+    }
+    root.children(db).find(|m| m.name(db).is_some_and(|n| n.as_str() == HARNESS)).and_then(|m| main_in(db, m))
+}
+/// Runs in the folder and with the variables of the package, as with cargo.
+fn settle_in(db: &RootDatabase, k: Crate, t: &Target) -> anyhow::Result<()> {
+    std::env::set_current_dir(&t.dir).with_context(|| t.dir.display().to_string())?;
+    let env: Vec<(String, String)> = base_db::Crate::from(k).env(db).clone().into();
+    // No other thread is running yet.
+    for (k, v) in env.iter().filter(|(k, _)| k.starts_with("CARGO_") || k == "OUT_DIR") {
+        unsafe { std::env::set_var(k, v) }
+    }
+    Ok(())
 }
 /// The same, in a process of its own: a test can change everything that belongs to it.
 fn apart(o: &Options, db: RootDatabase, k: Crate, t: &Target) -> anyhow::Result<(RootDatabase, i32)> {
@@ -332,6 +366,47 @@ fn apart(o: &Options, db: RootDatabase, k: Crate, t: &Target) -> anyhow::Result<
     }
 }
 
+/// The targets to run with their crate, and what is left out, with the reason.
+fn sort_out(front: &Front, all: Vec<Target>, whole: bool) -> (Vec<(Target, Crate)>, Vec<String>) {
+    let db = &front.db;
+    let (mut kept, mut skipped) = (vec![], vec![]);
+    for t in all {
+        let root = kaochbuan::project::logical(&t.root);
+        let found = hir::attach_db(db, || {
+            Crate::all(db).into_iter().find(|k| {
+                let data = base_db::Crate::from(*k).data(db);
+                let path = front.vfs.file_path(data.root_file_id);
+                t.matches(data.target_kind) && path.as_path().is_some_and(|p| AsRef::<Path>::as_ref(p) == root)
+            })
+        });
+        let Some(k) = found else {
+            skipped.push(format!("{}: not found by rust-analyzer", t.title()));
+            continue;
+        };
+        if let Some(f) = t.features.iter().find(|f| !harness::has_feature(db, k.into(), f)) {
+            skipped.push(format!("{}: needs the feature `{f}`", t.title()));
+            continue;
+        }
+        if t.kind == "test" && mentions(db, k, |t| t.contains("CARGO_BIN_EXE_")) {
+            skipped.push(format!("{}: needs a compiled binary of the package", t.title()));
+            continue;
+        }
+        // `test`, in this crate, must be the one of the standard library.
+        let own =
+            |d: &hir::CrateDependency| d.name.as_str() == "test" && !matches!(d.krate.origin(db), CrateOrigin::Lang(_));
+        // The `main` of an integration test is easy to find; elsewhere, it often comes from another crate.
+        if k.dependencies(db).iter().any(own) || t.own_harness && t.kind != "test" {
+            skipped.push(format!("{}: has its own test harness", t.title()));
+            continue;
+        }
+        if t.documented && whole && mentions(db, k, has_doc_tests) {
+            skipped.push(format!("documentation of {}: use `cargo test --doc`", t.name));
+        }
+        kept.push((t, k));
+    }
+    (kept, skipped)
+}
+
 pub fn main(args: &[String]) -> anyhow::Result<i32> {
     let Asked { options: o, targets: only, fail_fast } = parse(args)?;
     let t = Instant::now();
@@ -347,57 +422,31 @@ pub fn main(args: &[String]) -> anyhow::Result<i32> {
         }
         all.retain(|t| only.iter().any(|(k, n)| t.kind == *k && n.as_ref().is_none_or(|n| *n == t.name)));
     }
-    let Front { mut db, vfs, .. } = load(&o.project)?;
-    kaochbuan::names::resolve(&db, None);
+    let mut front = load(&o.project)?;
+    kaochbuan::names::resolve(&front.db, None);
     if !o.quiet {
         eprintln!("[kaochbuan] project loaded in {:.1?}", t.elapsed());
     }
     check::start(&o);
-    let mut skipped = vec![];
+    let (all, mut skipped) = sort_out(&front, all, only.is_empty());
+    if o.watch {
+        for s in &skipped {
+            eprintln!("[kaochbuan] not run: {s}");
+        }
+        return watch::all(&o, front, all);
+    }
     let mut failed = vec![];
-    for (i, t) in all.iter().enumerate() {
-        let root = kaochbuan::project::logical(&t.root);
-        let found = hir::attach_db(&db, || {
-            Crate::all(&db).into_iter().find(|k| {
-                let data = base_db::Crate::from(*k).data(&db);
-                let file = data.root_file_id;
-                t.matches(data.target_kind)
-                    && vfs.file_path(file).as_path().is_some_and(|p| AsRef::<Path>::as_ref(p) == root)
-            })
-        });
-        let Some(k) = found else {
-            skipped.push(format!("{}: not found by rust-analyzer", t.title()));
-            continue;
-        };
-        if let Some(f) = t.features.iter().find(|f| !harness::has_feature(&db, k.into(), f)) {
-            skipped.push(format!("{}: needs the feature `{f}`", t.title()));
-            continue;
-        }
-        if t.kind == "test" && mentions(&db, k, |t| t.contains("CARGO_BIN_EXE_")) {
-            skipped.push(format!("{}: needs a compiled binary of the package", t.title()));
-            continue;
-        }
-        // `test`, in this crate, must be the one of the standard library.
-        let own = |d: &hir::CrateDependency| {
-            d.name.as_str() == "test" && !matches!(d.krate.origin(&db), CrateOrigin::Lang(_))
-        };
-        if k.dependencies(&db).iter().any(own) {
-            skipped.push(format!("{}: has its own test harness", t.title()));
-            continue;
-        }
-        if t.documented && only.is_empty() && mentions(&db, k, has_doc_tests) {
-            skipped.push(format!("documentation of {}: use `cargo test --doc`", t.name));
-        }
+    for (i, (t, k)) in all.iter().enumerate() {
         if !o.quiet {
             eprintln!("[kaochbuan] {}", t.title());
         }
         let code;
-        (db, code) = apart(&o, db, k, t)?;
+        (front.db, code) = apart(&o, front.db, *k, t)?;
         if code != 0 {
             failed.push(t.title());
             if fail_fast {
                 skipped.extend(
-                    all[i + 1..].iter().map(|t| format!("{}: after a failure (see `--no-fail-fast`)", t.title())),
+                    all[i + 1..].iter().map(|t| format!("{}: after a failure (see `--no-fail-fast`)", t.0.title())),
                 );
                 break;
             }

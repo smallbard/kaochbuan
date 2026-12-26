@@ -691,6 +691,10 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
                 if method == "clone" {
                     return derived(Derived::Clone);
                 }
+                // `FnPtr`, that the compiler implements for all function pointers.
+                if [li.FnPtrAsPtr, li.FnPtrFromPtr].contains(&Some(f)) {
+                    return Ok(To::Native(f, ga));
+                }
                 bail!("no implementation of {method} for {self_ty:?}")
             }
             Either::Left(g) => return Ok(To::Inst(Inst::Fn(g, gargs))),

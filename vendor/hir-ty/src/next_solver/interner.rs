@@ -1018,7 +1018,7 @@ impl<'db> Interner for DbInterner<'db> {
         f: impl FnOnce(&mut rustc_type_ir::search_graph::GlobalCache<Self>) -> R,
     ) -> R {
         // We make sure to reinit the cache when constructing the Interner.
-        tls_cache::borrow_assume_valid(self.db, f)
+        tls_cache::borrow_assume_valid(self.db, self.krate, f)
     }
 
     fn canonical_param_env_cache_get_or_insert<R>(
@@ -2389,13 +2389,17 @@ mod tls_cache {
     use crate::db::HirDatabase;
 
     use super::DbInterner;
-    use base_db::Nonce;
+    use base_db::{Crate, Nonce};
+    use rustc_hash::{FxBuildHasher, FxHashMap};
     use rustc_type_ir::search_graph::GlobalCache;
     use salsa::Revision;
     use std::cell::RefCell;
 
     struct Cache {
-        cache: GlobalCache<DbInterner<'static>>,
+        // kaochbuan: one per crate. The solver only sees the impls of the crate that asks and of its dependencies: seen
+        // from `core`, `i16: PartialEq<_>` has a single answer, which is wrong in a crate that compares `i16` to its
+        // own type.
+        cache: FxHashMap<Option<Crate>, GlobalCache<DbInterner<'static>>>,
         revision: Revision,
         db_nonce: Nonce,
     }
@@ -2403,7 +2407,7 @@ mod tls_cache {
     impl Cache {
         const fn default() -> Cache {
             Cache {
-                cache: GlobalCache::new(),
+                cache: FxHashMap::with_hasher(FxBuildHasher),
                 revision: Revision::max(),
                 db_nonce: Nonce::invalid(),
             }
@@ -2418,7 +2422,7 @@ mod tls_cache {
         GLOBAL_CACHE.with_borrow_mut(|handle| {
             let (db_nonce, revision) = db.nonce_and_revision();
             if handle.revision != revision || db_nonce != handle.db_nonce {
-                *handle = Cache { cache: GlobalCache::default(), revision, db_nonce };
+                *handle = Cache { cache: FxHashMap::default(), revision, db_nonce };
             }
         })
     }
@@ -2426,6 +2430,7 @@ mod tls_cache {
     #[inline]
     pub(super) fn borrow_assume_valid<'db, T>(
         db: &'db dyn HirDatabase,
+        krate: Option<Crate>,
         f: impl FnOnce(&mut GlobalCache<DbInterner<'db>>) -> T,
     ) -> T {
         if cfg!(debug_assertions) {
@@ -2443,7 +2448,7 @@ mod tls_cache {
                 std::mem::transmute::<
                     &mut GlobalCache<DbInterner<'static>>,
                     &mut GlobalCache<DbInterner<'db>>,
-                >(&mut handle.cache)
+                >(handle.cache.entry(krate).or_default())
             })
         })
     }
