@@ -33,7 +33,7 @@ impl<'db> Virtuals<'db> {
 
 /// Recognizes a function from one process to another, with its generic parameters. Two functions that would be confused
 /// only cost a useless translation.
-struct Prints<'a, 'db> { m: &'a Machine<'db>, memo: Memo<'db> }
+pub(crate) struct Prints<'a, 'db> { m: &'a Machine<'db>, memo: Memo<'db> }
 /// Prints already computed, valid until the next reload.
 #[derive(Default)]
 struct Memo<'db> { types: HashMap<Ty<'db>, u64>, bodies: HashMap<InferBodyId<'db>, u64>, files: HashMap<HirFileId, u64> }
@@ -45,7 +45,8 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Parts<'_, '_, 'db> {
     fn visit_const(&mut self, c: Const<'db>) -> ControlFlow<()> { let s = format!("{c:?}"); if !s.contains("Id(") { s.hash(self.1); } ControlFlow::Continue(()) }
 }
 impl<'a, 'db> Prints<'a, 'db> {
-    fn new(m: &'a Machine<'db>) -> Self { Prints { m, memo: Memo::default() } }
+    pub(crate) fn machine(&self) -> &'a Machine<'db> { self.m }
+    pub(crate) fn new(m: &'a Machine<'db>) -> Self { Prints { m, memo: Memo::default() } }
     fn node(&mut self, (file, id): (HirFileId, span::ErasedFileAstId)) -> u64 {
         let db = self.m.cx.db;
         let f = *self.memo.files.entry(file).or_insert_with(|| {
@@ -57,13 +58,13 @@ impl<'a, 'db> Prints<'a, 'db> {
         (f, id.into_raw()).hash(&mut h);
         h.finish()
     }
-    fn body(&mut self, o: InferBodyId<'db>) -> u64 {
+    pub(crate) fn body(&mut self, o: InferBodyId<'db>) -> u64 {
         if let Some(n) = self.memo.bodies.get(&o) { return *n; }
         let n = self.m.place(o).and_then(|p| p.nodes.first().copied()).map_or(0, |n| self.node(n));
         self.memo.bodies.insert(o, n);
         n
     }
-    fn ty(&mut self, t: Ty<'db>) -> u64 {
+    pub(crate) fn ty(&mut self, t: Ty<'db>) -> u64 {
         if let Some(n) = self.memo.types.get(&t) { return *n; }
         let db = self.m.cx.db;
         let mut h = DefaultHasher::new();
@@ -84,7 +85,7 @@ impl<'a, 'db> Prints<'a, 'db> {
         self.memo.types.insert(t, n);
         n
     }
-    fn inst(&mut self, i: &Inst<'db>) -> u64 {
+    pub(crate) fn inst(&mut self, i: &Inst<'db>) -> u64 {
         let db = self.m.cx.db;
         let mut h = DefaultHasher::new();
         std::mem::discriminant(i).hash(&mut h);
@@ -138,7 +139,7 @@ impl<'db> Machine<'db> {
     pub fn used(&self) -> Vec<u64> {
         self.locked(|| {
             let mut p = Prints::new(self);
-            let mut v: Vec<u64> = self.entries.borrow().values().filter(|e| e.code.get().is_some()).map(|e| p.inst(&e.inst)).collect();
+            let mut v: Vec<u64> = self.entries.borrow().values().filter(|e| e.code.get().is_some()).map(|e| self.known_print(&e.inst).unwrap_or_else(|| p.inst(&e.inst))).collect();
             v.sort();
             v.dedup();
             v

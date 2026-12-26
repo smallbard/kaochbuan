@@ -313,6 +313,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
         if cx.erase(want) != cx.erase(got) { bail!("inconsistent types: expected {want:?}, found {got:?}"); }
     }
     let tys: Vec<Ty<'db>> = body.locals.iter().map(|t| cx.subst(*t, ga)).collect();
+    for t in &tys { cx.rec.push(|| crate::depend::Raw::Ty(*t)); }
     let (mut at, mut align) = (0usize, 16usize);
     let mut offs = vec![];
     for t in &tys {

@@ -8,7 +8,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, hash::{DefaultHasher, Hash,
 use anyhow::{Context, bail};
 use hir_def::FunctionId;
 use ide_db::RootDatabase;
-use kaochbuan::{Machine, project::{Front, cache, alias, stale_included, digest, fix, logical, moved, real}};
+use kaochbuan::{Machine, depend::Delta, project::{Front, cache, alias, stale_included, digest, fix, logical, moved, real}};
 
 use crate::{argv, edits, main_of, options, service::{env_of, idle, key, tree}, watch, wire::{receive, say, wait}};
 
@@ -70,7 +70,9 @@ fn others(root: &Path, dir: &Path, h: &mut DefaultHasher) {
     }
 }
 
-struct World { front: *mut Front, vm: *mut Machine<'static>, main: FunctionId, krate: hir::Crate, project: PathBuf, top: PathBuf, shape: Shape }
+struct World { front: *mut Front, vm: *mut Machine<'static>, main: FunctionId, krate: hir::Crate, project: PathBuf, top: PathBuf, shape: Shape, /// Functions that the last change of version kept, and those there were.
+    reused: Option<(usize, usize)>, /// `KAO_CHECK`.
+    check: bool }
 impl World {
     fn load(project: &Path, bin: Option<&str>, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> anyhow::Result<World> {
         let front = Box::into_raw(Box::new(kaochbuan::project::load(project)?));
@@ -79,9 +81,10 @@ impl World {
         kaochbuan::names::resolve(db, bin);
         let (main, krate, _) = hir::attach_db(db, || main_of(db, bin))?;
         let vm = Box::into_raw(Machine::new(db, krate.into()).live());
+        unsafe { (*vm).follow(); }
         let top = tree(project).0;
         let shape = Shape::of(unsafe { &*front }, &top, &top, env);
-        Ok(World { front, vm, main, krate, project: project.to_owned(), top, shape })
+        Ok(World { front, vm, main, krate, project: project.to_owned(), top, shape, reused: None, check: false })
     }
     fn front(&mut self) -> &mut Front { unsafe { &mut *self.front } }
     fn db(&self) -> &'static RootDatabase { unsafe { &(*self.front).db } }
@@ -91,26 +94,41 @@ impl World {
     /// Reloads the crate graph, keeping the crates that did not change. If `alias` is set, `project` is another
     /// worktree, and its files take the identity of those of the base.
     fn open(&mut self, project: &Path, bin: Option<&str>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
+        self.seal();
         self.front().open(project)?;
         // After the build scripts: they may have generated some of these files.
         let data = self.other_data(shape);
         self.project = project.to_owned();
         if !moved { self.top = tree(project).0; }
         // Before resolving names: changing the environment of a crate forces them to be resolved again.
-        let mut lost = self.front().refresh_macros(&data, moved).into_iter().collect::<HashSet<_>>();
+        let read = self.front().refresh_macros(&data, moved);
+        let mut delta = std::mem::take(&mut self.front().delta);
+        delta.env.extend(&read);
+        let mut lost = read.into_iter().collect::<HashSet<_>>();
         kaochbuan::names::resolve(self.db(), bin);
         let (main, krate, _) = hir::attach_db(self.db(), || main_of(self.db(), bin))?;
         (self.main, self.krate) = (main, krate);
         crate::memory::trim();
         lost.extend(hir::Crate::all(self.db()).into_iter().map(base_db::Crate::from).filter(|k| !unsafe { &*self.front }.kept.contains(k)));
         let kept = self.front().without(&lost);
-        self.switch(&kept);
+        self.switch(&kept, &delta);
         if moved { unsafe { (*self.vm).relocate(); } }
         Ok(())
     }
     /// Packages whose non-Rust files changed, or that include such a file from elsewhere.
     fn other_data(&self, shape: &Shape) -> HashSet<PathBuf> { let mut all = stale_included(); all.extend(shape.data.iter().filter(|(p, h)| self.shape.data.get(*p) != Some(h)).map(|(p, _)| self.top.join(p))); all }
-    fn switch(&mut self, kept: &HashSet<base_db::Crate>) { hir::attach_db(self.db(), || unsafe { (*self.vm).switch(&self.project, self.krate.into(), kept) }) }
+    fn switch(&mut self, kept: &HashSet<base_db::Crate>, delta: &Delta) {
+        let files = self.front().sources();
+        let (kept, had) = hir::attach_db(self.db(), || unsafe { (*self.vm).switch(&self.project, self.krate.into(), &files, kept, delta) });
+        if had != 0 { self.reused = Some((kept, had)); }
+        if self.check {
+            let bad = hir::attach_db(self.db(), || unsafe { (*self.vm).check_kept() });
+            eprintln!("[kaochbuan] check: {kept} functions kept, {} differences", bad.len());
+            for b in bad.iter().take(50) { eprintln!("[kaochbuan] kept by mistake: {b}"); }
+        }
+    }
+    /// Notes what the translated code depends on, while its sources are still there.
+    fn seal(&mut self) { let files = self.front().sources(); hir::attach_db(self.db(), || unsafe { (*self.vm).seal(&files) }); }
 
     /// Rust files whose content is no longer that of the base.
     fn changes(&mut self) -> Vec<(Option<vfs::FileId>, PathBuf, Option<String>)> {
@@ -136,33 +154,33 @@ impl World {
     /// Follows the state of the disk, where `alias` leads, without rereading the crate graph.
     /// False if nothing changed.
     fn update(&mut self, shape: &Shape, moved: bool) -> bool {
+        self.seal();
         let files = self.changes();
         let db = unsafe { &raw mut (*self.front).db };
         let mut known: HashMap<PathBuf, vfs::FileId> = self.front().vfs.iter().filter_map(|(f, p)| Some((real(p.as_path()?.as_ref()), f))).collect();
         let edits = edits(&mut self.front().vfs, &mut known, files);
-        let mut touched = HashSet::new();
-        let mut any = !edits.is_empty();
-        if !edits.is_empty() {
-            let ids: Vec<_> = edits.iter().map(|e| e.file).collect();
-            let r = unsafe { (*self.vm).reload(db, &edits) }.expect("no translation in progress");
-            if r.restart.is_some() { touched = self.front().crates_of(&ids); if touched.is_empty() { touched = self.front().locals(); } }
-        }
+        let ids: Vec<_> = edits.iter().map(|e| e.file).collect();
+        for e in &edits { if let Some((_, near)) = &e.new { self.front().adopt(e.file, *near); } }
+        let mut touched = self.front().crates_of(&edits.iter().filter(|e| e.new.is_none()).map(|e| e.file).collect::<Vec<_>>());
+        if !edits.is_empty() { unsafe { (*self.vm).apply(db, &edits); } }
+        touched.extend(self.front().crates_of(&ids));
         let data = self.other_data(shape);
-        touched.extend(self.front().refresh_macros(&data, moved));
-        any |= !touched.is_empty();
-        // Only these crates and those that use them have to be translated again.
-        if !touched.is_empty() {
+        let delta = Delta { env: self.front().refresh_macros(&data, moved).into_iter().collect(), ..Delta::default() };
+        touched.extend(&delta.env);
+        let any = !edits.is_empty() || !touched.is_empty();
+        // No program is running: nothing of the old version has to survive, unlike in a reload.
+        if any {
             let bin = self.krate.display_name(self.db()).map(|n| n.to_string());
             kaochbuan::names::resolve(self.db(), bin.as_deref());
             let kept = self.front().without(&touched);
-            self.switch(&kept);
+            self.switch(&kept, &delta);
         }
         if moved { unsafe { (*self.vm).relocate(); } }
         any
     }
     /// Reloads a source, then puts it back: the tracking tables fill up and the superfluous analysis goes away here, once
     /// and for all, instead of in each session.
-    fn rehearse(&self) {
+    fn rehearse(&mut self) {
         use base_db::SourceDatabase;
         let db = unsafe { &raw mut (*self.front).db };
         let file = self.krate.root_file(self.db());
@@ -170,6 +188,7 @@ impl World {
         for t in [format!("{text}\n"), text] {
             unsafe { (*self.vm).reload(db, &[kaochbuan::reload::Edit { file, text: Some(t), new: None }]); (*self.vm).tidy(db); }
         }
+        self.seal();
         let (have, wanted) = (unsafe { (*self.vm).used() }.into_iter().collect::<HashSet<_>>(), self.profile().unwrap_or_default());
         eprintln!("[base] {} ready: {} of the {} functions already used, {} MB after cleanup", self.project.display(), have.intersection(&wanted).count(), wanted.len(), crate::service::rss(std::process::id()));
     }
@@ -227,7 +246,7 @@ pub fn main() -> anyhow::Result<()> {
         let delay = if todo.is_some() { Some(if world.as_ref().is_some_and(|w| w.profile().is_some()) { Duration::ZERO } else { Duration::from_millis(300) }) } else { sessions.is_empty().then(idle) };
         let ready = wait(&fds, delay);
         if ready.is_empty() {
-            let (Some(tried), Some(w)) = (&mut todo, &world) else { return Ok(()) };
+            let (Some(tried), Some(w)) = (&mut todo, &mut world) else { return Ok(()) };
             // Nothing to prepare as long as no program has told what it uses.
             if w.profile().is_none() { if sessions.is_empty() { todo = None; } continue; }
             if w.prepare(Duration::from_millis(50), tried) { if !settled { w.rehearse(); } (settled, todo) = (true, None); }
@@ -242,7 +261,7 @@ pub fn main() -> anyhow::Result<()> {
             Ok(fresh) => {
                 if fresh { todo = Some(HashSet::new()); }
                 // When what will be used is known, better do it here: the session would need it right away.
-                if fresh && !settled && let (Some(tried), Some(w)) = (&mut todo, &world) && w.profile().is_some() && w.prepare(Duration::from_secs(10), tried) {
+                if fresh && !settled && let (Some(tried), Some(w)) = (&mut todo, &mut world) && w.profile().is_some() && w.prepare(Duration::from_secs(10), tried) {
                     w.rehearse();
                     (settled, todo) = (true, None);
                 }
@@ -322,6 +341,8 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
         for (i, f) in fds.iter().enumerate() { libc::dup2(f.as_raw_fd(), i as i32); }
     }
     drop(fds);
+    w.reused = None;
+    w.check = env.iter().any(|(k, v)| k == "KAO_CHECK" && v == "1");
     let args = args_of(fields);
     let cwd = PathBuf::from(std::ffi::OsString::from_vec(fields[4 + args.len()].clone()));
     std::env::set_current_dir(&cwd).with_context(|| cwd.display().to_string())?;
@@ -347,14 +368,15 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
     }
     let db = w.db();
     let (main, krate, name) = hir::attach_db(db, || main_of(db, o.bin.as_deref()))?;
-    if krate != w.krate { w.krate = krate; let kept = w.front().without(&HashSet::new()); w.switch(&kept); }
+    if krate != w.krate { w.krate = krate; let kept = w.front().without(&HashSet::new()); w.switch(&kept, &Delta::default()); }
     let vm = unsafe { &mut *w.vm };
     vm.set_libs(Some(&o.project));
+    vm.unfollow();
     if !how.is_empty() { crate::memory::trim(); }
     let _ = PROFILE.set(Profile { vm, path: w.profile_path() });
     // For a program that does not stop by itself.
     std::thread::Builder::new().name("profile".into()).stack_size(1 << 30).spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
-    if !o.quiet { eprintln!("[kaochbuan] project ready in {:.1?}{how}", start.elapsed()); }
+    if !o.quiet { let kept = w.reused.map(|(n, all)| format!(", {n} functions kept of {all}")).unwrap_or_default(); eprintln!("[kaochbuan] project ready in {:.1?}{how}{kept}", start.elapsed()); }
     let argv = argv(name, &o)?;
     if o.watch { return crate::watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv); }
     // A fresh `main`, without the stack of the base.

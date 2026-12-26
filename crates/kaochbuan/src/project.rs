@@ -1,4 +1,5 @@
 //! Loading a Cargo project in rust-analyzer, and touch-ups of its sources.
+use crate::depend::Delta;
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering::Relaxed}, time::{Duration, Instant}};
 
 use base_db::{Crate, CrateGraphBuilder, CrateWorkspaceData, TargetKind, all_crates, LibraryRoots, LocalRoots, ProcMacroLoadingError, SourceDatabase, SourceRoot, SourceRootId, relevant_crates};
@@ -126,6 +127,8 @@ pub struct Front {
     rooted: HashMap<vfs::FileId, SourceRootId>,
     /// Crates that the last project sees exactly like the previous one.
     pub kept: HashSet<Crate>,
+    /// What changed for the others, apart from the text of their sources.
+    pub delta: Delta,
     pub workspace: PathBuf,
     /// Local packages, and whether they have a build script.
     pub packages: Vec<(PathBuf, bool)>,
@@ -143,7 +146,7 @@ impl Default for Front {
     fn default() -> Self {
         let mut db = RootDatabase::new(None);
         db.enable_proc_attr_macros();
-        Front { db, vfs: Default::default(), read: Default::default(), roots: Default::default(), rooted: Default::default(), kept: Default::default(), workspace: Default::default(), packages: vec![], local: vec![] }
+        Front { db, vfs: Default::default(), read: Default::default(), roots: Default::default(), rooted: Default::default(), kept: Default::default(), delta: Default::default(), workspace: Default::default(), packages: vec![], local: vec![] }
     }
 }
 impl Front {
@@ -242,6 +245,24 @@ impl Front {
             let new = &after[k];
             if !touched.contains(k) && before.get(k).is_some_and(|old| old.0 == new.0 && old.1 == new.1 && old.2 == new.2 && old.3 == new.3) && new.0.dependencies.iter().all(|d| self.kept.contains(&d.crate_id)) { self.kept.insert(*k); }
         }
+        let mut delta = Delta::default();
+        let named = |k: &Crate| k.data(&self.db).target_kind.is_proc_macro();
+        for k in all_crates(&self.db).iter() {
+            let (new, local) = (&after[k], k.data(&self.db).origin.is_local());
+            let Some(old) = before.get(k) else { delta.lost.insert(*k); continue };
+            let (mut a, mut b) = (old.0.clone(), new.0.clone());
+            let (was, now) = (std::mem::take(&mut a.dependencies), std::mem::take(&mut b.dependencies));
+            // A procedural macro acts only through its results, which will be compared.
+            let mut lost = !local && touched.contains(k) || a != b || old.1.display_name != new.1.display_name || old.2 != new.2 || now.iter().any(|d| delta.lost.contains(&d.crate_id) && !named(&d.crate_id));
+            for d in &was {
+                if now.contains(d) { continue; }
+                match now.iter().find(|n| n.name == d.name) { Some(n) if named(&n.crate_id) => { delta.env.insert(*k); } _ => lost = true }
+            }
+            for d in &now { if !was.iter().any(|w| w.name == d.name) { delta.names.push((*k, d.name.to_string())); } }
+            if old.3 != new.3 || old.1.version != new.1.version { delta.env.insert(*k); }
+            if lost { delta.lost.insert(*k); }
+        }
+        self.delta = delta;
         Ok([metadata, built, reading, lap()])
     }
     /// Redoes the macros of the crates of these packages: they may have read a file that changed. Same thing for the crates
@@ -263,6 +284,13 @@ impl Front {
             k.set_env(&mut self.db).with_durability(Durability::MEDIUM).to(env);
         }
         old
+    }
+    /// A new file, in the same package as another one.
+    pub fn adopt(&mut self, file: vfs::FileId, near: vfs::FileId) { if let Some(r) = self.rooted.get(&near).copied() { self.rooted.insert(file, r); } }
+    /// Rust files of the workspace, generated code included.
+    pub fn sources(&self) -> Vec<vfs::FileId> {
+        let library: HashMap<SourceRootId, bool> = self.roots.values().map(|(id, r)| (*id, r.is_library)).collect();
+        self.vfs.iter().filter(|(f, p)| self.vfs.exists(*f) && p.name_and_extension().is_some_and(|n| n.1 == Some("rs")) && self.rooted.get(f).is_some_and(|r| library.get(r) == Some(&false))).map(|f| f.0).collect()
     }
     /// Crates that contain one of these files.
     pub fn crates_of(&self, files: &[vfs::FileId]) -> HashSet<Crate> { files.iter().flat_map(|f| relevant_crates(&self.db, *f).iter().copied()).collect() }

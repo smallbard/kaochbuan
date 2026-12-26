@@ -351,3 +351,182 @@ fn each_worktree_keeps_its_macros() {
     };
     for _ in 0..2 { run("a", "first\n"); run("b", "second\n"); }
 }
+
+const PARTS: &str = r##"
+use std::fmt::Debug;
+pub mod defs {
+    pub type Id = u8;
+    pub type Pair = (Id, Id);
+    pub const fn size() -> usize { 3 }
+    pub const COUNT: usize = size();
+    pub struct Wide { pub a: u8, pub b: u32 }
+    pub struct Guard;
+    pub struct Tool;
+    pub trait Speak { const LEN: usize = 2; type Out: super::Debug + Default; fn say(&self) -> &'static str { "default" } fn out(&self) -> Self::Out { Default::default() } }
+    impl Speak for Tool { type Out = u8; const LEN: usize = 4; }
+    #[macro_export] macro_rules! word { () => { "word" } }
+    #[derive(PartialEq, PartialOrd)] pub struct Order { pub x: u8, pub y: u8 }
+    pub static START: usize = size() * 10;
+}
+pub mod one { pub fn which() -> &'static str { "one" } }
+pub mod two { pub fn which() -> &'static str { "two" } }
+pub mod front { pub use crate::parts::one::which; }
+pub mod many { pub fn extra() -> &'static str { "extra" } }
+pub mod hidden {
+    pub fn outer() -> impl Fn() -> usize { inner() }
+    pub fn inner() -> impl Fn() -> usize { let a = 1u8; move || a as usize }
+    pub async fn wait() -> usize { let a = [1u8; 4]; std::future::ready(()).await; a.len() }
+}
+pub mod boxes {
+    pub struct Of<T>(pub T);
+    impl Of<u8> { pub fn go8(&self) -> &'static str { "u8" } }
+    impl Of<u16> { pub fn go16(&self) -> &'static str { "u16" } }
+}
+"##;
+const USERS: &str = r##"
+use crate::parts::{defs::{self, *}, front::which, hidden, boxes::Of};
+use crate::parts::many::*;
+struct Holder { id: Id, pair: Pair, room: [u8; COUNT] }
+struct Bag<const N: usize> { a: [u8; N], b: [u8; COUNT * 2], c: [u8; <Tool as Speak>::LEN] }
+fn sizes() -> String { let b = [0u8; COUNT + 1]; format!("{} {} {} {} {}", size_of::<Holder>(), size_of::<Wide>(), COUNT, size_of::<Bag<COUNT>>(), b.len()) }
+fn plain() -> u32 { let w = Wide { a: 1, b: 2 }; w.a as u32 + w.b }
+fn speak() -> String { format!("{} {:?}", Tool.say(), Tool.out()) }
+fn guard() -> bool { let _g = Guard; std::mem::needs_drop::<Guard>() }
+fn order() -> bool { Order { x: 1, y: 2 } < Order { x: 2, y: 1 } }
+fn hide() -> String { let f = hidden::outer(); format!("{} {}", f(), size_of_val(&f)) }
+fn later() -> String { let f = std::pin::pin!(hidden::wait()); format!("{:?}", Future::poll(f, &mut std::task::Context::from_waker(std::task::Waker::noop()))) }
+fn shadow() -> &'static str { extra() }
+fn boxed() -> String { format!("{} {}", Of(1u8).go8(), Of(1u16).go16()) }
+#[track_caller] fn here() -> u32 { std::panic::Location::caller().line() }
+fn place() -> u32 { here() }
+fn beside() -> String { format!("{} {} {:?}", side::volume(), [0u8; side::SIDE].len(), side::twice(side::Unit(1))) }
+fn read() -> String { format!("{} {}", include_str!("../note.txt").trim(), env!("CARGO_PKG_VERSION")) }
+pub fn all() -> String {
+    let h = Holder { id: 1, pair: (1, 1), room: [0; COUNT] };
+    let _ = (h.id, h.pair, h.room);
+    [sizes(), plain().to_string(), speak(), guard().to_string(), order().to_string(), hide(), later(), shadow().into(), boxed(), which().into(), crate::word!().into(), defs::START.to_string(), place().to_string(), read(), beside()].join("|")
+}
+"##;
+const SIDE: &str = "pub const SIDE: usize = 2;\n#[derive(Debug, Clone, Copy)] pub struct Unit(pub u8);\npub fn twice<T: Copy>(t: T) -> (T, T) { (t, t) }\npub fn volume() -> &'static str { if cfg!(feature = \"loud\") { \"loud\" } else { \"quiet\" } }\n";
+const FIRST: &str = "6 8 3 13 4|3|default 0|false|true|1 1|Ready(4)|extra|u8 u16|one|word|30|LINE|note A 0.1.0|quiet 2 (Unit(1), Unit(1))";
+/// Worktree `a`, with what the changes will touch, and the result of its program.
+fn parts(r: &Repo) -> (usize, String) {
+    let a = r.tree("a");
+    std::fs::write(a.join("src/main.rs"), "#[macro_use] mod parts;\nmod users;\nfn main() { loop { println!(\"{}\", users::all()); if std::env::args().len() == 1 { break; } std::thread::sleep(std::time::Duration::from_millis(20)); } }\n").unwrap();
+    std::fs::write(a.join("src/parts.rs"), PARTS).unwrap();
+    std::fs::write(a.join("src/users.rs"), USERS).unwrap();
+    std::fs::create_dir_all(a.join("side/src")).unwrap();
+    std::fs::write(a.join("side/Cargo.toml"), "[package]\nname = \"side\"\nversion = \"0.3.0\"\nedition = \"2024\"\n[features]\ndefault = []\nloud = []\n").unwrap();
+    std::fs::write(a.join("side/src/lib.rs"), SIDE).unwrap();
+    std::fs::write(a.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nside = { path = \"side\" }\n").unwrap();
+    std::fs::write(a.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\ndependencies = [\n \"side\",\n]\n\n[[package]]\nname = \"side\"\nversion = \"0.3.0\"\n").unwrap();
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "parts"]);
+    let line = USERS.lines().position(|l| l.contains("fn place()")).unwrap() + 1;
+    let first = FIRST.replace("LINE", &line.to_string());
+    // The first run says what the program uses, the second prepares it.
+    for _ in 0..2 {
+        let o = r.command(&["run", "--no-check", "--service", "."], &a).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), first, "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    (line, first)
+}
+
+/// What the base translated for one worktree serves another, except what depends on their differences, however far away.
+#[test]
+fn only_what_depends_on_a_change_is_translated_again() {
+    let r = Repo::new("depend");
+    let (line, first) = parts(&r);
+    let run = |tree: &str| {
+        let o = r.command(&["run", "--no-check", "--service", "."], &r.tree(tree)).env("KAO_CHECK", "1").output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).trim().to_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    // Each worktree: its changes, and the elements of the result that move.
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)], &'a [(usize, &'a str)]);
+    let moved = (line + 2).to_string();
+    let cases: &[Case] = &[
+        ("nothing", &[], &[]),
+        ("body", &[("src/parts.rs", "\"one\"", "\"uno\"")], &[(9, "uno")]),
+        ("field", &[("src/parts.rs", "pub struct Wide", "#[repr(align(16))] pub struct Wide")], &[(0, "6 16 3 13 4")]),
+        ("alias", &[("src/parts.rs", "type Id = u8", "type Id = u16")], &[(0, "10 8 3 13 4")]),
+        ("length", &[("src/parts.rs", "usize { 3 }", "usize { 5 }")], &[(0, "8 8 5 19 6"), (11, "50")]),
+        ("associated", &[("src/parts.rs", "LEN: usize = 4", "LEN: usize = 6")], &[(0, "6 8 3 15 4")]),
+        ("type", &[("src/parts.rs", "type Out = u8;", "type Out = bool;")], &[(2, "default false")]),
+        ("default", &[("src/parts.rs", "type Out = u8;", "type Out = u8; fn say(&self) -> &'static str { \"mine\" }")], &[(2, "mine 0")]),
+        ("drop", &[("src/parts.rs", "pub struct Tool;", "pub struct Tool; impl Drop for Guard { fn drop(&mut self) {} }")], &[(3, "true")]),
+        ("macro", &[("src/parts.rs", "=> { \"word\" }", "=> { \"verb\" }")], &[(10, "verb")]),
+        ("fields", &[("src/parts.rs", "pub x: u8, pub y: u8", "pub y: u8, pub x: u8")], &[(4, "false")]),
+        ("export", &[("src/parts.rs", "parts::one::which", "parts::two::which")], &[(9, "two")]),
+        ("hidden", &[("src/parts.rs", "let a = 1u8;", "let a = 7u32;")], &[(5, "7 4")]),
+        ("future", &[("src/parts.rs", "[1u8; 4]", "[1u8; 9]")], &[(6, "Ready(9)")]),
+        ("glob", &[("src/users.rs", "struct Holder", "fn extra() -> &'static str { \"near\" }\nstruct Holder"), ("src/users.rs", "use crate::parts::many::*;\n", "use crate::parts::many::*; ")], &[(7, "near")]),
+        ("method", &[("src/parts.rs", "pub struct Tool;", "pub struct Tool; impl Tool { pub fn say(&self) -> &'static str { \"own\" } }")], &[(2, "own 0")]),
+        // rust-analyzer numbers these two implementations by their order.
+        ("rank", &[("src/parts.rs", "impl Of<u8>", "impl Of<u32> { pub fn go8(&self) -> &'static str { \"u32\" } }\n    impl Of<u8>")], &[]),
+        ("lines", &[("src/users.rs", "struct Holder", "\n\nstruct Holder")], &[(12, &moved)]),
+        ("file", &[("note.txt", "note A", "note B")], &[(13, "note B 0.1.0")]),
+        ("beside", &[("side/src/lib.rs", "SIDE: usize = 2", "SIDE: usize = 9")], &[(14, "quiet 9 (Unit(1), Unit(1))")]),
+        ("unit", &[("side/src/lib.rs", "struct Unit(pub u8)", "struct Unit(pub u64)")], &[]),
+        ("feature", &[("side/Cargo.toml", "default = []", "default = [\"loud\"]")], &[(14, "loud 2 (Unit(1), Unit(1))")]),
+        ("version", &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")], &[(13, "note A 0.2.0")]),
+    ];
+    for (name, _, _) in cases { r.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]); }
+    // A few at a time: each control translates everything again.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let (next, run, first, r) = (&next, &run, &first, &r);
+        let all: Vec<_> = (0..4).map(|_| s.spawn(move || {
+            let mut wrong = vec![];
+            while let Some((name, changes, results)) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                for (file, from, to) in *changes {
+                    let p = r.tree(name).join(file);
+                    let t = std::fs::read_to_string(&p).unwrap();
+                    assert!(t.contains(from), "{name}: {from}");
+                    std::fs::write(&p, t.replacen(from, to, 1)).unwrap();
+                }
+                let mut wanted: Vec<&str> = first.split('|').collect();
+                for (i, v) in *results { wanted[*i] = v; }
+                let (t, e) = run(name);
+                let kept = e.lines().find_map(|l| l.strip_prefix("[kaochbuan] check: ")).unwrap_or("nothing kept");
+                if t != wanted.join("|") || !(kept.ends_with(" 0 differences") || changes.is_empty()) { wrong.push(format!("{name}: {t}\n  wanted {}\n{e}", wanted.join("|"))); }
+                // Almost everything comes from the standard library: a change must not cost all the code of the workspace.
+                eprintln!("{name}: {kept}");
+            }
+            wrong
+        })).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The functions kept from the base are followed by the reloads of the session like those it translated.
+#[test]
+fn reloads_follow_what_was_kept() {
+    let r = Repo::new("follow");
+    let (_, first) = parts(&r);
+    r.git(&["worktree", "add", "-q", "--detach", "../b"]);
+    let change = |file: &str, from: &str, to: &str| {
+        let p = r.tree("b").join(file);
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(t.contains(from), "{from}");
+        std::fs::write(&p, t.replacen(from, to, 1)).unwrap();
+    };
+    change("src/parts.rs", "\"extra\"", "\"more\"");
+    let mut wanted: Vec<String> = first.split('|').map(str::to_owned).collect();
+    wanted[7] = "more".into();
+    let (_b, b) = r.watch("b");
+    expect(&b, &wanted.join("|"));
+    for (file, from, to, n, v) in [
+        ("src/parts.rs", "\"one\"", "\"uno\"", 9, "uno"),
+        ("src/parts.rs", "let a = 1u8;", "let a = 7u8;", 5, "7 1"),
+        ("src/parts.rs", "[1u8; 4]", "[1u8; 9]", 6, "Ready(9)"),
+        ("side/src/lib.rs", "\"quiet\"", "\"silent\"", 14, "silent 2 (Unit(1), Unit(1))"),
+        ("src/parts.rs", "=> { \"word\" }", "=> { \"verb\" }", 10, "verb"),
+        ("src/parts.rs", "type Out = u8;", "type Out = bool;", 2, "default false"),
+        ("src/parts.rs", "type Id = u8", "type Id = u16", 0, "10 8 3 13 4"),
+    ] {
+        change(file, from, to);
+        wanted[n] = v.into();
+        expect(&b, &wanted.join("|"));
+    }
+}

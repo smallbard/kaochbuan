@@ -4,8 +4,10 @@
 //! conditional drops explicit, `code` instantiates the IL (types, offsets, calls)
 //! and `interp` runs it. `opt` and `fast` speed up the hot functions.
 pub mod bridge;
+mod check;
 mod code;
 mod coroutine;
+pub mod depend;
 mod elaborate;
 mod fast;
 mod ffi;
@@ -29,6 +31,7 @@ pub mod prepare;
 pub mod reload;
 pub mod signal;
 mod shims;
+mod source;
 mod ty;
 
 pub use interp::{Fault, Machine};
