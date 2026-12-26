@@ -119,7 +119,7 @@ functions that it awaits directly.
 | `--service` | Goes through the shared service, see below |
 | `--no-check` | Does not run `cargo check` in the background: code that rustc would reject is no longer reported |
 | `--full-errors` | Shows the complete messages of rustc, with its suggestions, instead of one line for each |
-| `--native a,b` | Runs the hot functions of these dependencies as optimized code; `a!` also accepts those that have global state |
+| `--native <dependencies>` | Runs hot functions of these dependencies as optimized native code, see below |
 | `--eco` | Limits memory use during launch, which then takes longer |
 | `--quiet` | Hides loading messages, and the verdict of `cargo check` when there is no error |
 
@@ -148,6 +148,21 @@ wait for the verdict, unless the program contains code that cannot run: if it en
 `target` folder of the project, as `cargo check` does by hand.
 
 Until the verdict, kaochbuan may run code that the borrow checker rejects, whose behaviour is then undefined.
+
+### Native dependencies
+
+`--native` takes direct dependencies of the project, separated by commas. Their hot functions are compiled by rustc in
+release mode, in the background, then reused by later runs. Until then, they are interpreted or go through the JIT, like
+the rest of the program.
+
+    KAO_BRIDGE_LOG=1 kaochbuan run --native <dependency>,<dependency>
+
+This option is experimental, and often brings nothing: many functions are refused, such as those that are private, that
+use a private type or that are generic over a type of your project. `KAO_BRIDGE_LOG=1` says which ones are accepted, and
+why the others are not. Measure before you keep it.
+
+Functions that use a mutable `static` or a `thread_local` are refused too, because native code would have its own copy.
+If this is harmless for a dependency, add `!` after its name to accept them; most shells need quotes: `--native 'name!'`.
 
 ### Shared service
 
