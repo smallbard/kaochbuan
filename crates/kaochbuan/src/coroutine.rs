@@ -86,104 +86,164 @@ fn reach(b: &Body<'_>, from: Vec<Block>, stop: bool) -> Vec<bool> {
     seen
 }
 
+/// What an `async` body keeps from one instruction to the next.
+struct Flow<'a, 'db> {
+    body: &'a Body<'db>,
+    /// Registers whose scope ends at the entry of each block.
+    ends: Vec<Vec<Local>>,
+    /// Blocks that `poll` can reach: the others are only used by the drop.
+    run: Vec<bool>,
+    /// Registers read later, at the entry of each block.
+    live: Vec<Bits>,
+    /// Registers whose address may have been taken and whose scope has not ended, at the entry of each block reached.
+    lent: Vec<Option<Bits>>,
+}
+impl<'a, 'db> Flow<'a, 'db> {
+    fn of(body: &'a Body<'db>, dead: &[(Block, Local)]) -> Flow<'a, 'db> {
+        let mut ends: Vec<Vec<Local>> = vec![vec![]; body.blocks.len()];
+        for (b, l) in dead { ends[*b as usize].push(*l); }
+        let resumed = body.blocks.iter().filter_map(|b| match b.term { Term::Yield { target, .. } => Some(target), _ => None });
+        let run = reach(body, std::iter::once(0).chain(resumed).collect(), true);
+        let mut f = Flow { body, ends, run, live: vec![], lent: vec![] };
+        f.live = f.read_later();
+        f.lent = f.borrowed();
+        f
+    }
+    fn none(&self) -> Bits { Bits::new(self.body.locals.len()) }
+    /// The return of a drop returns nothing: only that of `poll` reads `_0`.
+    fn last(&self, b: usize) -> Effect { match &self.body.blocks[b].term { Term::Return if !self.run[b] => Effect::default(), t => Effect::term(t) } }
+    fn after(&self, live: &[Bits], b: usize) -> Bits { let mut l = self.none(); for s in self.body.blocks[b].term.succ() { l.join(&live[s as usize]); } l }
+    /// Backwards.
+    fn read_later(&self) -> Vec<Bits> {
+        let n = self.body.blocks.len();
+        let seen = reach(self.body, vec![0], false);
+        let mut live = vec![self.none(); n];
+        let mut before: Vec<Vec<Block>> = vec![vec![]; n];
+        for b in 0..n { for s in self.body.blocks[b].term.succ() { before[s as usize].push(b as Block); } }
+        let mut todo: Vec<Block> = (0..n as Block).filter(|b| seen[*b as usize]).collect();
+        while let Some(b) = todo.pop() {
+            let b = b as usize;
+            let mut l = self.after(&live, b);
+            self.last(b).before(&mut l);
+            for s in self.body.blocks[b].stmts.iter().rev() { Effect::stmt(s).before(&mut l); }
+            if live[b].join(&l) { todo.extend(&before[b]); }
+        }
+        live
+    }
+    /// Forwards.
+    fn borrowed(&self) -> Vec<Option<Bits>> {
+        let mut lent: Vec<Option<Bits>> = vec![None; self.body.blocks.len()];
+        lent[0] = Some(self.none());
+        let mut todo = vec![0 as Block];
+        while let Some(b) = todo.pop() {
+            let l = self.borrows(b as usize, lent[b as usize].as_ref().unwrap()).pop().unwrap();
+            for s in self.body.blocks[b as usize].term.succ() {
+                let new = match &mut lent[s as usize] { Some(o) => o.join(&l), e => { *e = Some(l.clone()); true } };
+                if new { todo.push(s); }
+            }
+        }
+        lent
+    }
+    /// Borrows at the start of a block, then after each of its instructions.
+    fn borrows(&self, b: usize, start: &Bits) -> Vec<Bits> {
+        let mut l = start.clone();
+        for e in &self.ends[b] { l.cut(*e); }
+        let mut all = vec![l];
+        for s in &self.body.blocks[b].stmts { let mut l = all.last().unwrap().clone(); if let Some(x) = Effect::stmt(s).borrow { l.add(x); } all.push(l); }
+        all
+    }
+    /// Registers that must survive a suspension.
+    fn kept(&self) -> Bits {
+        let mut kept = self.none();
+        kept.add(THIS);
+        for (b, bb) in self.body.blocks.iter().enumerate() {
+            if !matches!(bb.term, Term::Yield { .. }) { continue; }
+            kept.join(&self.after(&self.live, b));
+            kept.join(self.borrows(b, self.lent[b].as_ref().unwrap()).last().unwrap());
+        }
+        // Returned by each resumption, and never borrowed.
+        kept.cut(CONTEXT);
+        kept
+    }
+    /// Among `n` fields, those that are useful at the same time. `field`: that of each register.
+    fn clash(&self, field: &[Option<u32>], n: usize) -> Vec<Bits> {
+        let mut clash = vec![Bits::new(n); n];
+        let mut together = |live: &Bits, lent: &Bits, e: &Effect| {
+            let mut l = live.clone();
+            l.join(lent);
+            for u in e.uses.iter().chain(&e.dest).chain(&e.borrow) { l.add(*u); }
+            let f: Vec<u32> = l.iter().filter_map(|l| field[l]).collect();
+            let mut all = Bits::new(n);
+            for x in &f { all.add(*x); }
+            for x in &f { clash[*x as usize].join(&all); }
+        };
+        for (b, bb) in self.body.blocks.iter().enumerate() {
+            let Some(start) = &self.lent[b] else { continue };
+            let at = self.borrows(b, start);
+            let mut l = self.after(&self.live, b);
+            let e = self.last(b);
+            together(&l, &at[bb.stmts.len()], &e);
+            e.before(&mut l);
+            for (i, s) in bb.stmts.iter().enumerate().rev() {
+                let e = Effect::stmt(s);
+                together(&l, &at[i + 1], &e);
+                e.before(&mut l);
+            }
+            together(&l, &at[0], &Effect::default());
+        }
+        clash
+    }
+}
+
+/// Suspension: its block, then where to resume and where to drop.
+type Suspension = (Block, Block, Block);
+/// Place of a field of the future.
+fn at(f: u32) -> Place { Place::from(THIS).then(Proj::Deref).then(Proj::Field(None, f)) }
+fn push<'db>(b: &mut Body<'db>, stmts: Vec<Stmt<'db>>, term: Term<'db>) -> Block { b.blocks.push(Bb { stmts, term }); b.blocks.len() as Block - 1 }
+fn state<'db>(s: u128, u32t: Ty<'db>) -> Stmt<'db> { Stmt { dest: at(STATE), rv: Rvalue::Use(Operand::Const(Const::Bits(s), u32t)) } }
+/// Erases the blocks not reached.
+fn clear(b: &mut Body<'_>, seen: &[bool]) { for (b, s) in b.blocks.iter_mut().zip(seen) { if !s { *b = Bb { stmts: vec![], term: Term::Unreachable }; } } }
+/// Frees block 0, which will choose what follows; the old one gets another number, and so do the suspensions.
+fn free_entry(b: &mut Body<'_>, yields: &[Suspension]) -> (Block, Vec<Suspension>) {
+    let first = std::mem::replace(&mut b.blocks[0], Bb { stmts: vec![], term: Term::Unreachable });
+    let to = push(b, first.stmts, first.term);
+    let moved = |b: Block| if b == 0 { to } else { b };
+    for b in &mut b.blocks { b.term.targets_mut(&mut |x| *x = moved(*x)); }
+    (to, yields.iter().map(|y| (moved(y.0), moved(y.1), moved(y.2))).collect())
+}
+/// State of each suspension, and the block chosen by `f`.
+fn resumptions(yields: &[Suspension], f: fn(&Suspension) -> Block) -> impl Iterator<Item = (u128, Block)> { yields.iter().enumerate().map(move |(i, y)| (FIRST + i as u128, f(y))) }
+
 /// `dead`: registers whose scope ended before the entry of a block.
 pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut body: Body<'db>, dead: &[(Block, Local)]) -> Res<Coroutine<'db>> {
     let it = cx.it();
-    let (n, nl) = (body.blocks.len(), body.locals.len());
-    let li = it.lang_items();
-    let (Some(ready), Some(pending)) = (li.PollReady, li.PollPending) else { bail!("Poll not found") };
     let seen = reach(&body, vec![0], false);
-    for (b, s) in body.blocks.iter_mut().zip(&seen) { if !s { *b = Bb { stmts: vec![], term: Term::Unreachable }; } }
-    let mut ends: Vec<Vec<Local>> = vec![vec![]; n];
-    for (b, l) in dead { ends[*b as usize].push(*l); }
+    clear(&mut body, &seen);
+    let yields: Vec<Suspension> = body.blocks.iter().enumerate().filter_map(|(b, bb)| if let Term::Yield { target, drop } = bb.term { Some((b as Block, target, drop)) } else { None }).collect();
 
-    // The return of a drop returns nothing: only that of `poll` reads `_0`.
-    let run = { let mut t = vec![0]; t.extend(body.blocks.iter().filter_map(|b| match b.term { Term::Yield { target, .. } => Some(target), _ => None })); reach(&body, t, true) };
-    let last = |b: usize| match &body.blocks[b].term { Term::Return if !run[b] => Effect::default(), t => Effect::term(t) };
-
-    // Registers read later: backwards.
-    let mut live = vec![Bits::new(nl); n];
-    let mut before: Vec<Vec<Block>> = vec![vec![]; n];
-    for b in 0..n { for s in body.blocks[b].term.succ() { before[s as usize].push(b as Block); } }
-    let out = |live: &[Bits], b: usize| { let mut l = Bits::new(nl); for s in body.blocks[b].term.succ() { l.join(&live[s as usize]); } l };
-    let mut todo: Vec<Block> = (0..n as Block).filter(|b| seen[*b as usize]).collect();
-    while let Some(b) = todo.pop() {
-        let b = b as usize;
-        let mut l = out(&live, b);
-        last(b).before(&mut l);
-        for s in body.blocks[b].stmts.iter().rev() { Effect::stmt(s).before(&mut l); }
-        if live[b].join(&l) { todo.extend(&before[b]); }
-    }
-    // Registers whose address may have been taken, and whose scope has not ended: forwards.
-    let mut lent: Vec<Option<Bits>> = vec![None; n];
-    let ended = |b: usize, l: &mut Bits| for e in &ends[b] { l.cut(*e); };
-    lent[0] = Some(Bits::new(nl));
-    let mut todo = vec![0 as Block];
-    while let Some(b) = todo.pop() {
-        let b = b as usize;
-        let mut l = lent[b].clone().unwrap();
-        ended(b, &mut l);
-        for s in &body.blocks[b].stmts { if let Some(x) = Effect::stmt(s).borrow { l.add(x); } }
-        for s in body.blocks[b].term.succ() {
-            let new = match &mut lent[s as usize] { Some(o) => o.join(&l), e => { *e = Some(l.clone()); true } };
-            if new { todo.push(s); }
-        }
-    }
-    let mut kept = Bits::new(nl);
-    kept.add(THIS);
-    let mut yields = vec![];
-    for b in 0..n {
-        let Term::Yield { target, drop } = body.blocks[b].term else { continue };
-        yields.push((b, target, drop));
-        kept.join(&out(&live, b));
-        let mut l = lent[b].clone().unwrap();
-        ended(b, &mut l);
-        for s in &body.blocks[b].stmts { if let Some(x) = Effect::stmt(s).borrow { l.add(x); } }
-        kept.join(&l);
-    }
-    // Returned by each resumption, and never borrowed.
-    kept.cut(CONTEXT);
-
-    let this = body.locals[THIS as usize];
     // The future starts with its state and its captures.
-    let mut field = vec![None; nl];
-    let mut fields = vec![Ty::new_uint(it, rustc_type_ir::UintTy::U32), this];
+    let flow = Flow::of(&body, dead);
+    let mut field = vec![None; body.locals.len()];
+    let mut fields = vec![Ty::new_uint(it, rustc_type_ir::UintTy::U32), body.locals[THIS as usize]];
     field[THIS as usize] = Some(UPVARS);
-    for l in kept.iter().filter(|l| *l != THIS as usize) { field[l] = Some(fields.len() as u32); fields.push(body.locals[l]); }
-    let mut clash = vec![Bits::new(fields.len()); fields.len()];
-    let mut together = |live: &Bits, lent: &Bits, e: &Effect| {
-        let mut l = live.clone();
-        l.join(lent);
-        for u in e.uses.iter().chain(&e.dest).chain(&e.borrow) { l.add(*u); }
-        let f: Vec<u32> = l.iter().filter_map(|l| field[l]).collect();
-        let mut all = Bits::new(clash.len());
-        for x in &f { all.add(*x); }
-        for x in &f { clash[*x as usize].join(&all); }
-    };
-    for b in 0..n {
-        let Some(start) = &lent[b] else { continue };
-        // Borrows after each instruction.
-        let mut at = vec![start.clone()];
-        ended(b, &mut at[0]);
-        let bb = &body.blocks[b];
-        for s in &bb.stmts { let mut l = at.last().unwrap().clone(); if let Some(x) = Effect::stmt(s).borrow { l.add(x); } at.push(l); }
-        let mut l = out(&live, b);
-        let e = last(b);
-        together(&l, &at[bb.stmts.len()], &e);
-        e.before(&mut l);
-        for (i, s) in bb.stmts.iter().enumerate().rev() {
-            let e = Effect::stmt(s);
-            together(&l, &at[i + 1], &e);
-            e.before(&mut l);
-        }
-        together(&l, &at[0], &Effect::default());
-    }
+    for l in flow.kept().iter().filter(|l| *l != THIS as usize) { field[l] = Some(fields.len() as u32); fields.push(body.locals[l]); }
+    let clash = flow.clash(&field, fields.len());
 
-    // The result of the body becomes an ordinary register: `_0` will be that of `poll`.
+    let value = into_fields(cx, &mut body, &mut field);
+    let drop = drop_of(cx, body.clone(), &yields, me);
+    let result = match field[RET as usize] { Some(f) => (Operand::Move(at(f)), fields[f as usize]), None => (Operand::Move(value.into()), body.locals[value as usize]) };
+    let poll = poll_of(cx, id, body, &yields, me, fields[STATE as usize], result)?;
+    poll.verify("split", true);
+    drop.verify("split", true);
+    Ok(Coroutine { poll, drop, fields, clash })
+}
+
+/// Replaces the saved registers by their field. Returns the register of the result: `_0` will be that of `poll`.
+fn into_fields<'db>(cx: &Cx<'db>, body: &mut Body<'db>, field: &mut Vec<Option<u32>>) -> Local {
     let value = body.locals.len() as Local;
     body.locals.push(body.locals[RET as usize]);
     field.push(field[RET as usize]);
-    indices(&mut body, &field, Ty::new_usize(it));
+    indices(body, field, Ty::new_usize(cx.it()));
     body.places_mut(&mut |p| {
         match field.get(p.local as usize).copied().flatten() {
             Some(f) => { p.local = THIS; p.proj.splice(0..0, [Proj::Deref, Proj::Field(None, f)]); }
@@ -192,69 +252,60 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
     });
     // A saved register no longer has a place in the frame.
     for (l, f) in field.iter().enumerate() { if f.is_some() { body.locals[l] = cx.unit(); } }
-    let (u32t, bt) = (fields[0], Ty::new_bool(it));
-    let at = |f: u32| Place::from(THIS).then(Proj::Deref).then(Proj::Field(None, f));
-    let state = |s: u128| Stmt { dest: at(STATE), rv: Rvalue::Use(Operand::Const(Const::Bits(s), u32t)) };
-    let clear = |b: &mut Body<'db>, seen: &[bool]| for (b, s) in b.blocks.iter_mut().zip(seen) { if !s { *b = Bb { stmts: vec![], term: Term::Unreachable }; } };
-    let push = |b: &mut Body<'db>, stmts, term| { b.blocks.push(Bb { stmts, term }); b.blocks.len() as Block - 1 };
-    // Block 0 chooses what follows; the old one gets another number.
-    let shift = |b: &mut Body<'db>| {
-        let first = std::mem::replace(&mut b.blocks[0], Bb { stmts: vec![], term: Term::Unreachable });
-        let to = b.blocks.len() as Block;
-        b.blocks.push(first);
-        for b in &mut b.blocks { b.term.targets_mut(&mut |x| if *x == 0 { *x = to }); }
-        to
-    };
-    let moved = |b: Block, first: Block| if b == 0 { first } else { b };
+    value
+}
 
-    let mut drop = body.clone();
-    let first = shift(&mut drop);
-    let seen = reach(&drop, yields.iter().map(|y| moved(y.2, first)).collect(), false);
-    clear(&mut drop, &seen);
-    (drop.args, drop.locals[RET as usize], drop.locals[THIS as usize]) = (1, cx.unit(), cx.mk_ptr(me));
-    let (done, resume) = (push(&mut drop, vec![], Term::Return), push(&mut drop, vec![], Term::Resume));
-    let fresh = push(&mut drop, vec![], Term::Drop { place: at(UPVARS), target: done, unwind: Some(resume) });
-    let cases = std::iter::once((0, fresh)).chain(yields.iter().enumerate().map(|(i, y)| (FIRST + i as u128, moved(y.2, first)))).collect();
-    drop.blocks[0].term = Term::Switch { op: Operand::Copy(at(STATE)), cases, other: done };
+/// Drop of a future: what its suspension keeps alive.
+fn drop_of<'db>(cx: &Cx<'db>, mut b: Body<'db>, yields: &[Suspension], me: Ty<'db>) -> Body<'db> {
+    let (_, yields) = free_entry(&mut b, yields);
+    let seen = reach(&b, yields.iter().map(|y| y.2).collect(), false);
+    clear(&mut b, &seen);
+    (b.args, b.locals[RET as usize], b.locals[THIS as usize]) = (1, cx.unit(), cx.mk_ptr(me));
+    let (done, resume) = (push(&mut b, vec![], Term::Return), push(&mut b, vec![], Term::Resume));
+    let fresh = push(&mut b, vec![], Term::Drop { place: at(UPVARS), target: done, unwind: Some(resume) });
+    let cases = std::iter::once((0, fresh)).chain(resumptions(&yields, |y| y.2)).collect();
+    b.blocks[0].term = Term::Switch { op: Operand::Copy(at(STATE)), cases, other: done };
+    b
+}
 
-    let mut poll = body;
-    let first = shift(&mut poll);
-    let seen = reach(&poll, std::iter::once(first).chain(yields.iter().map(|y| moved(y.1, first))).collect(), true);
-    clear(&mut poll, &seen);
-    let arg = poll.locals[value as usize];
-    let result = match field[RET as usize] { Some(f) => Operand::Move(at(f)), None => Operand::Move(value.into()) };
-    let result_ty = field[RET as usize].map_or(arg, |f| fields[f as usize]);
-    let Some(out) = li.Poll else { bail!("Poll not found") };
-    poll.locals[RET as usize] = Ty::new_adt(it, out.into(), GenericArgs::new_from_slice(&[result_ty.into()]));
-    poll.locals[THIS as usize] = cx.mk_ref(me);
-    for (b, bb) in poll.blocks.iter_mut().enumerate() {
+/// `Future::poll`. `result`: the value of the body, and its type.
+fn poll_of<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, mut b: Body<'db>, yields: &[Suspension], me: Ty<'db>, u32t: Ty<'db>, (result, result_ty): (Operand<'db>, Ty<'db>)) -> Res<Body<'db>> {
+    let it = cx.it();
+    let li = it.lang_items();
+    let (Some(ready), Some(pending), Some(out)) = (li.PollReady, li.PollPending, li.Poll) else { bail!("Poll not found") };
+    let (first, yields) = free_entry(&mut b, yields);
+    let seen = reach(&b, std::iter::once(first).chain(yields.iter().map(|y| y.1)).collect(), true);
+    clear(&mut b, &seen);
+    b.locals[RET as usize] = Ty::new_adt(it, out.into(), GenericArgs::new_from_slice(&[result_ty.into()]));
+    b.locals[THIS as usize] = cx.mk_ref(me);
+    let give = |v, values| Stmt { dest: RET.into(), rv: Rvalue::Aggregate(Some(VariantId::EnumVariantId(v)), values) };
+    for (i, bb) in b.blocks.iter_mut().enumerate() {
         match bb.term {
-            Term::Return => bb.stmts.extend([Stmt { dest: RET.into(), rv: Rvalue::Aggregate(Some(VariantId::EnumVariantId(ready)), vec![result.clone()]) }, state(DONE)]),
+            Term::Return => bb.stmts.extend([give(ready, vec![result.clone()]), state(DONE, u32t)]),
             Term::Yield { .. } => {
-                let Some(i) = yields.iter().position(|y| moved(y.0 as Block, first) as usize == b) else { bail!("unknown suspension") };
-                bb.stmts.extend([Stmt { dest: RET.into(), rv: Rvalue::Aggregate(Some(VariantId::EnumVariantId(pending)), vec![]) }, state(FIRST + i as u128)]);
+                let Some(n) = yields.iter().position(|y| y.0 as usize == i) else { bail!("unknown suspension") };
+                bb.stmts.extend([give(pending, vec![]), state(FIRST + n as u128, u32t)]);
                 bb.term = Term::Return;
             }
             _ => {}
         }
     }
-    let was = poll.locals.len() as Local;
-    poll.locals.extend([u32t, bt]);
-    let dead = push(&mut poll, vec![], Term::Unreachable);
+    let bt = Ty::new_bool(it);
+    let (was, refused) = (b.locals.len() as Local, b.locals.len() as Local + 1);
+    b.locals.extend([u32t, bt]);
+    let dead = push(&mut b, vec![], Term::Unreachable);
     let mut refuse = |s: u128, check| {
-        let no = Stmt { dest: (was + 1).into(), rv: Rvalue::Use(Operand::Const(Const::Bits(0), bt)) };
-        push(&mut poll, vec![state(s), no], Term::Assert { cond: Operand::Copy((was + 1).into()), expected: true, check, target: dead, unwind: None, at: Some(id.loc(cx.db).expr) })
+        let no = Stmt { dest: refused.into(), rv: Rvalue::Use(Operand::Const(Const::Bits(0), bt)) };
+        push(&mut b, vec![state(s, u32t), no], Term::Assert { cond: Operand::Copy(refused.into()), expected: true, check, target: dead, unwind: None, at: Some(id.loc(cx.db).expr) })
     };
     let (again, broken) = (refuse(DONE, Check::Resumed), refuse(BROKEN, Check::ResumedPanic));
-    let cases = [(0, first), (DONE, again), (BROKEN, broken)].into_iter().chain(yields.iter().enumerate().map(|(i, y)| (FIRST + i as u128, moved(y.1, first)))).collect();
-    poll.blocks[0] = Bb {
+    let cases = [(0, first), (DONE, again), (BROKEN, broken)].into_iter().chain(resumptions(&yields, |y| y.1)).collect();
+    b.blocks[0] = Bb {
         // True until proven otherwise: a panic has nothing else to note.
-        stmts: vec![Stmt { dest: was.into(), rv: Rvalue::Use(Operand::Copy(at(STATE))) }, state(BROKEN)],
+        stmts: vec![Stmt { dest: was.into(), rv: Rvalue::Use(Operand::Copy(at(STATE))) }, state(BROKEN, u32t)],
         term: Term::Switch { op: Operand::Copy(was.into()), cases, other: dead },
     };
-    poll.verify("split", true);
-    drop.verify("split", true);
-    Ok(Coroutine { poll, drop, fields, clash })
+    Ok(b)
 }
 
 /// Type of the future, in the parameters of its body. `by_move`: the one given by a consumed `async` closure.
