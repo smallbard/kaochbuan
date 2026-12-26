@@ -1,0 +1,26 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# No `RUSTFLAGS` here: it would replace the flags of `.cargo/config.toml`.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The version comes from `rust-toolchain.toml`.
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'vendor/**') }}
+      # Some tests build their sample projects with `--offline`.
+      - run: cargo fetch --locked
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked --release --workspace --no-fail-fast

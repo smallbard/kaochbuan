@@ -345,7 +345,8 @@ fn an_error_in_a_thread_is_reported() {
     std::fs::write(dir.join("src/main.rs"), "unsafe extern \"C\" { fn kao_missing(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let guard = t.clone(); std::thread::spawn(move || { unsafe { kao_missing() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(guard); }\n").unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--quiet", "--no-check"]).arg(&dir).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
-    let code = loop { if let Some(s) = c.try_wait().unwrap() { break s.code(); } if Instant::now() > end { let _ = c.kill(); break None; } std::thread::sleep(Duration::from_millis(20)); };
+    let code = loop { if let Some(s) = c.try_wait().unwrap() { break s.code(); }
+        if Instant::now() > end { let _ = c.kill(); break None; } std::thread::sleep(Duration::from_millis(20)); };
     let mut text = String::new();
     std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut text).unwrap();
     let _ = std::fs::remove_dir_all(&dir);

@@ -225,7 +225,7 @@ impl<'db> Machine<'db> {
     fn warm(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let Some(c) = e.code.get() else { return self.first(e) };
         if c.opt.is_some() {
-            if self.jit_after != u32::MAX { if c.hits.tick() > self.jit_after && let Some(n) = self.compile(c) { return Ok(n); } }
+            if self.jit_after != u32::MAX && c.hits.tick() > self.jit_after && let Some(n) = self.compile(c) { return Ok(n); }
             return Ok(c);
         }
         Ok(if c.hits.tick() > self.hot.0 { c.hits.set(0); self.speed_up(e, c) } else { c })
@@ -312,7 +312,7 @@ impl<'db> Machine<'db> {
     pub fn tracked(&self, f: FunctionId) -> bool { *self.tracked.borrow_mut().entry(f).or_insert_with(|| crate::find::is_track_caller(self.cx.db, f)) }
     /// Place reserved for the location of an expression, after its origin: (owner, expression).
     pub fn location(&self, owner: InferBodyId<'db>, e: ExprId) -> *const u8 {
-        *self.locations.borrow_mut().entry((owner, e)).or_insert_with(|| Box::leak(Box::new(Location { file: 0 as *const u8, len: 0, line: 0, col: 0, owner, expr: e })) as *mut Location<'_> as *mut u8)
+        *self.locations.borrow_mut().entry((owner, e)).or_insert_with(|| Box::leak(Box::new(Location { file: std::ptr::null(), len: 0, line: 0, col: 0, owner, expr: e })) as *mut Location<'_> as *mut u8)
     }
     /// Writes `&'static Location` in `d`.
     pub fn fill_location(&self, a: *const u8, d: *mut u8) -> Res<()> {
@@ -810,7 +810,7 @@ pub fn arith(op: Bin, t: Num, a: u128, b: u128, u: Num) -> (u128, bool) {
     }} }
     macro_rules! int { ($x:expr, $y:expr, $fits:expr) => {{
         let (x, y) = ($x, $y);
-        let o = |(r, o): (_, bool)| { let r = r; (r as u128, o || !$fits(r)) };
+        let o = |(r, o): (_, bool)| (r as u128, o || !$fits(r));
         match op {
             Add => o(x.overflowing_add(y)), Sub => o(x.overflowing_sub(y)), Mul => o(x.overflowing_mul(y)),
             Div => if y == 0 { (0, true) } else { o(x.overflowing_div(y)) }, Rem => if y == 0 { (0, true) } else { o(x.overflowing_rem(y)) },

@@ -124,6 +124,8 @@ impl Drop for Thread {
     }
 }
 thread_local! {
+    // Boxed: `CURRENT` and the machine code keep the address of a `Thread`.
+    #[allow(clippy::vec_box)]
     static THREADS: RefCell<Vec<Box<Thread>>> = const { RefCell::new(vec![]) };
     /// State of the last machine used by this thread.
     static CURRENT: Cell<*const Thread> = const { Cell::new(std::ptr::null()) };
@@ -275,7 +277,10 @@ impl<'db> Machine<'db> {
         self.world.enter(t);
     }
     /// Address of the copy of a `#[thread_local]` static for this thread.
-    pub fn local(&self, model: *const u8, l: std::alloc::Layout) -> *mut u8 {
+    ///
+    /// # Safety
+    /// `model` holds the initial value, of layout `l`, and never moves: its address identifies the static.
+    pub unsafe fn local(&self, model: *const u8, l: std::alloc::Layout) -> *mut u8 {
         let mut v = self.thread().locals.borrow_mut();
         if let Some(x) = v.iter().find(|x| x.0 == model as usize) { return x.1; }
         let p = unsafe { let p = std::alloc::alloc(l); std::ptr::copy(model, p, l.size()); p };

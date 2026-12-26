@@ -178,7 +178,7 @@ impl World {
         let bin = self.krate.display_name(self.db()).map(|n| n.to_string()).unwrap_or_default();
         cache().join("profiles").join(format!("{:016x}", digest(key(&self.project).join(bin).as_os_str().as_encoded_bytes())))
     }
-    fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect()) }
+    fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect()) }
     fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool { unsafe { (*self.vm).prepare(self.main, budget, &self.profile().unwrap_or_default(), tried) } }
 }
 fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
@@ -199,7 +199,7 @@ static PROFILE: OnceLock<Profile> = OnceLock::new();
 pub fn note_profile() {
     let Some(p) = PROFILE.get() else { return };
     let old = std::fs::read(&p.path).unwrap_or_default();
-    let mut all: Vec<u64> = old.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).chain(unsafe { (*p.vm).used() }).collect();
+    let mut all: Vec<u64> = old.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).chain(unsafe { (*p.vm).used() }).collect();
     all.sort();
     all.dedup();
     if all.len() * 8 == old.len() { return; }

@@ -31,5 +31,12 @@ hir-def = { path = "vendor/hir-def" }
 hir-expand = { path = "vendor/hir-expand" }
 hir-ty = { path = "vendor/hir-ty" }
 
+[workspace.lints.clippy]
+# Matters of taste: here, `into_*` and `to_*` say where a value goes, and a type is named only if it is used twice.
+wrong_self_convention = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+
 [profile.release]
 debug = 0

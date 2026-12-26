@@ -45,6 +45,7 @@ pub fn intercepted(symbol: &str) -> bool {
 /// `syscall0` to `syscall6` of `rustix`, with their variants.
 pub fn raw_syscall(name: &str) -> bool { name.strip_prefix("syscall").is_some_and(|n| matches!(n.strip_suffix("_readonly").unwrap_or(n), "0" | "1" | "2" | "3" | "4" | "5" | "6")) }
 
+/// `None`: no implementation here, the fallback body of the library is used.
 pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<NativeFn>> {
     let cx = &m.cx;
     let t0 = ga.as_slice().iter().find_map(|a| a.ty());

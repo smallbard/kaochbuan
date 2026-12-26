@@ -45,7 +45,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
             let t = Instant::now();
             // Err = no result; the text keeps the deepest cause.
             let got = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-                let words = |b: &[u8]| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()).to_string()).collect::<Vec<_>>().join(" ");
+                let words = |b: &[u8]| b.as_chunks().0.iter().map(|c| u64::from_le_bytes(*c).to_string()).collect::<Vec<_>>().join(" ");
                 if !use_ra {
                     let run = |vm: &Machine<'_>| match vm.run(fid) {
                         Ok(b) => Ok(words(&b)),
@@ -83,6 +83,9 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
         Ok(())
     })?;
     println!("summary: {verdicts:?}, {compiled} compiled functions");
+    let bad: usize = verdicts.iter().filter(|(v, _)| **v != "identical").map(|(_, n)| n).sum();
+    if bad != 0 { bail!("{bad} cases differ from native code"); }
+    if verdicts.is_empty() { bail!("no case is named like `{filter}`"); }
     Ok(())
 }
 

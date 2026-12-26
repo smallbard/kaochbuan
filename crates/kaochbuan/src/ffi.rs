@@ -329,7 +329,7 @@ pub fn decoder() -> [usize; 4] { [traps().0, REGION, HALF, std::mem::offset_of!(
 pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
     let base = traps().0;
     if p.wrapping_sub(base) >= REGION { return None; }
-    unsafe { Some(&*((**((p + HALF) as *const *const Callback)).entry as *const Entry<'db>)) }
+    unsafe { Some(&*(**((p + HALF) as *const *const Callback)).entry.cast::<Entry<'db>>()) }
 }
 
 /// Trampolines already created by the machine.
@@ -337,7 +337,7 @@ pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
 pub struct Pointers(HashMap<usize, usize>);
 impl Pointers {
     pub fn get<'db>(&mut self, m: Handle, e: &'db Entry<'db>, sig: impl FnOnce() -> Res<Sig>) -> usize {
-        *self.0.entry(e as *const _ as usize).or_insert_with(|| trap(Box::leak(Box::new(Callback { machine: m, entry: e as *const _ as *const Entry<'static>, sig: sig() }))))
+        *self.0.entry(e as *const _ as usize).or_insert_with(|| trap(Box::leak(Box::new(Callback { machine: m, entry: (&raw const *e).cast::<Entry<'static>>(), sig: sig() }))))
     }
 }
 
