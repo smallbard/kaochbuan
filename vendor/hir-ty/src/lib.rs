@@ -84,9 +84,10 @@ use crate::{
 };
 
 pub use autoderef::autoderef;
+// kaochbuan: `PatAdjust` exported, `InferenceResult::pat_adjustment` gives it.
 pub use infer::{
     Adjust, Adjustment, AutoBorrow, BindingMode, ByRef, ExplicitDropMethodUseKind,
-    InferenceDiagnostic, InferenceResult, OverloadedDeref, PointerCast, ReturnKind,
+    InferenceDiagnostic, InferenceResult, OverloadedDeref, PatAdjust, PointerCast, ReturnKind,
     cast::CastError, could_coerce, could_unify, could_unify_deeply, infer_query_with_inspect,
 };
 pub use lower::{

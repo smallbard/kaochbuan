@@ -747,12 +747,13 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "unknown label".into())
     }
 
-    /// `asm!` whose text is empty or commented out.
+    /// Lines of text of an `asm!`.
     fn asm_text(&self, e: ExprId) -> Option<Vec<String>> {
         let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
         let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
         asm.template().map(|t| match t { ast::Expr::Literal(l) => match l.kind() { ast::LiteralKind::String(s) => Some(s.value().ok()?.into_owned()), _ => None }, _ => None }).collect()
     }
+    /// `asm!` whose text is empty or commented out.
     fn empty_asm(&self, e: ExprId) -> bool {
         self.asm_text(e).is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
     }
@@ -1249,7 +1250,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn pat_place(&self, p: PatId, v: &Pl<'db>) -> Res<Pl<'db>> {
         let mut v = v.clone();
         for a in self.infer.pat_adjustment(p).unwrap_or(&[]) {
-            if format!("{:?}", a.kind) != "BuiltinDeref" { bail!("overloaded dereference in a pattern"); }
+            if a.kind != hir_ty::PatAdjust::BuiltinDeref { bail!("overloaded dereference in a pattern"); }
             v = self.project(&v, Proj::Deref)?;
         }
         Ok(v)
