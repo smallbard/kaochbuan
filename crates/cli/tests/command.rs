@@ -37,13 +37,14 @@ impl E for Command { fn exec_or(&mut self) -> bool { self.status().unwrap().succ
 /// Eight threads start programs while others allocate and take locks; at the end, `exec` outside
 /// the main thread.
 const THREADS: &str = r#"
-use std::{collections::HashMap, io::{Read, Write}, os::unix::process::{CommandExt, ExitStatusExt}, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}}, thread};
+use std::{collections::HashMap, io::{Read, Write}, os::{fd::FromRawFd, unix::process::{CommandExt, ExitStatusExt}}, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}}, thread};
 fn output_of(c: &mut Command) -> String { let o = c.output().unwrap(); format!("{:?} {}", o.status.code(), String::from_utf8(o.stdout).unwrap().trim()) }
 fn work(k: u64, turn: u64) -> String {
     match (k + turn) % 6 {
         0 => output_of(Command::new("sh").args(["-c", "echo $K; exit 3"]).env("K", format!("{k}-{turn}"))),
         // `fork`, then code of the VM in the child: allocations, formatting and tables.
-        1 => { let v: Vec<u64> = (0..k + 5).collect(); unsafe { output_of(Command::new("echo").arg("child").pre_exec(move || { let m: HashMap<u64, String> = v.iter().map(|x| (*x, format!("<{x}>"))).collect(); let n: usize = m.values().map(|s| s.len()).sum(); std::io::stdout().write_all(format!("before {} {n}\n", m.len()).as_bytes()) })) } }
+        // Not `stdout()`: `main` may hold its lock at the time of the `fork`, and the child would wait forever, as natively.
+        1 => { let v: Vec<u64> = (0..k + 5).collect(); unsafe { output_of(Command::new("echo").arg("child").pre_exec(move || { let m: HashMap<u64, String> = v.iter().map(|x| (*x, format!("<{x}>"))).collect(); let n: usize = m.values().map(|s| s.len()).sum(); std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(1)).write_all(format!("before {} {n}\n", m.len()).as_bytes()) })) } }
         2 => { let mut c = Command::new("tr").args(["a-z", "A-Z"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut i = c.stdin.take().unwrap(); let w = thread::spawn(move || { for n in 0..2000 { writeln!(i, "line {n}").unwrap(); } });
             let mut s = String::new(); c.stdout.take().unwrap().read_to_string(&mut s).unwrap(); w.join().unwrap(); format!("{} {} {}", s.len(), s.ends_with("LINE 1999\n"), c.wait().unwrap()) }
