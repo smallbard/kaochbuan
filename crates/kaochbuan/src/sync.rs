@@ -64,20 +64,25 @@ impl World {
 pub fn guard_fork(w: &Arc<World>) {
     static WORLD: AtomicPtr<World> = AtomicPtr::new(std::ptr::null_mut());
     static ONCE: std::sync::Once = std::sync::Once::new();
-    thread_local! { static HELD: Cell<Option<MutexGuard<'static, ()>>> = const { Cell::new(None) }; }
+    thread_local! {
+        static HELD: Cell<Option<MutexGuard<'static, ()>>> = const { Cell::new(None) };
+        static SIGNALS: Cell<Option<crate::signal::Forking>> = const { Cell::new(None) };
+    }
     extern "C" fn before() {
+        let _ = SIGNALS.try_with(|s| s.set(Some(crate::signal::before_fork())));
         // A thread in the middle of a translation already has the lock.
         let (c, w) = (CURRENT.get(), WORLD.load(SeqCst));
         if c.is_null() || unsafe { !std::ptr::eq(Arc::as_ptr(&(*c).world), w) || (*c).busy.get() != 0 } { return; }
         let _ = HELD.try_with(|h| h.set(Some(grab(unsafe { &(*w).compiler }))));
     }
-    extern "C" fn parent() { let _ = HELD.try_with(|h| h.take()); }
+    extern "C" fn parent() { let _ = HELD.try_with(|h| h.take()); let _ = SIGNALS.try_with(|s| s.take().map(|f| crate::signal::after_fork(f, false))); }
     extern "C" fn child() {
-        parent();
+        let _ = HELD.try_with(|h| h.take());
         if let Some(w) = unsafe { WORLD.load(SeqCst).as_ref() } { w.stop.store(0, SeqCst); }
+        let _ = SIGNALS.try_with(|s| s.take().map(|f| crate::signal::after_fork(f, true)));
     }
     // Kept forever: a `fork` can come after the end of the machine.
-    if WORLD.load(SeqCst) != Arc::as_ptr(w) as *mut _ { WORLD.store(Arc::into_raw(w.clone()) as *mut _, SeqCst); }
+    if !std::ptr::eq(WORLD.load(SeqCst), Arc::as_ptr(w)) { WORLD.store(Arc::into_raw(w.clone()) as *mut _, SeqCst); }
     ONCE.call_once(|| unsafe { libc::pthread_atfork(Some(before), Some(parent), Some(child)); });
 }
 /// Gives back what is taken, also in case of panic.

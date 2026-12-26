@@ -62,6 +62,33 @@ fn main() {
 }
 "#;
 
+/// A child created by `fork` keeps the signal handlers of its parent, and each process receives only its own signals.
+const SIGNALS: &str = r#"
+use std::{sync::atomic::{AtomicI32, Ordering::SeqCst}, time::Duration};
+static SEEN: AtomicI32 = AtomicI32::new(0);
+extern "C" fn seen(s: i32) { SEEN.fetch_add(s, SeqCst); }
+unsafe extern "C" { fn signal(s: i32, h: usize) -> usize; fn fork() -> i32; fn kill(p: i32, s: i32) -> i32; fn waitpid(p: i32, st: *mut i32, o: i32) -> i32; fn _exit(c: i32) -> !; }
+fn wait_for(n: i32) -> i32 { for _ in 0..500 { if SEEN.load(SeqCst) >= n { break; } std::thread::sleep(Duration::from_millis(10)); } SEEN.load(SeqCst) }
+fn main() { unsafe {
+    signal(15, seen as *const () as usize);
+    let p = fork();
+    if p == 0 {
+        // A handler of the parent, then one of its own, then those of a grandchild.
+        if wait_for(15) != 15 { _exit(1) }
+        signal(10, seen as *const () as usize); kill(std::process::id() as i32, 10);
+        if wait_for(25) != 25 { _exit(2) }
+        let q = fork();
+        if q == 0 { _exit(if wait_for(35) == 35 { 7 } else { 3 }) }
+        kill(q, 10); let mut st = 0; waitpid(q, &mut st, 0); _exit((st >> 8) + SEEN.load(SeqCst))
+    }
+    kill(p, 15);
+    let mut st = 0; waitpid(p, &mut st, 0);
+    println!("child {} parent {}", st >> 8, SEEN.load(SeqCst));
+} }
+"#;
+#[test]
+fn a_child_keeps_its_signal_handlers() { same_as_native("signals", SIGNALS); }
+
 #[test]
 fn commands_behave_as_in_native_code() { same_as_native("cases", MAIN); }
 #[test]
