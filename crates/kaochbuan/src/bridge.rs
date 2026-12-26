@@ -736,7 +736,7 @@ impl<'db> Bridge<'db> {
             let mut found = None;
             let mut visit = |c: &Const<'db>| match c {
                 Const::Static(s) if mutable(*s) => {
-                    found = Some(format!("the mutable static {}", StaticSignature::of(db, *s).name.as_str()))
+                    found = Some(format!("the mutable static {}", StaticSignature::of(db, *s).name.as_str()));
                 }
                 Const::Promoted(o, e) => {
                     let k = Key::Inline(*o, *e, true);

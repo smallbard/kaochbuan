@@ -442,7 +442,7 @@ fn each_worktree_keeps_its_macros() {
     let r = Repo::new("macros");
     let a = r.tree("a");
     let kind = |t: &str, n: &str| {
-        r.write(&format!("{t}/kind/src/lib.rs"), format!("#[proc_macro] pub fn kind(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"\\\"{n}\\\"\".parse().unwrap() }}\n"))
+        r.write(&format!("{t}/kind/src/lib.rs"), format!("#[proc_macro] pub fn kind(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"\\\"{n}\\\"\".parse().unwrap() }}\n"));
     };
     r.write("a/kind/Cargo.toml", package("kind", "[lib]\nproc-macro = true\n"));
     kind("a", "first");

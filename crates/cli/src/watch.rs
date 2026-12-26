@@ -25,7 +25,7 @@ pub fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
         match e.file_type() {
             Ok(t) if t.is_dir() => {
                 if !skipped(&p) {
-                    rust_files(&p, f)
+                    rust_files(&p, f);
                 }
             }
             Ok(_) if p.extension().is_some_and(|e| e == "rs") => f(p),
@@ -61,7 +61,7 @@ impl Check {
             match c.try_wait() {
                 Ok(None) => return Duration::from_millis(50),
                 Ok(Some(s)) if !s.success() => {
-                    eprintln!("[kaochbuan] cargo check rejects this code (see above): running it may not work")
+                    eprintln!("[kaochbuan] cargo check rejects this code (see above): running it may not work");
                 }
                 _ => {}
             }

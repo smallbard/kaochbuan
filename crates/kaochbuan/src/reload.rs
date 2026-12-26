@@ -277,7 +277,7 @@ pub(crate) fn holds(f: impl FnOnce()) -> bool {
         let old = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |i| {
             if !QUIET.get() {
-                old(i)
+                old(i);
             }
         }));
     });
@@ -1113,7 +1113,7 @@ impl<'db> Machine<'db> {
                         || self.inst_mentions(&i, &ended)
                         || matches!(i, Inst::Fn(f, _) if self.returns_opaque(f))) =>
                 {
-                    e.code.set(Some(self.outdated(e)))
+                    e.code.set(Some(self.outdated(e)));
                 }
                 None => {}
             }

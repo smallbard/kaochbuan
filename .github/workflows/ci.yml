@@ -20,6 +20,8 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'vendor/**') }}
+      # `conformance` is not in the workspace.
+      - run: cargo fmt --check && cargo fmt --check --manifest-path bench/conformance/Cargo.toml
       # Some tests build their sample projects with `--offline`.
       - run: cargo fetch --locked
       - run: cargo clippy --locked --release --all-targets -- -D warnings

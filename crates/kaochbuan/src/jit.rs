@@ -119,7 +119,7 @@ fn compile(f: ir::Function) -> Option<usize> {
         .compile(&**isa(), &mut ControlPlane::default())
         .map_err(|e| {
             if std::env::var_os("KAO_JIT_LOG").is_some() {
-                eprintln!("jit: {:?}", e.inner)
+                eprintln!("jit: {:?}", e.inner);
             }
         })
         .ok()?;

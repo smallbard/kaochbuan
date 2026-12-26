@@ -481,7 +481,7 @@ impl<'db> Machine<'db> {
         let finished = p.finished();
         let Some(n) = p.take(self.jit_wait) else {
             return if finished {
-                c.settled.set(true)
+                c.settled.set(true);
             };
         };
         *j = Jit::No;
@@ -615,7 +615,7 @@ impl<'db> Machine<'db> {
     }
     /// Gives the locations already read the real name of their file. No program must be running.
     pub fn relocate(&self) {
-        self.locked(|| self.relocate_alone())
+        self.locked(|| self.relocate_alone());
     }
     fn relocate_alone(&self) {
         for p in self.locations.borrow().values() {
@@ -1023,12 +1023,12 @@ impl<'db> Machine<'db> {
                     Op::FastBr { f, k, yes, no } => pc = if f(base, k) { *yes } else { *no } as usize,
                     Op::FastOv { f, k, fail } => {
                         if f(base, k) {
-                            pc = *fail as usize
+                            pc = *fail as usize;
                         }
                     }
                     Op::FastAssert { f, k, expected, fail } => {
                         if f(base, k) != *expected {
-                            pc = *fail as usize
+                            pc = *fail as usize;
                         }
                     }
                     Op::Switch { a, t, cases, other } => {
@@ -1037,13 +1037,13 @@ impl<'db> Machine<'db> {
                     }
                     Op::Assert { a, expected, fail } => {
                         if (rd(a, base, 1) != 0) != *expected {
-                            pc = *fail as usize
+                            pc = *fail as usize;
                         }
                     }
                     Op::Call { e, args, d, next, unwind, .. } => {
                         enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
                             fill!(args, nb, nc);
-                        })
+                        });
                     }
                     Op::CallPtr { f, args, d, next, unwind, sig, seen, .. } => {
                         let target = rd(f, base, 8) as usize;
@@ -1129,7 +1129,7 @@ impl<'db> Machine<'db> {
                         if std::env::var_os("KAO_STACK").is_some() {
                             eprintln!("panic: {:?}", self.trace(String::new(), code, &frames));
                         }
-                        raise!(*unwind)
+                        raise!(*unwind);
                     }
                     Op::Return => leave!(),
                     Op::Resume => raise!(NONE),
@@ -1337,11 +1337,11 @@ pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
                 );
             }
             Op::Load { d, p, n } => {
-                crate::intrinsics::atomic_load(rd(p, base, 8) as usize as *const u8, lp(d, base).0, *n)
+                crate::intrinsics::atomic_load(rd(p, base, 8) as usize as *const u8, lp(d, base).0, *n);
             }
             Op::Store { p, s, n } => {
                 let mut c = 0;
-                crate::intrinsics::atomic_store(rd(p, base, 8) as usize as *mut u8, src(s, base, &mut c), *n)
+                crate::intrinsics::atomic_store(rd(p, base, 8) as usize as *mut u8, src(s, base, &mut c), *n);
             }
             Op::Len { d, p, fixed } => {
                 let n = match fixed {
@@ -1381,7 +1381,8 @@ unsafe fn lp(p: &Lp, base: *mut u8) -> (*mut u8, usize) {
                     a = (a as *const *mut u8).read_unaligned();
                 }
                 Step::Index { local, stride } => {
-                    a = a.wrapping_add((base.add(local as usize) as *const usize).read_unaligned().wrapping_mul(stride))
+                    a = a
+                        .wrapping_add((base.add(local as usize) as *const usize).read_unaligned().wrapping_mul(stride));
                 }
                 Step::FromEnd { offset, stride } => a = a.wrapping_add((m - offset) * stride),
                 Step::Sub { from, cut, stride } => {

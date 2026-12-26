@@ -71,7 +71,7 @@ impl<T: Word> Shared<T> {
     /// Everything written before is visible to whoever reads the new value.
     #[inline(always)]
     pub fn set(&self, v: T) {
-        self.0.store(v.word(), Release)
+        self.0.store(v.word(), Release);
     }
     pub fn replace(&self, v: T) -> T {
         unsafe { T::from(self.0.swap(v.word(), SeqCst)) }
@@ -204,7 +204,7 @@ pub fn guard_fork(w: &Arc<World>) {
 struct Finally<F: FnMut()>(F);
 impl<F: FnMut()> Drop for Finally<F> {
     fn drop(&mut self) {
-        (self.0)()
+        (self.0)();
     }
 }
 

@@ -151,7 +151,7 @@ pub fn resolve(db: &RootDatabase, bin: Option<&str>) {
                             }
                             let _ = TraitImpls::for_crate(&db, all[i]);
                         }
-                    })
+                    });
                 })
                 .expect("thread");
         }

@@ -202,7 +202,7 @@ impl<'a, 'db> Prints<'a, 'db> {
             }
             Inst::Drop(t) | Inst::Ctor(_, t) | Inst::ClosurePtr(t) => self.ty(t).hash(&mut h),
             Inst::CallShim { self_ty, args: a, ret, by_value } => {
-                (self.ty(self_ty), self.ty(a), self.ty(ret), by_value).hash(&mut h)
+                (self.ty(self_ty), self.ty(a), self.ty(ret), by_value).hash(&mut h);
             }
             Inst::Derive(_, f, t, a) => {
                 format!("{f:?}").len().hash(&mut h);

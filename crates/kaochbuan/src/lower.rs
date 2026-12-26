@@ -766,7 +766,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::Block { statements, tail, label, .. } => self.block_expr(dest, e, statements, *tail, *label)?,
             Expr::Const(x) => self.set(d, Rvalue::Use(Operand::Const(Const::Inline(self.owner, *x), dest.ty))),
             Expr::If { condition, then_branch, else_branch } => {
-                self.if_expr(dest, *condition, *then_branch, *else_branch)?
+                self.if_expr(dest, *condition, *then_branch, *else_branch)?;
             }
             Expr::Let { .. } => self.bool_cond(&d, e)?,
             Expr::BinaryOp { op: Some(BinaryOp::LogicOp(_)), .. } if self.has_let(e) => self.bool_cond(&d, e)?,
@@ -872,7 +872,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 if matches!(self.asm_text(e).as_deref(), Some([t]) if t.trim() == "lock not qword ptr [{0}]")
                     && let [(None, AsmOperand::In { expr, .. })] = &a.operands[..] =>
             {
-                self.lock_not(*expr)?
+                self.lock_not(*expr)?;
             }
             other => bail!("unsupported expression: {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
@@ -1650,7 +1650,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                     self.let_stmt(*pat, *init, None, scope)?;
                 }
                 Statement::Let { pat, initializer: Some(init), else_branch, .. } => {
-                    self.temps(|s| s.let_stmt(*pat, *init, *else_branch, scope))?
+                    self.temps(|s| s.let_stmt(*pat, *init, *else_branch, scope))?;
                 }
             }
         }
@@ -1660,7 +1660,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Some(t) => self.into(dest, t)?,
             None => {
                 if dest.ty.is_unit() {
-                    self.set(dest.p.clone(), Rvalue::Aggregate(None, vec![]))
+                    self.set(dest.p.clone(), Rvalue::Aggregate(None, vec![]));
                 }
             }
         }
@@ -1754,17 +1754,17 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => {
                 for x in exprs {
-                    self.extend(*x, scope)
+                    self.extend(*x, scope);
                 }
             }
             Expr::RecordLit { fields, .. } => {
                 for f in fields {
-                    self.extend(f.expr, scope)
+                    self.extend(f.expr, scope);
                 }
             }
             Expr::Call { callee, args } if matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_))) => {
                 for a in args {
-                    self.extend(*a, scope)
+                    self.extend(*a, scope);
                 }
             }
             Expr::Cast { expr, .. } => self.extend(*expr, scope),
@@ -1789,7 +1789,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             Expr::Match { arms, .. } => {
                 for a in arms {
-                    self.extend(a.expr, scope)
+                    self.extend(a.expr, scope);
                 }
             }
             _ => {}
@@ -2016,10 +2016,10 @@ impl<'a, 'db> Lower<'a, 'db> {
         match v.ty.kind() {
             _ if v.ty.is_scalar() => self.check(Rvalue::Bin(Bin::Eq, here, c), no),
             TyKind::Ref(_, t, _) if t.is_str() || matches!(t.kind(), TyKind::Slice(e) if e.is_u8()) => {
-                self.check(Rvalue::BytesEq(here, c), no)
+                self.check(Rvalue::BytesEq(here, c), no);
             }
             TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Array(e, _) if e.is_u8()) => {
-                self.check(Rvalue::BytesEq(here, c), no)
+                self.check(Rvalue::BytesEq(here, c), no);
             }
             _ => {
                 // Structured constant: `PartialEq::eq`.

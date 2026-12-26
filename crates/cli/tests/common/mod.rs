@@ -84,7 +84,7 @@ pub fn follow(c: &mut Command) -> (Child, Receiver<String>) {
         std::thread::spawn(move || {
             BufReader::new(r).lines().map_while(Result::ok).for_each(|l| {
                 let _ = tx.send(l);
-            })
+            });
         });
     }
     (c, lines)

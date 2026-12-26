@@ -236,7 +236,7 @@ fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>;
             }
             _ => {
                 for w in off / 8..(off + l.size.bytes_usize()).div_ceil(8) {
-                    out[w] = Some(Class::Int)
+                    out[w] = Some(Class::Int);
                 }
             }
         },
@@ -337,10 +337,10 @@ impl Sig {
                             class: Class::Int,
                             at: At::Int(int - 1),
                             by_ref: true,
-                        })
+                        });
                     } else {
                         let p = on_stack(&mut words, arg, 0, 8, Class::Int, true);
-                        s.pieces.push(p)
+                        s.pieces.push(p);
                     }
                 }
                 None => {
@@ -404,9 +404,9 @@ impl Sig {
                     At::Sse(i) => std::ptr::copy(s, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize),
                     At::Stack(w) => {
                         if p.size <= 8 {
-                            stack[w as usize] = word(s, p)
+                            stack[w as usize] = word(s, p);
                         } else {
-                            std::ptr::copy(s, stack.as_mut_ptr().add(w as usize) as *mut u8, p.size as usize)
+                            std::ptr::copy(s, stack.as_mut_ptr().add(w as usize) as *mut u8, p.size as usize);
                         }
                     }
                 }
@@ -490,7 +490,7 @@ unsafe extern "C" fn called_back(c: *const Callback, r: *mut Regs) {
                         At::Int(i) => r.int[i as usize] = word(v, p),
                         At::Sse(i) => {
                             r.sse[i as usize] = 0;
-                            std::ptr::copy(v, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize)
+                            std::ptr::copy(v, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize);
                         }
                         At::Stack(_) => unreachable!(),
                     }

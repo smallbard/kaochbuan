@@ -163,7 +163,7 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Kids<'db> {
         if let ConstKind::Unevaluated(u) = c.kind() {
             self.consts.push(u.kind.def_id());
         }
-        c.super_visit_with(self)
+        c.super_visit_with(self);
     }
 }
 
@@ -662,7 +662,7 @@ impl<'db> Deps<'db> {
                             let (g, at) = spot(m, *x);
                             g != i.file
                                 || n.rows.get(n.at(at) as usize).is_some_and(|r| self.is_around(t, i.row, r.key))
-                        }) && n.rows[n.at(spot(m, i.nodes[0]).1) as usize].key == t.rows[i.row as usize].key
+                        }) && n.rows[n.at(spot(m, i.nodes[0]).1) as usize].key == t.rows[i.row as usize].key;
                     });
                     if !ok || !same {
                         return lost();

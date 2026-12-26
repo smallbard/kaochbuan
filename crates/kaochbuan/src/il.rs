@@ -332,7 +332,7 @@ impl<'db> Bb<'db> {
     pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) {
         self.parts(&mut |p| {
             if let Part::Operand(Operand::Const(c, _)) = p {
-                f(c)
+                f(c);
             }
         });
     }
@@ -361,11 +361,11 @@ impl<'db> Body<'db> {
         for (i, b) in self.blocks.iter().enumerate() {
             b.clone().parts_mut(&mut |p| {
                 p.locals(&mut |l| {
-                    assert!((*l as usize) < self.locals.len(), "after {after}: unknown register _{l} in b{i}")
-                })
+                    assert!((*l as usize) < self.locals.len(), "after {after}: unknown register _{l} in b{i}");
+                });
             });
             b.term.targets(&mut |t| {
-                assert!((*t as usize) < self.blocks.len(), "after {after}: unknown block b{t} at the end of b{i}")
+                assert!((*t as usize) < self.blocks.len(), "after {after}: unknown block b{t} at the end of b{i}");
             });
             assert!(!split || !matches!(b.term, Term::Yield { .. }), "after {after}: suspension at the end of b{i}");
         }

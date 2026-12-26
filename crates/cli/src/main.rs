@@ -325,7 +325,7 @@ impl<'a> Reloader<'a> {
                 }
                 (known, Ok(text)) if is(p, "rs") => files.push((known.copied(), p.clone(), Some(text))),
                 (Some(f), Err(e)) if is(p, "rs") && e.kind() == std::io::ErrorKind::NotFound => {
-                    files.push((Some(*f), p.clone(), None))
+                    files.push((Some(*f), p.clone(), None));
                 }
                 _ => {}
             }

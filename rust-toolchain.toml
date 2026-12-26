@@ -1,4 +1,4 @@
 # Same version as the pinned rust-analyzer (ADR 0001): the machine reads the sources of this standard library.
 [toolchain]
 channel = "1.101.0"
-components = ["rust-src", "clippy", "rust-analyzer"]
+components = ["rust-src", "clippy", "rustfmt", "rust-analyzer"]

@@ -107,7 +107,7 @@ impl Effect {
     fn part(&mut self, p: Part<'_, '_>) {
         match p {
             Part::Operand(Operand::Copy(p) | Operand::Move(p)) | Part::Place(Access::Look | Access::Drop, p) => {
-                self.read(p)
+                self.read(p);
             }
             Part::Operand(Operand::Const(..)) => {}
             Part::Place(Access::Borrow, p) => {
@@ -409,7 +409,7 @@ fn into_fields<'db>(cx: &Cx<'db>, body: &mut Body<'db>, field: &mut Vec<Option<u
         }
         None => {
             if p.local == RET {
-                p.local = value
+                p.local = value;
             }
         }
     });

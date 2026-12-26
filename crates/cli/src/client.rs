@@ -150,9 +150,9 @@ fn talk(r: &Request, fds: &[i32]) -> anyhow::Result<Option<i32>> {
                 "pid" => pid = rest.parse().ok(),
                 "note" => {
                     if fds.is_empty() {
-                        println!("{rest}")
+                        println!("{rest}");
                     } else {
-                        eprintln!("[kaochbuan] {rest}")
+                        eprintln!("[kaochbuan] {rest}");
                     }
                 }
                 "exit" => return Ok(Some(rest.parse().unwrap_or(1))),

@@ -523,7 +523,7 @@ impl<'db> Cx<'db> {
                 if let either::Either::Left(ids) = x {
                     found.extend(ids.iter().filter_map(|i| {
                         i.impl_items(db).items.iter().find_map(|(m, it)| (m == name).then_some((*i, *it)))
-                    }))
+                    }));
                 }
             });
         }

@@ -58,7 +58,7 @@ impl<'db> Names<'_, 'db> {
             Val::C(c) => self.number(*c, h),
             Val::M(p) => {
                 'm'.hash(h);
-                self.number(*p as usize as u128, h)
+                self.number(*p as usize as u128, h);
             }
         }
     }

@@ -852,7 +852,7 @@ pub fn generate<'db>(
     for op in &mut g.ops {
         op.jumps(&mut |b, _| {
             if *b != NONE {
-                *b = starts[*b as usize]
+                *b = starts[*b as usize];
             }
         });
     }
@@ -907,7 +907,7 @@ impl<'db> Gen<'_, 'db> {
                 Some(Step::Off(n)) => *n += o,
                 _ => {
                     if o != 0 {
-                        steps.push(Step::Off(o))
+                        steps.push(Step::Off(o));
                     }
                 }
             };
@@ -926,14 +926,14 @@ impl<'db> Gen<'_, 'db> {
                 Proj::Index(l) => steps.push(Step::Index { local: self.offs[l as usize], stride: self.cx.size(nt)? }),
                 Proj::ConstIndex { offset, from_end: false } => off(offset as usize * self.cx.size(nt)?, &mut steps),
                 Proj::ConstIndex { offset, from_end: true } => {
-                    steps.push(Step::FromEnd { offset: offset as usize, stride: self.cx.size(nt)? })
+                    steps.push(Step::FromEnd { offset: offset as usize, stride: self.cx.size(nt)? });
                 }
                 Proj::Subslice { from, to } => {
                     let stride = self.cx.size(self.cx.proj_ty(t, &Proj::ConstIndex { offset: 0, from_end: false })?)?;
                     if t.is_array() {
-                        off(from as usize * stride, &mut steps)
+                        off(from as usize * stride, &mut steps);
                     } else {
-                        steps.push(Step::Sub { from: from as usize, cut: (from + to) as usize, stride })
+                        steps.push(Step::Sub { from: from as usize, cut: (from + to) as usize, stride });
                     }
                 }
             }

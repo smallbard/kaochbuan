@@ -36,3 +36,10 @@ C code compiled by the dependencies' `build.rs` is loaded on demand (this needs 
 
 - [`docs/adr/`](docs/adr/): architecture decisions
 - [`bench/`](bench/): speed measurements and correctness test
+
+Before a commit, as the CI checks:
+
+    cargo fmt && cargo fmt --manifest-path bench/conformance/Cargo.toml
+    cargo clippy --all-targets -- -D warnings
+
+The rules are in `rustfmt.toml` and in the `lints` sections of `Cargo.toml`.

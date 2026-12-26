@@ -114,7 +114,7 @@ pub fn is_end(op: &Op<'_>) -> bool {
 pub fn targets(op: &mut Op<'_>, mut f: impl FnMut(&mut u32, bool)) {
     op.jumps(&mut |t, why| {
         if *t != NONE {
-            f(t, why != Jump::Normal)
+            f(t, why != Jump::Normal);
         }
     });
 }
@@ -239,7 +239,7 @@ impl<'db> Ir<'db> {
             for op in &mut self.blocks[b as usize] {
                 targets(op, |t, u| {
                     if !u {
-                        todo.push(*t)
+                        todo.push(*t);
                     }
                 });
             }
@@ -309,7 +309,7 @@ impl<'db> Ir<'db> {
                     shift(op, off as u32, first);
                     op.jumps(&mut |t, why| {
                         if why == Jump::Unwind && *t == NONE {
-                            *t = unwind
+                            *t = unwind;
                         }
                     });
                     if let Op::Resume = op
@@ -527,7 +527,7 @@ impl<'db> Ir<'db> {
                 if let Some(op) = &mut last {
                     targets(op, |t, u| {
                         if !u {
-                            next.push(*t as usize)
+                            next.push(*t as usize);
                         }
                     });
                 }
@@ -827,7 +827,7 @@ impl<'db> Ir<'db> {
                 let n = *n as u32;
                 match s {
                     Val::P(s) if s.steps.is_empty() && self.is_tracked(tr, s.base) && clear(s.base, n, d.base, n) => {
-                        st.add(d.base, n, Src::Slot(s.base))
+                        st.add(d.base, n, Src::Slot(s.base));
                     }
                     Val::C(c) if n <= 16 => st.add(d.base, n, Src::C(*c)),
                     Val::M(p) => st.add(d.base, n, Src::M(*p)),
@@ -855,7 +855,7 @@ impl<'db> Ir<'db> {
                     && self.is_tracked(tr, s.base)
                     && clear(s.base, from.size as u32, d.base, to.size as u32) =>
             {
-                st.add(d.base, to.size as u32, Src::Zext(s.base, from.size))
+                st.add(d.base, to.size as u32, Src::Zext(s.base, from.size));
             }
             _ => {}
         }
@@ -1020,7 +1020,8 @@ impl<'db> Ir<'db> {
         for i in (0..j).rev().filter(|i| keep[*i]) {
             let mut pad = false;
             targets(&mut ops[i], |t, u| {
-                pad |= u && (self.any_live(tr, &live[*t as usize], d, n) || self.any_live(tr, &live[*t as usize], s, n))
+                pad |=
+                    u && (self.any_live(tr, &live[*t as usize], d, n) || self.any_live(tr, &live[*t as usize], s, n));
             });
             if pad {
                 return None;
