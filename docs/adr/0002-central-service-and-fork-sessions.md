@@ -200,7 +200,8 @@ The base needs about one minute, after its first program, to be ready.
 2. **Shared disk cache**: done for build scripts, macros and C libraries. The `--native` bridges
    and the cleanup remain.
 3. **Service and sessions**: done. `run` and `watch` accept `--service` (or `KAO_SERVICE=1`), `list` and `stop` control
-   the service. A base without a program stops after 30 minutes.
+   the service. A base without a program stops after 30 minutes (`KAO_IDLE`, in
+   seconds).
 4. **Preparing the bases**: parallel translation and analysis are done. Machine code prepared
    in advance and `cargo check` taking turns remain.
 5. **API** for editors and agents: launch, stop, list, read errors, follow reloads.

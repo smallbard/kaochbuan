@@ -289,8 +289,8 @@ Known limits:
   ordering that is too weak in the program may therefore go unnoticed.
 - A static whose initialization calls a function that mentions it could be seen incomplete by another
   thread, if that thread calls the same function at that moment. Never encountered.
-- A panic that crosses an `extern "C"` function becomes an error, and signal handlers are not
-  supported.
+- A panic that crosses an `extern "C"` function becomes an error.
+- Signal handlers run on a separate thread: `raise` can return before the handler has finished.
 - `asm!` is accepted only without instructions, as an optimization barrier.
 - `#[global_allocator]` is ignored: the VM keeps its own allocator.
 - Link options from `build.rs` (`rustc-link-arg`) are ignored, and C code requires a `cc` command.

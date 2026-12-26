@@ -26,6 +26,13 @@ C code compiled by the dependencies' `build.rs` is loaded on demand (this needs 
 | `--eco` | Limits memory use during launch, which then takes longer |
 | `--quiet` | Hides loading messages |
 
+| Variable | Effect |
+|---|---|
+| `KAO_CACHE` | Directory of the cache shared by all projects, by default `~/.cache/kaochbuan` |
+| `KAO_SERVICE=1` | Same as `--service` |
+| `KAO_IDLE` | Seconds after which the service stops a project that no longer runs, by default 1800 |
+| `KAO_THREADS` | Number of threads used to prepare a program |
+| `KAO_BRIDGE_LOG=1` | Says which functions `--native` runs as optimized code, and why the others stay interpreted |
+
 - [`docs/adr/`](docs/adr/): architecture decisions
-- Cache shared by all projects: `~/.cache/kaochbuan`, or the directory given by `KAO_CACHE`
 - [`bench/`](bench/): speed measurements and correctness test

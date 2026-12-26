@@ -86,7 +86,6 @@ impl<'db> Cx<'db> {
     /// thread after a modification.
     pub fn renew(&self) { let _ = DbInterner::new_with(self.db, self.env.krate); }
     pub fn it(&self) -> DbInterner<'db> { self.infcx.interner }
-    #[allow(dead_code)]
     pub fn env_empty(krate: base_db_crate::Crate) -> ParamEnvAndCrate<'db> { ParamEnvAndCrate { param_env: ParamEnv::empty(), krate } }
 
     /// Replaces the generic parameters and resolves the associated types.
@@ -385,7 +384,7 @@ impl<'db> Cx<'db> {
 }
 
 impl<'db> Cx<'db> {
-    /// `dyn PanicPayload`, read in the signature of `__rust_start_panic`.
+    /// `dyn PanicPayload`, read in the signature of `std::panicking::rust_panic`.
     pub fn panic_payload(&self) -> Option<Ty<'db>> {
         let f = crate::find::function(self.db, base_db::LangCrateOrigin::Std, &["panicking", "rust_panic"])?;
         let sig = self.open(self.db.callable_item_signature(hir_def::CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip());

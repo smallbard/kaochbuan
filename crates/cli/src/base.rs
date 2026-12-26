@@ -88,7 +88,7 @@ impl World {
 
     /// State of the disk in this repository, by default that of the base.
     fn look(&self, to: Option<&Path>, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Shape { Shape::of(unsafe { &*self.front }, &self.top, to.unwrap_or(&self.top), env) }
-    /// Reloads the crate graph, keeping the crates that did not change. If `alias` is set, `project` is another
+    /// Reloads the crate graph, keeping the crates that did not change. If `moved` is set, `project` is another
     /// worktree, and its files take the identity of those of the base.
     fn open(&mut self, project: &Path, bin: Option<&str>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
         self.front().open(project)?;

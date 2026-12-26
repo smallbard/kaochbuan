@@ -31,7 +31,7 @@ pub struct Report {
     /// Bodies that can no longer be translated: calling them panics with this message.
     pub broken: Vec<(String, String)>,
     pub warnings: Vec<String>,
-    /// Reason to restart: nothing was done but the update of the sources.
+    /// Reason to restart. The sources are up to date, but the code may be only partly replaced: the program must not go on.
     pub restart: Option<String>,
     /// Functions that no longer exist.
     pub gone: Vec<FunctionId>,
