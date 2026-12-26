@@ -162,12 +162,14 @@ unsafe extern "C" fn callback(m: usize, vt: usize, method: usize, args: *const *
             if v.size != 0 { std::alloc::dealloc(data, std::alloc::Layout::from_size_align_unchecked(v.size, v.align)); }
             r
         } else {
+            // The proxy passes one address per parameter of the method; the caller's location, which it does not know, is
+            // an additional argument, left empty.
             let target = m.locked(|| {
                 let f = b.methods.borrow()[&method];
-                match resolve(&m.cx, f, GenericArgs::new_from_slice(&[v.ty.into()]))? { To::Inst(i) => { let e = m.entry(i); Ok((e, m.code(e)?.args.len())) } _ => Err("native method behind a proxy".to_owned()) }
+                match resolve(&m.cx, f, GenericArgs::new_from_slice(&[v.ty.into()]))? { To::Inst(i) => { let e = m.entry(i); Ok((e, m.code(e)?.args.len() - matches!(i, Inst::Fn(f, _) if m.tracked(f)) as usize)) } _ => Err("native method behind a proxy".to_owned()) }
             });
             target.map_err(Fault::Error).and_then(|(e, n)| {
-                let a: Vec<*const u8> = (0..n.min(8)).map(|i| *args.add(i) as *const u8).collect();
+                let a: Vec<*const u8> = (0..n).map(|i| *args.add(i) as *const u8).collect();
                 m.exec(e, &a, ret)
             })
         };

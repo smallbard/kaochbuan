@@ -11,6 +11,8 @@ pub fn measure(f: &dyn Shape) -> f64 { f.area() + f.double() }
 pub fn label(f: &dyn Shape, p: &str) -> String { let s = f.name(p); format!("<{s}>") }
 pub fn enlarge(f: &mut dyn Shape) { f.grow(2.0) }
 pub fn swallow(f: Box<dyn Shape>) -> f64 { f.area() }
+pub trait Wide { fn wide(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64; #[track_caller] fn line(&self, a: u64) -> u64; }
+pub fn widest(w: &dyn Wide) -> u64 { w.wide(1, 2, 3, 4, 5, 6, 7, 8, 9) + w.line(1_000_000_000) }
 pub fn fails(n: u32) -> u32 { if n % 2 == 1 { panic!("odd {n}") } n / 2 }
 pub fn private() -> u32 { use std::sync::atomic::*; static N: AtomicU32 = AtomicU32::new(0); N.fetch_add(1, Ordering::Relaxed) }
 pub struct Guard<'a>(pub &'a mut Vec<u32>);
@@ -30,6 +32,7 @@ impl Shape for Square {
     fn grow(&mut self, k: f64) { self.0 *= k; }
 }
 struct Circle;
+impl Wide for Circle { fn wide(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64 { [a, b, c, d, e, f, g, h, i].iter().fold(0, |s, x| s * 10 + x) } fn line(&self, a: u64) -> u64 { a } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 } fn name(&self, p: &str) -> String { p.to_uppercase() } fn grow(&mut self, _: f64) {} fn double(&self) -> f64 { 100.0 } }
 fn turn() -> String {
     let b = sum(&[1, 2, 3]).merge(&sum(&[10; 5]));
@@ -41,7 +44,7 @@ fn turn() -> String {
     let mut v = vec![1];
     let r = catch_unwind(AssertUnwindSafe(|| under_guard(&mut v, &Square::new(-1.0)))).map_err(|e| e.downcast_ref::<i64>().copied());
     let after = catch_unwind(|| 5).is_ok() && !std::thread::panicking();
-    format!("{b:?} {before} {} {} {} {boxed} {e:?} {r:?} {v:?} {after} {}", measure(&c), measure(&Circle), label(&c, "the"), ALIVE.load(Ordering::Relaxed) - 1)
+    format!("{b:?} {before} {} {} {} {boxed} {e:?} {r:?} {v:?} {after} {} {}", widest(&Circle), measure(&c), measure(&Circle), label(&c, "the"), ALIVE.load(Ordering::Relaxed) - 1)
 }
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
@@ -82,7 +85,7 @@ fn call_callback_and_panics() {
         let vm = run(&app, secs);
         let log = text(&vm.stderr);
         assert_eq!(text(&vm.stdout), text(&native.stdout), "run {turn}: {log}");
-        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard"] { assert!(log.contains(&format!("{f} is now native")), "run {turn}, {f}: {log}"); }
+        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard", "widest"] { assert!(log.contains(&format!("{f} is now native")), "run {turn}, {f}: {log}"); }
         assert!(!log.contains("private is now native"), "{log}");
         assert!(turn == 0 || !log.contains("remains interpreted") || log.contains("mutable static N"), "{log}");
     }
