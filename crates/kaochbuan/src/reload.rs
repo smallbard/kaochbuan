@@ -197,6 +197,32 @@ fn analyze(db: &RootDatabase, bodies: Vec<InferBodyId<'_>>) {
 }
 fn owner_crate(m: &Machine<'_>, o: InferBodyId<'_>) -> base_db::Crate { o.expression_store_owner(m.cx.db).krate(m.cx.db) }
 
+/// What a modification of the sources changes in the bodies already translated.
+#[derive(Default)]
+struct Diff<'db> {
+    /// Bodies that no longer exist.
+    gone: HashSet<InferBodyId<'db>>,
+    /// Bodies computed again by rust-analyzer.
+    touched: HashSet<InferBodyId<'db>>,
+    /// Among them, those whose IL differs.
+    changed: HashSet<InferBodyId<'db>>,
+    /// Among them, functions whose parameters or result have another type.
+    resigned: HashSet<FunctionId>,
+    /// Futures whose layout is no longer the same.
+    dead: HashSet<Ty<'db>>,
+}
+impl<'db> Diff<'db> {
+    /// The numbers of the closures and futures of a modified body no longer have the same meaning.
+    fn replaced(&self, d: &Def<'db>) -> bool {
+        match d {
+            Def::Closure(o) | Def::Future(o, _) => self.changed.contains(o) || self.gone.contains(o),
+            Def::Fn(f) => self.resigned.contains(f) || self.gone.contains(&InferBodyId::from(*f)),
+            Def::Item(o) => self.gone.contains(o),
+            Def::Type(_) => false,
+        }
+    }
+}
+
 impl<'db> Machine<'db> {
     fn is_local(&self, k: base_db::Crate) -> bool { k.data(self.cx.db).origin.is_local() }
     pub(crate) fn mentions(&self, t: impl TypeVisitable<DbInterner<'db>>, hit: &dyn Fn(Def<'db>) -> bool) -> bool { t.visit_with(&mut Find { m: self, hit }).is_break() }
@@ -384,8 +410,44 @@ impl<'db> Machine<'db> {
         self.settle(files);
         let before = self.stamps();
         self.survey();
+        let moved = unsafe { self.write_files(db, files, &mut r) };
+        r.times[0] = start.elapsed();
+        if r.restart.is_some() { return r; }
+        self.look_at_modules(moved, files, &mut r);
+        self.version.set(self.version.get() + 1);
+        self.cx.refresh();
+        let Some(gone) = self.gone(&mut r) else { return r };
+
+        let start = Instant::now();
+        unsafe { analyze(&*db, before.keys().filter(|o| !gone.contains(o)).copied().collect()); }
+        let touched: HashSet<InferBodyId<'db>> = before.iter().filter(|(o, s)| !gone.contains(o) && self.stamp(**o) != **s).map(|(o, _)| *o).collect();
+        let mut diff = Diff { gone, touched, ..Default::default() };
+        self.compare(&mut diff);
+        self.spread_to_futures(&mut diff, r.wide);
+        self.note(&diff, &mut r);
+        if r.wide {
+            self.epoch.set(self.epoch.get() + 1);
+            if !self.same_layouts(&diff, &mut r) { return r; }
+        }
+        let again = self.replace_code(&diff, &mut r);
+        r.times[1] = start.elapsed();
+
+        // Translating right away shows the errors without waiting for the next call.
+        let start = Instant::now();
+        for e in again {
+            match self.code(e) { Ok(_) => {} Err(m) => r.broken.push((self.name(&e.inst), m)) }
+        }
+        r.broken.sort();
+        r.broken.dedup();
+        r.warnings.sort();
+        r.warnings.dedup();
+        r.changed.sort();
+        r.times[2] = start.elapsed();
+        r
+    }
+    /// Gives the new texts to rust-analyzer. Returns the files added or removed, and whether a `mod` led to them.
+    unsafe fn write_files(&self, db: *mut RootDatabase, files: &[Edit], r: &mut Report) -> Vec<(vfs::FileId, bool)> {
         let mut change = ChangeWithProcMacros::default();
-        // Files added or removed, and whether a `mod` led to them.
         let mut moved = vec![];
         r.idle = true;
         for Edit { file: f, text, new } in files {
@@ -408,8 +470,10 @@ impl<'db> Machine<'db> {
         }
         // The other threads wait for the lock, outside any query: the database is ours.
         unsafe { (*db).apply_change(change); }
-        r.times[0] = start.elapsed();
-        if r.restart.is_some() { return r; }
+        moved
+    }
+    /// A file added or removed only counts if the program contains it.
+    fn look_at_modules(&self, moved: Vec<(vfs::FileId, bool)>, files: &[Edit], r: &mut Report) {
         for (f, used) in moved {
             if used || self.is_module(f) { r.wide = true; r.idle = false; }
             else if files.iter().any(|e| e.file == f && e.text.is_some()) {
@@ -417,15 +481,16 @@ impl<'db> Machine<'db> {
                 r.warnings.push(format!("no `mod` leads to {path}"));
             }
         }
-        self.version.set(self.version.get() + 1);
-        self.cx.refresh();
-        // Bodies that are gone: asking rust-analyzer about them would make it panic. A dependency loses nothing, and
+    }
+    /// Bodies that no longer exist, forgotten everywhere. `None`: the program must be restarted.
+    fn gone(&self, r: &mut Report) -> Option<HashSet<InferBodyId<'db>>> {
+        // Asking rust-analyzer about them would make it panic. A dependency loses nothing, and
         // checking it would rebuild the tree of all its files.
         let mut modules: HashMap<base_db::Crate, HashSet<ModuleId>> = HashMap::new();
         let mut nodes: HashMap<(HirFileId, span::ErasedFileAstId), bool> = HashMap::new();
         let mut lost = |p: &Place| self.is_local(p.krate) && (!modules.entry(p.krate).or_insert_with(|| crate_def_map(self.cx.db, p.krate).modules().map(|m| m.0).collect()).contains(&p.module) || !p.nodes.iter().rev().all(|n| *nodes.entry(*n).or_insert_with(|| self.node_exists(n.0, n.1))));
         let mut known = self.known.borrow_mut();
-        if known.types.values().any(&mut lost) { r.restart = Some("a type in use is gone".into()); return r; }
+        if known.types.values().any(&mut lost) { r.restart = Some("a type in use is gone".into()); return None; }
         let gone: HashSet<InferBodyId<'db>> = known.bodies.iter().filter(|(_, p)| lost(p)).map(|p| *p.0).collect();
         // If they come back, they will have to be collected again.
         if !gone.is_empty() {
@@ -437,19 +502,17 @@ impl<'db> Machine<'db> {
         drop(known);
         r.gone = gone.iter().filter_map(|o| match o { InferBodyId::DefWithBodyId(DefWithBodyId::FunctionId(f)) => Some(*f), _ => None }).collect();
         self.bodies.borrow_mut().retain(|k, _| !gone.contains(&self.owner(k)));
-        let body_of = |c: &InternedCoroutineId<'db>| c.loc(self.cx.db).owner;
-        self.cx.coroutines.borrow_mut().retain(|k, _| !gone.contains(&body_of(&k.0)));
+        self.cx.coroutines.borrow_mut().retain(|k, _| !gone.contains(&self.body_of(&k.0)));
         self.tracked.borrow_mut().retain(|f, _| !gone.contains(&InferBodyId::from(*f)));
         self.tracked.borrow_mut().retain(|f, _| !self.is_local(f.krate(self.cx.db)));
-
-        // Bodies computed again, then those whose IL really differs.
-        let start = Instant::now();
-        unsafe { analyze(&*db, before.keys().filter(|o| !gone.contains(o)).copied().collect()); }
-        let touched: HashSet<InferBodyId<'db>> = before.iter().filter(|(o, s)| !gone.contains(o) && self.stamp(**o) != **s).map(|(o, _)| *o).collect();
+        Some(gone)
+    }
+    fn body_of(&self, c: &InternedCoroutineId<'db>) -> InferBodyId<'db> { c.loc(self.cx.db).owner }
+    /// Translates again the bodies computed again, and keeps those whose IL really differs.
+    fn compare(&self, d: &mut Diff<'db>) {
+        let Diff { touched, changed, resigned, .. } = d;
         let keys: Vec<Key<'db>> = self.bodies.borrow().keys().filter(|k| touched.contains(&self.owner(k))).copied().collect();
         // A modified body takes its closures and constants along: their numbers no longer have the same meaning.
-        let mut changed: HashSet<InferBodyId<'db>> = HashSet::new();
-        let mut resigned: HashSet<FunctionId> = HashSet::new();
         for k in keys.iter().filter(|k| matches!(k, Key::Item(_))) {
             let o = self.owner(k);
             let Some(old) = self.bodies.borrow_mut().remove(k) else { continue };
@@ -463,39 +526,42 @@ impl<'db> Machine<'db> {
             let old = self.bodies.borrow_mut().remove(k);
             if old.is_some_and(|old| *old != *self.body(*k)) { changed.insert(self.owner(k)); }
         }
-        let futures: Vec<_> = self.cx.coroutines.borrow().keys().filter(|k| touched.contains(&body_of(&k.0))).copied().collect();
+        let futures: Vec<_> = self.cx.coroutines.borrow().keys().filter(|k| touched.contains(&self.body_of(&k.0))).copied().collect();
         for k in futures {
-            let o = body_of(&k.0);
+            let o = self.body_of(&k.0);
             if changed.contains(&o) { continue; }
             let old = self.cx.coroutines.borrow_mut().remove(&k);
             if old.is_some_and(|old| old != self.cx.coroutine(k.0, k.1)) { changed.insert(o); }
         }
         self.bodies.borrow_mut().retain(|k, _| matches!(k, Key::Item(_)) || !changed.contains(&self.owner(k)));
-        self.cx.coroutines.borrow_mut().retain(|k, _| !changed.contains(&body_of(&k.0)));
-        // A future contains those it awaits: if one of them changes, its layout is no longer the same.
+        self.cx.coroutines.borrow_mut().retain(|k, _| !changed.contains(&self.body_of(&k.0)));
+    }
+    /// Futures whose layout changed: a future contains those it awaits.
+    fn spread_to_futures(&self, d: &mut Diff<'db>, wide: bool) {
         let mut dead: HashSet<Ty<'db>> = HashSet::new();
-        let base = |d: &Def<'db>| match d { Def::Closure(o) | Def::Future(o, _) => changed.contains(o) || gone.contains(o), Def::Fn(f) => resigned.contains(f) || gone.contains(&InferBodyId::from(*f)), Def::Item(o) => gone.contains(o), Def::Type(_) => false };
         let known: Vec<_> = self.cx.futures.borrow().iter().map(|(t, f)| (*t, f.clone())).collect();
         loop {
-            let hit = |d: Def<'db>| base(&d) || matches!(d, Def::Future(_, t) if dead.contains(&t));
+            let hit = |x: Def<'db>| d.replaced(&x) || matches!(x, Def::Future(_, t) if dead.contains(&t));
             let more: Vec<_> = known.iter().filter(|(t, f)| !dead.contains(t) && (self.mentions(*t, &hit) || f.iter().any(|f| self.mentions(*f, &hit)))).map(|p| p.0).collect();
             if more.is_empty() { break; }
             dead.extend(more);
         }
-        self.cx.futures.borrow_mut().retain(|t, _| !r.wide && !dead.contains(t));
+        self.cx.futures.borrow_mut().retain(|t, _| !wide && !dead.contains(t));
         if !dead.is_empty() {
             // rust-analyzer sometimes replaced `impl Future` by the future itself, whose number changed.
-            let hit = |d: Def<'db>| base(&d);
+            let hit = |x: Def<'db>| d.replaced(&x);
             let stale = |b: &Body<'db>| b.locals.iter().any(|t| self.mentions(*t, &hit)) || b.blocks.iter().any(|b| matches!(&b.term, Term::Call { func: Callee::Fn(_, a), .. } if self.mentions(*a, &hit)));
             let mine = |o: InferBodyId<'db>| self.is_local(owner_crate(self, o));
             self.bodies.borrow_mut().retain(|k, b| !(mine(self.owner(k)) && b.as_ref().as_ref().is_ok_and(stale)));
-            self.cx.coroutines.borrow_mut().retain(|k, c| !(mine(body_of(&k.0)) && c.as_ref().is_ok_and(|c| stale(&c.poll) || stale(&c.drop) || c.fields.iter().any(|t| self.mentions(*t, &hit)))));
+            self.cx.coroutines.borrow_mut().retain(|k, c| !(mine(self.body_of(&k.0)) && c.as_ref().is_ok_and(|c| stale(&c.poll) || stale(&c.drop) || c.fields.iter().any(|t| self.mentions(*t, &hit)))));
         }
         // The remaining futures must stay known: the next reload will start from them.
-        if r.wide { for (t, _) in known.iter().filter(|k| !dead.contains(&k.0)) { let _ = self.cx.future(*t); } }
-        let polls: HashSet<_> = dead.iter().filter_map(|t| crate::coroutine::of(*t)).collect();
-        let polled = |i: &Inst<'db>| matches!(*i, Inst::Poll(c, m, a) if polls.contains(&(c, m, a)));
-        for o in &changed {
+        if wide { for (t, _) in known.iter().filter(|k| !dead.contains(&k.0)) { let _ = self.cx.future(*t); } }
+        d.dead = dead;
+    }
+    /// Tells the user what changes, and finds out whether the change goes beyond the bodies.
+    fn note(&self, d: &Diff<'db>, r: &mut Report) {
+        for o in &d.changed {
             match *o {
                 InferBodyId::DefWithBodyId(DefWithBodyId::FunctionId(f)) => {
                     let s = FunctionSignature::of(self.cx.db, f);
@@ -510,86 +576,78 @@ impl<'db> Machine<'db> {
                 _ => r.wide = true,
             }
         }
-        if r.wide { self.epoch.set(self.epoch.get() + 1); }
-        // A type that depends on a constant or an `impl` may have moved without its definition changing.
-        if r.wide {
-            let lost = |d: Def<'db>| match d { Def::Fn(f) => gone.contains(&InferBodyId::from(f)), Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => gone.contains(&o), Def::Type(_) => false };
-            self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
-            let local = |d: Def<'db>| self.in_workspace(d);
-            let old: Vec<_> = self.cx.layouts.borrow().iter().filter(|(t, _)| self.mentions(**t, &local)).map(|(t, l)| (*t, *l)).collect();
-            for (t, _) in &old { self.cx.layouts.borrow_mut().remove(t); }
-            for (t, l) in old {
-                if self.mentions(t, &|d| matches!(d, Def::Closure(o) | Def::Future(o, _) if changed.contains(&o)) || matches!(d, Def::Future(_, t) if dead.contains(&t))) { continue; }
-                if self.cx.layout(t).is_ok_and(|n| n != l) { r.restart = Some(format!("the layout of {t:?} changed")); return r; }
-            }
+    }
+    /// A type that depends on a constant or an `impl` may have moved without its definition changing. False: the program must be
+    /// restarted.
+    fn same_layouts(&self, diff: &Diff<'db>, r: &mut Report) -> bool {
+        let lost = |d: Def<'db>| match d { Def::Fn(f) => diff.gone.contains(&InferBodyId::from(f)), Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => diff.gone.contains(&o), Def::Type(_) => false };
+        self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
+        let local = |d: Def<'db>| self.in_workspace(d);
+        let old: Vec<_> = self.cx.layouts.borrow().iter().filter(|(t, _)| self.mentions(**t, &local)).map(|(t, l)| (*t, *l)).collect();
+        for (t, _) in &old { self.cx.layouts.borrow_mut().remove(t); }
+        for (t, l) in old {
+            if self.mentions(t, &|d| matches!(d, Def::Closure(o) | Def::Future(o, _) if diff.changed.contains(&o)) || matches!(d, Def::Future(_, t) if diff.dead.contains(&t))) { continue; }
+            if self.cx.layout(t).is_ok_and(|n| n != l) { r.restart = Some(format!("the layout of {t:?} changed")); return false; }
         }
+        true
+    }
+    /// Withdraws the code that is no longer right. Returns the functions to translate again.
+    fn replace_code(&self, diff: &Diff<'db>, r: &mut Report) -> Vec<&'db Entry<'db>> {
+        let polls: HashSet<_> = diff.dead.iter().filter_map(|t| crate::coroutine::of(*t)).collect();
+        let polled = |i: &Inst<'db>| matches!(*i, Inst::Poll(c, m, a) if polls.contains(&(c, m, a)));
         // The existing closure values keep the old code: the new one takes new slots.
-        let retire = |d: Def<'db>| base(&d) || matches!(d, Def::Future(_, t) if dead.contains(&t));
-        let ended = |d: Def<'db>| matches!(d, Def::Future(o, t) if dead.contains(&t) || changed.contains(&o) || gone.contains(&o));
+        let retire = |d: Def<'db>| diff.replaced(&d) || matches!(d, Def::Future(_, t) if diff.dead.contains(&t));
+        let ended = |d: Def<'db>| matches!(d, Def::Future(o, t) if diff.dead.contains(&t) || diff.changed.contains(&o) || diff.gone.contains(&o));
         let workspace = |d: Def<'db>| self.in_workspace(d);
         let (mut again, mut renewed) = (vec![], vec![]);
-        {
-            let mut entries = self.entries.borrow_mut();
-            let mut out = vec![];
-            for (i, e) in entries.iter() {
-                // The existing futures have a place for the old result of this function: it stays theirs.
-                let gives = !dead.is_empty() && match (e.gives.get(), i) {
-                    (Some(t), _) => self.mentions(t, &ended),
-                    (None, Inst::Fn(f, a)) if e.code.get().is_none() && self.returns_opaque(*f) => {
-                        self.mentions(self.output(*f, *a), &ended)
-                    }
-                    _ => false,
-                };
-                if gives || polled(i) || self.inst_mentions(i, &retire) { out.push(*i); continue; }
-                let hit = matches!(i, Inst::Fn(f, _) if changed.contains(&InferBodyId::from(*f)));
-                if hit || r.wide && self.inst_mentions(i, &workspace) {
-                    if let Some(c) = e.code.replace(None) { c.stale.set(true); if hit { again.push(*e); } }
-                } else if r.wide && let Some(c) = e.code.get() {
-                    c.forget_targets();
-                    // The machine code contains its virtual targets: the next calls will have a new one.
-                    if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) { e.code.set(None); c.stale.set(true); }
+        let mut entries = self.entries.borrow_mut();
+        let mut out = vec![];
+        for (i, e) in entries.iter() {
+            // The existing futures have a place for the old result of this function: it stays theirs.
+            let gives = !diff.dead.is_empty() && match (e.gives.get(), i) {
+                (Some(t), _) => self.mentions(t, &ended),
+                (None, Inst::Fn(f, a)) if e.code.get().is_none() && self.returns_opaque(*f) => {
+                    self.mentions(self.output(*f, *a), &ended)
                 }
+                _ => false,
+            };
+            if gives || polled(i) || self.inst_mentions(i, &retire) { out.push(*i); continue; }
+            let hit = matches!(i, Inst::Fn(f, _) if diff.changed.contains(&InferBodyId::from(*f)));
+            if hit || r.wide && self.inst_mentions(i, &workspace) {
+                if let Some(c) = e.code.replace(None) { c.stale.set(true); if hit { again.push(*e); } }
+            } else if r.wide && let Some(c) = e.code.get() {
+                c.forget_targets();
+                // The machine code contains its virtual targets: the next calls will have a new one.
+                if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) { e.code.set(None); c.stale.set(true); }
             }
-            let mut old = HashMap::new();
-            for i in out {
-                let Some(e) = entries.remove(&i) else { continue };
-                old.insert(i, e);
-                if let Inst::Poll(c, ..) = i && e.code.get().is_some() && changed.contains(&body_of(&c)) { r.warnings.push(format!("futures already created keep the old code of {}", self.owner_name(body_of(&c)))); }
-                if matches!(i, Inst::Fn(f, _) if changed.contains(&InferBodyId::from(f)) && !resigned.contains(&f)) { renewed.push(i); }
-                match e.code.get() {
-                    Some(c) => c.stale.set(true),
-                    // Never translated, and its source no longer exists: the old code can still call it.
-                    None if matches!(i, Inst::Fn(f, _) if gone.contains(&InferBodyId::from(f))) => e.code.set(Some(Box::leak(Box::new(Code::trap("{removed function}".into(), "removed function".into()))))),
-                    // Translated now, it would believe that the future has its new layout.
-                    None if !dead.is_empty() && (e.gives.get().is_some() || polled(&i) || self.inst_mentions(&i, &ended) || matches!(i, Inst::Fn(f, _) if self.returns_opaque(f))) => e.code.set(Some(self.outdated(e))),
-                    None => {}
-                }
-            }
-            // An old `dyn` keeps its old methods.
-            let old = std::rc::Rc::new(old);
-            for (t, v) in self.vtables.borrow().iter() { if self.mentions(*t, &retire) { unsafe { (**v).old.set(Some(Box::leak(Box::new(old.clone())))); } } }
         }
+        let mut old = HashMap::new();
+        for i in out {
+            let Some(e) = entries.remove(&i) else { continue };
+            old.insert(i, e);
+            if let Inst::Poll(c, ..) = i && e.code.get().is_some() && diff.changed.contains(&self.body_of(&c)) { r.warnings.push(format!("futures already created keep the old code of {}", self.owner_name(self.body_of(&c)))); }
+            if matches!(i, Inst::Fn(f, _) if diff.changed.contains(&InferBodyId::from(f)) && !diff.resigned.contains(&f)) { renewed.push(i); }
+            match e.code.get() {
+                Some(c) => c.stale.set(true),
+                // Never translated, and its source no longer exists: the old code can still call it.
+                None if matches!(i, Inst::Fn(f, _) if diff.gone.contains(&InferBodyId::from(f))) => e.code.set(Some(Box::leak(Box::new(Code::trap("{removed function}".into(), "removed function".into()))))),
+                // Translated now, it would believe that the future has its new layout.
+                None if !diff.dead.is_empty() && (e.gives.get().is_some() || polled(&i) || self.inst_mentions(&i, &ended) || matches!(i, Inst::Fn(f, _) if self.returns_opaque(f))) => e.code.set(Some(self.outdated(e))),
+                None => {}
+            }
+        }
+        // An old `dyn` keeps its old methods.
+        let old = std::rc::Rc::new(old);
+        for (t, v) in self.vtables.borrow().iter() { if self.mentions(*t, &retire) { unsafe { (**v).old.set(Some(Box::leak(Box::new(old.clone())))); } } }
+        drop(entries);
         again.extend(renewed.into_iter().map(|i| self.entry(i)));
         self.constants.borrow_mut().retain(|i, _| !(self.inst_mentions(i, &retire) || r.wide && !matches!(i, Inst::Static(_)) && self.inst_mentions(i, &workspace)));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
         self.virtuals.borrow_mut().retain(&mut |t| !self.mentions(t, &retire), &mut |f, a| !retire(Def::Fn(f)) && !self.mentions(a, &retire));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
-        let moved: HashSet<_> = touched.union(&gone).copied().collect();
-        self.move_locations(&moved, &changed.union(&gone).copied().collect());
-        r.times[1] = start.elapsed();
-
-        // Translating right away shows the errors without waiting for the next call.
-        let start = Instant::now();
-        for e in again {
-            match self.code(e) { Ok(_) => {} Err(m) => r.broken.push((self.name(&e.inst), m)) }
-        }
-        r.broken.sort();
-        r.broken.dedup();
-        r.warnings.sort();
-        r.warnings.dedup();
-        r.changed.sort();
-        r.times[2] = start.elapsed();
-        r
+        let moved: HashSet<_> = diff.touched.union(&diff.gone).copied().collect();
+        self.move_locations(&moved, &diff.changed.union(&diff.gone).copied().collect());
+        again
     }
     /// Switches to another project loaded in the same database. Only what depends solely on the crates of `kept`, which both
     /// projects see the same way, remains. No program must be running.
