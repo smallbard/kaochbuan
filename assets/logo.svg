@@ -1,9 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-28 10 288 184" role="img" aria-label="kaochbuan : goéland en vol rapide" fill="none" stroke-width="5.5" stroke-linecap="round">
-  <style>.w{stroke:#8599A8}.f{stroke:#657988}.j{stroke:#F2B21B}.r{stroke:#D9372A}.b{stroke:#BCC8D1}.t{stroke:#1E2A34}@media (prefers-color-scheme:dark){.b{stroke:#FFF}.t{stroke:#4A5A68}}</style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 14 300 260" role="img" aria-label="kaochbuan : goéland en vol rapide, qui traîne un crabe dans ses pattes" fill="none" stroke-width="5.5" stroke-linecap="round">
+  <style>.w{stroke:#8599A8}.f{stroke:#657988}.j{stroke:#F2B21B}.r{stroke:#D9372A}.b{stroke:#BCC8D1}.c{stroke:#F74C00}.t{stroke:#1E2A34}@media (prefers-color-scheme:dark){.b{stroke:#FFF}.t{stroke:#4A5A68}}</style>
   <path class="t" d="M69.6 36H79.8M78.5 45H96.8M-5.7 54H2.8M12.5 63H48.6"/>
   <path class="f" d="M86.6 54H111.4M93.8 63H123.8M100.3 72H134.4M116.5 81H143.5M135.0 90H151.2M150.6 99H157.9"/>
   <path class="w" d="M29.1 72H36.1M51.6 72H78.3M44.3 81H101.0M58.2 90H65.2M80.7 90H119.5M71.0 99H135.1M82.7 108H89.7M105.2 108H148.5M93.6 117H160.0M100.2 126H107.2M122.7 126H155.5M105.8 135H145.6M110.8 144H124.4"/>
   <path class="b" d="M183.7 99H191.3M166.8 108H206.0M175.5 117H182.2M197.8 117H210.5M171.0 126H210.2M161.1 135H208.5M139.9 144H205.6M45.4 153H51.4M66.9 153H196.1M68.2 162H181.8M60.4 171H76.4M91.9 171H158.3M48.8 180H98.5"/>
   <path class="j" d="M220.2 126H237.5M218.5 135H225.5"/>
   <path class="r" d="M234.5 135H236.0"/>
+  <path class="j" d="M88 189H98M72.2 198.5H81.2"/>
+  <path class="c" stroke-width="3.1" d="M53.5 198H57.9M46.6 202.5H47.2M53.5 202.5H59.2M45.8 211.5H56.3M9 220.5H9.3M46.9 220.5H50.6M-0.8 225H2.1M7.8 225H11.1M27.7 225H49.2M-20.4 229.5H-12.4M-2.4 229.5H3.2M6.7 229.5H10.8M21.7 229.5H33.4M41.3 229.5H48M-2.3 234H10M17.6 234H33.4M41.3 234H57M0.3 238.5H19.8M27.7 238.5H47.4M-13 243H0M10 243H19.8M27.7 243H52.8M13.6 247.5H42.5M-6.7 252H-0.7M11.3 252H26.4M42.2 252H43.8M7.8 256.5H10.2M15.6 256.5H17.8M23 256.5H24.6M13.6 261H15.2M22 261H22.9M12.3 265.5H12.7"/>
+  <path class="j" stroke-width="4" d="M44.5 207H62.5M47.5 216H53.0"/>
 </svg>

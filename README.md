@@ -1,4 +1,4 @@
-<img src="assets/logo.svg" alt="Logo de kaochbuan : un goéland en vol rapide" width="160">
+<img src="assets/logo.svg" alt="Logo de kaochbuan : un goéland en vol rapide, qui traîne un crabe dans ses pattes" width="160">
 
 # kaochbuan
 
