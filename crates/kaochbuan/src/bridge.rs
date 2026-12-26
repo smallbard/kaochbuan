@@ -485,7 +485,7 @@ impl<'db> Machine<'db> {
     fn text_payload(&self, s: &str, owned: bool) -> Res<[usize; 2]> {
         let cx = &self.cx;
         Ok(if owned {
-            let Some(ModuleDefId::AdtId(a)) = crate::find::type_of(cx.db, base_db::LangCrateOrigin::Alloc, &["string", "String"]) else { bail!("String not found") };
+            let Some(a) = crate::find::string(cx.db) else { bail!("String not found") };
             [Box::into_raw(Box::new(s.to_owned())) as usize, self.vtable(Ty::new_adt(cx.it(), a, GenericArgs::empty()))? as usize]
         } else {
             let s: &'static str = Box::leak(s.to_owned().into_boxed_str());

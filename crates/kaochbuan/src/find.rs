@@ -25,6 +25,8 @@ pub fn function(db: &dyn HirDatabase, krate: LangCrateOrigin, path: &[&str]) -> 
     match item(db, krate, path)?.0? { ModuleDefId::FunctionId(f) => Some(f), _ => None }
 }
 pub fn type_of(db: &dyn HirDatabase, krate: LangCrateOrigin, path: &[&str]) -> Option<ModuleDefId> { item(db, krate, path)?.1 }
+/// `String` of the program.
+pub fn string(db: &dyn HirDatabase) -> Option<AdtId> { match type_of(db, LangCrateOrigin::Alloc, &["string", "String"])? { ModuleDefId::AdtId(a) => Some(a), _ => None } }
 pub fn trait_method(db: &dyn HirDatabase, krate: LangCrateOrigin, path: &[&str], method: &str) -> Option<FunctionId> {
     let ModuleDefId::TraitId(t) = item(db, krate, path)?.1? else { return None };
     t.trait_items(db).method_by_name(&name(method))

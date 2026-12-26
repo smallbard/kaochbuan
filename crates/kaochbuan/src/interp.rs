@@ -874,12 +874,15 @@ pub unsafe fn set_tag(p: *mut u8, t: &Tag, v: u32) {
 }
 /// Text of an uncaught panic, if its payload is a string.
 fn payload_text(m: &Machine<'_>, p: [usize; 2]) -> String {
-    let t = m.locked(|| format!("{:?}", unsafe { (*(p[1] as *const VTable<'_>)).ty }));
-    unsafe {
-        if t.starts_with('&') && t.ends_with("str") { return (*(p[0] as *const &str)).to_owned(); }
-        if t.contains("String") { return (*(p[0] as *const String)).clone(); }
+    use hir_ty::next_solver::TyKind;
+    use rustc_type_ir::inherent::IntoKind;
+    let ty = unsafe { (*(p[1] as *const VTable<'_>)).ty };
+    match ty.kind() {
+        TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Str) => unsafe { (*(p[0] as *const &str)).to_owned() },
+        // Same version of the library in the machine and in the program, hence the same layout: `text_payload` also relies on it.
+        TyKind::Adt(a, _) if m.locked(|| crate::find::string(m.cx.db)) == Some(a.def_id()) => unsafe { (*(p[0] as *const String)).clone() },
+        _ => format!("payload of type {}", m.locked(|| format!("{ty:?}"))),
     }
-    format!("payload of type {t}")
 }
 
 /// Machine as seen from native functions, which cannot carry its lifetime.

@@ -109,6 +109,10 @@ fn c_code_of_the_project() {
         assert_eq!(String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&native.stdout), "run {turn}: {}", String::from_utf8_lossy(&r.stderr));
         assert_eq!(std::fs::read_dir(dir.join("cache/c")).unwrap().count(), 2);
     }
+    // Uncaught payload whose type only contains a `String`.
+    std::fs::write(dir.join("src/main.rs"), "extern \"C\" fn f(_: *mut std::ffi::c_void, _: std::ffi::c_long) -> std::ffi::c_long { std::panic::panic_any(vec![Some(String::from(\"in\"))]) }\nunsafe extern \"C\" { fn apply_all(f: extern \"C\" fn(*mut std::ffi::c_void, std::ffi::c_long) -> std::ffi::c_long, d: *mut std::ffi::c_void, n: std::ffi::c_long) -> std::ffi::c_long; }\nfn main() { unsafe { apply_all(f, std::ptr::null_mut(), 1); } }").unwrap();
+    let r = vm(&dir).output().unwrap();
+    assert!(r.status.code() == Some(1) && String::from_utf8_lossy(&r.stderr).contains("payload of type"), "{} {}", r.status, String::from_utf8_lossy(&r.stderr));
     // Missing library: the reason is given.
     std::fs::write(dir.join("src/main.rs"), "#[link(name = \"nowhere\")] unsafe extern \"C\" { fn nothing(); }\nfn main() { unsafe { nothing() } }").unwrap();
     let r = vm(&dir).output().unwrap();
