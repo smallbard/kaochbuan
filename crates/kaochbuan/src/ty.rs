@@ -31,6 +31,8 @@ pub struct Cx<'db> {
     pub coroutines: RefCell<HashMap<(InternedCoroutineId<'db>, bool), Res<Rc<Coroutine<'db>>>>>,
     /// Concrete types of the fields of each future.
     pub futures: RefCell<HashMap<Ty<'db>, Rc<[Ty<'db>]>>>,
+    /// See `depend`.
+    pub rec: crate::depend::Recorder<'db>,
 }
 
 struct Subst<'a, 'db> { cx: &'a Cx<'db>, args: Option<GenericArgs<'db>> }
@@ -44,6 +46,7 @@ impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
                 let ty = ty.super_fold_with(self);
                 // Under a `for<'a>`, the type depends on a bound variable: it will be normalized once instantiated.
                 if ty.has_escaping_bound_vars() { return ty; }
+                if self.cx.rec.on.get() { self.cx.note_alias(ty); }
                 if let Some((f, t)) = self.cx.trait_opaque(ty) {
                     // No implementation to look at yet: the type stays hidden, it will be resolved at run time.
                     if !matches!(self.cx.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return ty; }
@@ -78,7 +81,7 @@ impl<'db> Cx<'db> {
     pub fn new(db: &'db dyn HirDatabase, env: ParamEnvAndCrate<'db>, body: bool) -> Self {
         let mode = if body { TypingMode::non_body_analysis() } else { TypingMode::PostAnalysis };
         let infcx = DbInterner::new_with(db, env.krate).infer_ctxt().build(mode);
-        Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default(), coroutines: Default::default(), futures: Default::default() }
+        Cx { db, infcx, env, mode, layouts: Default::default(), glue: Default::default(), coroutines: Default::default(), futures: Default::default(), rec: Default::default() }
     }
     /// To be called after a modification of the sources: forgets what may have been derived from the old ones.
     pub fn refresh(&self) { self.glue.borrow_mut().clear(); self.renew(); }
@@ -92,6 +95,16 @@ impl<'db> Cx<'db> {
     pub fn subst<T: TypeFoldable<DbInterner<'db>>>(&self, v: T, args: GenericArgs<'db>) -> T { v.fold_with(&mut Subst { cx: self, args: Some(args) }) }
     pub fn norm<T: TypeFoldable<DbInterner<'db>>>(&self, v: T) -> T { v.fold_with(&mut Subst { cx: self, args: None }) }
 
+    /// This type depends on the implementations of a trait, or on the body of a function.
+    fn note_alias(&self, ty: Ty<'db>) {
+        use hir_def::{ItemContainerId, Lookup};
+        let TyKind::Alias(a) = ty.kind() else { return };
+        match a.kind {
+            rustc_type_ir::AliasTyKind::Projection { def_id } => if let ItemContainerId::TraitId(t) = def_id.0.lookup(self.db).container { self.rec.push(|| crate::depend::Raw::Trait(t)); },
+            rustc_type_ir::AliasTyKind::Opaque { def_id } => if let hir_ty::ImplTraitId::ReturnTypeImplTrait(f, _) = def_id.0.loc(self.db) { self.rec.push(|| crate::depend::Raw::Hidden(f)); },
+            _ => {}
+        }
+    }
     pub fn is_copy(&self, t: Ty<'db>) -> bool {
         match t.kind() {
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) | TyKind::RawPtr(..)

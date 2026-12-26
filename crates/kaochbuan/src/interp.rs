@@ -38,7 +38,7 @@ pub struct Machine<'db> {
     pub bodies: Table<HashMap<Key<'db>, Rc<Res<Body<'db>>>>>,
     pub constants: Table<HashMap<Inst<'db>, *mut u8>>,
     pub vtables: Table<HashMap<Ty<'db>, *const VTable<'db>>>,
-    bytes: Table<HashMap<Box<[u8]>, *const u8>>,
+    pub(crate) bytes: Table<HashMap<Box<[u8]>, *const u8>>,
     /// `TypeId` of each type, without its lifetimes: an address that nothing else has. Kept across reloads, because the
     /// program holds some of them.
     pub type_ids: Table<HashMap<Ty<'db>, usize>>,
@@ -95,6 +95,9 @@ pub struct Machine<'db> {
     /// Locations given to `#[track_caller]` calls, filled in at the first read.
     pub locations: Table<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
     pub tracked: Table<HashMap<FunctionId, bool>>,
+    pub(crate) deps: Table<crate::depend::Deps<'db>>,
+    /// Bodies kept from another version of the project: rust-analyzer has not looked at them again yet.
+    pub(crate) unseen: Cell<bool>,
     /// Functions translated at their first call.
     pub translated: std::sync::atomic::AtomicUsize,
     /// See `memory`.
@@ -109,7 +112,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), type_ids: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), noting: Default::default(), virtuals: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), type_ids: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), noting: Default::default(), virtuals: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None, deps: Default::default(), unseen: Cell::new(false) })
     }
     /// Optimizes from the second call or loop turn on: used to test the optimizer.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
@@ -175,7 +178,8 @@ impl<'db> Machine<'db> {
     /// IL of a function, for inspection.
     pub fn dump(&self, f: FunctionId) -> String { match &*self.body(Key::Item(DefWithBodyId::FunctionId(f).into())) { Ok(b) => format!("{b:?}"), Err(e) => e.clone() } }
 
-    pub fn entry(&self, i: Inst<'db>) -> &'db Entry<'db> {
+    pub fn entry(&self, i: Inst<'db>) -> &'db Entry<'db> { self.cx.rec.push(|| crate::depend::Raw::Inst(i)); self.slot(i) }
+    pub(crate) fn slot(&self, i: Inst<'db>) -> &'db Entry<'db> {
         self.entries.borrow_mut().entry(i).or_insert_with(|| Box::leak(Box::new(Entry::new(i))))
     }
     pub fn body(&self, k: Key<'db>) -> Rc<Res<Body<'db>>> {
@@ -191,6 +195,11 @@ impl<'db> Machine<'db> {
         self.locked(|| e.code.get().map_or_else(|| self.translate(e), Ok))
     }
     fn translate(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
+        let (r, raw) = self.cx.rec.during(|| self.translate_alone(e));
+        if r.is_ok() { self.note(e, raw); }
+        r
+    }
+    fn translate_alone(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let (name, lacking) = (self.name(&e.inst), self.lacking.get());
         let ctx = |m: String| format!("{m} [in {name}]");
         let c = match shims::body(&self.cx, &e.inst).map_err(ctx)? {
@@ -357,6 +366,8 @@ impl<'db> Machine<'db> {
             }
         }
     }
+    /// Forgets the locations already read: they will be computed again in the new sources. No program must be running.
+    pub(crate) fn unlocate(&self) { for p in self.locations.borrow().values() { unsafe { (*(*p as *mut Location<'db>)).file = std::ptr::null(); } } }
     /// Recomputes in place the locations already read of the moved bodies, and freezes those of the replaced bodies.
     pub fn move_locations(&self, moved: &std::collections::HashSet<InferBodyId<'db>>, changed: &std::collections::HashSet<InferBodyId<'db>>) {
         self.locations.borrow_mut().retain(|(o, _), p| unsafe {
@@ -383,6 +394,7 @@ impl<'db> Machine<'db> {
     }
     /// Evaluates a constant only once; its address no longer changes.
     pub fn constant(&self, i: Inst<'db>) -> Res<*mut u8> {
+        self.cx.rec.push(|| crate::depend::Raw::Value(i));
         self.locked(|| { let known = self.constants.borrow().get(&i).copied(); known.map_or_else(|| self.evaluate(i), Ok) })
     }
     fn evaluate(&self, i: Inst<'db>) -> Res<*mut u8> {
@@ -420,6 +432,7 @@ impl<'db> Machine<'db> {
         Ok(p)
     }
     pub fn vtable(&self, t: Ty<'db>) -> Res<*const VTable<'db>> {
+        self.cx.rec.push(|| crate::depend::Raw::Ty(t));
         if let Some(v) = self.vtables.borrow().get(&t) { return Ok(*v); }
         let l = self.cx.layout(t)?;
         let drop = if self.cx.needs_drop(t) { let p = self.cx.mk_ptr(t); self.pointer(self.entry(Inst::Drop(t)), || crate::ffi::Sig::new(&self.cx, &[p], self.cx.unit(), true)) } else { 0 };
@@ -464,7 +477,11 @@ impl<'db> Machine<'db> {
         if i.weak { return Ok(Box::leak(Box::new(p.unwrap_or(0))) as *mut usize as *mut u8); }
         p.map(|p| p as *mut u8).ok_or_else(|| format!("symbol {} not found", i.symbol))
     }
-    pub fn type_id(&self, t: Ty<'db>) -> usize { *self.type_ids.borrow_mut().entry(self.cx.identity(t)).or_insert_with(|| Box::leak(Box::new(0u64)) as *const u64 as usize) }
+    pub fn type_id(&self, t: Ty<'db>) -> usize {
+        let t = self.cx.identity(t);
+        self.cx.rec.push(|| crate::depend::Raw::Ty(t));
+        *self.type_ids.borrow_mut().entry(t).or_insert_with(|| Box::leak(Box::new(0u64)) as *const u64 as usize)
+    }
     pub fn leak(&self, b: &[u8]) -> *const u8 { *self.bytes.borrow_mut().entry(b.into()).or_insert_with(|| Box::leak::<'static>(b.to_vec().into_boxed_slice()).as_ptr()) }
 
     fn push(&self, t: &Thread, code: &'db Code<'db>) -> Result<*mut u8, Fault> {
