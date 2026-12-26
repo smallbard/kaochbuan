@@ -94,8 +94,9 @@ progress finish on the old code; the next ones use the new code.
 | Function body | Replaced |
 | Signature | Replaced together with all its callers |
 | Function added, renamed or deleted, new file | Taken into account |
-| Function that no longer compiles | Panics with the error if it is called; the rest keeps running |
-| Syntax error | The previous version keeps running, and the error is displayed |
+| Syntax error, such as a missing brace | Nothing is applied: the previous version keeps running, and the error is displayed |
+| Function that kaochbuan cannot translate, such as one with a type error | Replaced, but panics with the error if it is called; the rest keeps running |
+| Error that only rustc sees, such as a borrow error | The new code runs, and `cargo check` reports the error |
 | Closure or future that already exists | Keeps the old code |
 | Initial value of a `static` | Ignored until restart, with a warning |
 | Fields or variants of a type | The program restarts |
