@@ -16,6 +16,7 @@ be redone at each version change; `grep -rn "kaochbuan:" vendor` shows the fixes
 | `hir-ty` | A const generic parameter passed as an argument (`_mm_slli_si128(a, 2)`) had no value |
 | `hir-ty` | The hidden type of an alias `type T = impl …` defined by `#[define_opaque(T)]` remained unknown: `Backtrace`, `env::split_paths` |
 | `hir-ty` | A `derive` inside an unnamed block (`const _: () = { #[derive(PartialEq)] struct … }`) produced two implementations, hence an ambiguity |
+| `hir-ty` | The cache of the trait solver was shared by all crates, although each one sees other impls: `1i16 == value`, where a crate implements `PartialEq<Value> for i16`, could be taken for a comparison of two `i16` |
 | `hir-ty` | Trait proofs stopped at depth 50, against 128 for rustc: the `Send` proof of a large future failed |
 | `hir-ty` | `PatAdjust`, which `InferenceResult::pat_adjustment` gives, was not exported |
 | `hir-expand` | `include!` only read `.rs` files (ICU4X includes `*.rs.data` files) |
