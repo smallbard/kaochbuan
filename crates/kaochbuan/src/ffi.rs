@@ -134,6 +134,7 @@ fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>;
     };
     let dl = cx.db.target_data_layout_or_default(cx.env.krate);
     match &l.backend_repr {
+        BackendRepr::Scalar(s) if l.size.bytes() > 8 => match s.primitive() { Primitive::Int(..) => { put(0, Class::Int); put(8, Class::Int); } p => bail!("{p:?} in a C signature") },
         BackendRepr::Scalar(s) => put(0, scalar(s)),
         BackendRepr::ScalarPair(a, b) => { let b_offset = a.size(dl).align_to(b.align(dl).abi); put(0, scalar(a)); put(b_offset.bytes_usize(), scalar(b)); }
         _ => match t.kind() {
@@ -169,8 +170,10 @@ fn pieces<'db>(cx: &Cx<'db>, t: Ty<'db>, rust: bool, ret: bool) -> Res<Option<Ve
     if n > 16 { return Ok(None); }
     let mut w = [None; 2];
     classify(cx, t, 0, &mut w)?;
-    Ok(Some(w.iter().enumerate().filter(|(i, _)| (*i as u32) * 8 < n).map(|(i, c)| (i as u32 * 8, (n - i as u32 * 8).min(8), c.unwrap_or(Class::Sse))).collect()))
+    w.iter().zip([0, 8]).filter(|(_, off)| *off < n).map(|(c, off)| Ok((off, (n - off).min(8), c.ok_or_else(|| format!("passing {t:?} to C: nothing but padding at offset {off}"))?))).collect::<Res<Vec<_>>>().map(Some)
 }
+
+fn on_stack(words: &mut u32, arg: u32, off: u32, size: u32, class: Class, by_ref: bool) -> Piece { let at = At::Stack(*words); *words += size.div_ceil(8); Piece { arg, off, size, class, at, by_ref } }
 
 impl Sig {
     pub fn new<'db>(cx: &Cx<'db>, args: &[Ty<'db>], ret: Ty<'db>, rust: bool) -> Res<Sig> {
@@ -187,20 +190,21 @@ impl Sig {
             let arg = a as u32;
             let size = cx.size(*t)?;
             s.sizes.push(size);
-            let mut stack = |off, size: u32, class, by_ref| { let at = At::Stack(words); words += size.div_ceil(8); Piece { arg, off, size, class, at, by_ref } };
             match pieces(cx, *t, rust, false)? {
-                None if rust => if int < 6 { int += 1; s.pieces.push(Piece { arg, off: 0, size: 8, class: Class::Int, at: At::Int(int - 1), by_ref: true }) } else { let p = stack(0, 8, Class::Int, true); s.pieces.push(p) },
+                None if rust => if int < 6 { int += 1; s.pieces.push(Piece { arg, off: 0, size: 8, class: Class::Int, at: At::Int(int - 1), by_ref: true }) } else { let p = on_stack(&mut words, arg, 0, 8, Class::Int, true); s.pieces.push(p) },
                 None => {
                     if cx.layout(*t)?.align.bytes() > 8 { bail!("argument {t:?} aligned on the stack"); }
-                    let p = stack(0, size as u32, Class::Int, false); s.pieces.push(p);
+                    let p = on_stack(&mut words, arg, 0, size as u32, Class::Int, false); s.pieces.push(p);
                 }
                 Some(p) => {
                     let (ni, nf) = (p.iter().filter(|p| p.2 != Class::Sse).count() as u8, p.iter().filter(|p| p.2 == Class::Sse).count() as u8);
                     // In C, an aggregate goes entirely in registers or entirely on the stack.
                     let fits = int + ni <= 6 && sse + nf <= 8;
+                    // On the stack, an `i128` starts at a multiple of 16.
+                    if !fits && !rust && cx.layout(*t)?.align.bytes() > 8 { words = words.next_multiple_of(2); }
                     for (off, size, class) in p {
                         let reg = if class == Class::Sse { if (fits || rust) && sse < 8 { sse += 1; Some(At::Sse(sse - 1)) } else { None } } else if (fits || rust) && int < 6 { int += 1; Some(At::Int(int - 1)) } else { None };
-                        let p = match reg { Some(at) => Piece { arg, off, size, class, at, by_ref: false }, None => stack(off, size, class, false) };
+                        let p = match reg { Some(at) => Piece { arg, off, size, class, at, by_ref: false }, None => on_stack(&mut words, arg, off, size, class, false) };
                         s.pieces.push(p);
                     }
                 }

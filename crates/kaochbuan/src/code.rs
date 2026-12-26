@@ -660,7 +660,12 @@ impl<'db> Gen<'_, 'db> {
                     To::Native(f, ga) => {
                         let sig = FunctionSignature::of(self.cx.db, f);
                         let n = sig.name.as_str().to_owned();
+                        // A C function is known by its symbol, and may have the name of an intrinsic: `offset`, `copy`…
+                        let extern_block = matches!(f.lookup(self.cx.db).container, ItemContainerId::ExternBlockId(_));
+                        let n = if extern_block { crate::find::symbol(self.cx.db, f, &n) } else { n };
+                        let ours = !extern_block || intrinsics::intercepted(&n);
                         match n.as_str() {
+                            _ if !ours => {}
                             "caller_location" => {
                                 let m = crate::interp::Handle::new(self.m);
                                 let f: NativeFn = std::rc::Rc::new(move |a, d| m.get().fill_location(a[0], d));
@@ -676,13 +681,13 @@ impl<'db> Gen<'_, 'db> {
                             }
                             _ => {}
                         }
-                        if let Some(ops) = intrinsics::simple(self.m, &n, ga, &args, &tys, &d, dt)? { self.ops.extend(ops); self.ops.push(Op::Jump(next)); return Ok(()); }
-                        match intrinsics::native(self.m, &n, ga, &tys, dt)? {
+                        if ours && let Some(ops) = intrinsics::simple(self.m, &n, ga, &args, &tys, &d, dt)? { self.ops.extend(ops); self.ops.push(Op::Jump(next)); return Ok(()); }
+                        match if ours { intrinsics::native(self.m, &n, ga, &tys, dt)? } else { None } {
                             Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(self.cx, &n, ga)? }); Op::Jump(next) }
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
                             // Processor instruction: only its `link_name` identifies it.
-                            None if let name = crate::find::symbol(self.cx.db, f, &n) && name.starts_with("llvm.") => {
-                                let Some(f) = crate::simd::sse(&name) else { bail!("unsupported instruction {name}") };
+                            None if n.starts_with("llvm.") => {
+                                let Some(f) = crate::simd::sse(&n) else { bail!("unsupported instruction {n}") };
                                 self.ops.push(Op::Native { f, args, sizes, d, ret, direct: None });
                                 Op::Jump(next)
                             }

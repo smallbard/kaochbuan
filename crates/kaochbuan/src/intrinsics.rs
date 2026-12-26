@@ -36,7 +36,12 @@ pub fn direct<'db>(cx: &crate::ty::Cx<'db>, name: &str, ga: GenericArgs<'db>) ->
     }))
 }
 
-/// `None`: no implementation here, the fallback body of the library is used.
+/// Functions of `extern` blocks that the machine runs itself: the runtime of the standard library (`__rust_alloc`…), the
+/// functions of the libc that must know the machine, and those of Miri, whose `cfg` the standard library is read with.
+pub fn intercepted(symbol: &str) -> bool {
+    symbol.starts_with("__rust_") || symbol.starts_with("miri_") || matches!(symbol, "abort" | "exit" | "signal" | "sigaction" | "pthread_create" | "pthread_key_create" | "pthread_key_delete" | "pthread_attr_setstacksize")
+}
+
 /// `syscall0` to `syscall6` of `rustix`, with their variants.
 pub fn raw_syscall(name: &str) -> bool { name.strip_prefix("syscall").is_some_and(|n| matches!(n.strip_suffix("_readonly").unwrap_or(n), "0" | "1" | "2" | "3" | "4" | "5" | "6")) }
 

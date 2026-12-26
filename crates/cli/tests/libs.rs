@@ -33,6 +33,12 @@ Pair exchange(Pair c) { Pair r = { c.n, (int)c.x }; return r; }
 Triple triple(Triple t, int k) { Triple r = { t.c * k, t.b * k, t.a * k }; return r; }
 int sum_ints(int n, ...) { va_list l; va_start(l, n); int s = 0; while (n--) s += va_arg(l, int); va_end(l); return s; }
 long apply_all(long (*f)(void *, long), void *d, long n) { long s = 0; for (long i = 0; i < n; i++) s += f(d, i); return s; }
+/* Same names as intrinsics of Rust. */
+int offset(int x, int y) { return x * 100 + y; }
+long forget(long x) { return x + 1; }
+unsigned __int128 wide(unsigned __int128 x, long k) { return x * k; }
+/* A single integer register remains: `x` goes to the stack, at a multiple of 16, and `f` takes the register. */
+long wide_on_stack(long a, long b, long c, long d, long e, __int128 x, long f, long g, __int128 y) { return a + b + c + d + e + (long)(x >> 64) * 10 + (long)x * 100 + f * 1000 + g * 10000 + (long)(y >> 64) * 100000 + (long)y * 1000000; }
 struct job { long (*f)(void *, long); void *d; long r; };
 static void *worker(void *p) { struct job *j = p; j->r = apply_all(j->f, j->d, 100); return 0; }
 long in_threads(long (*f)(void *, long), void *d) { pthread_t t[4]; struct job j[4]; long s = 0; for (int i = 0; i < 4; i++) { j[i] = (struct job){ f, d, 0 }; pthread_create(&t[i], 0, worker, &j[i]); } for (int i = 0; i < 4; i++) { pthread_join(t[i], 0); s += j[i].r; } return s; }
@@ -57,6 +63,10 @@ unsafe extern "C" {
     fn apply_all(f: Callback, d: *mut c_void, n: c_long) -> c_long;
     fn in_threads(f: Callback, d: *mut c_void) -> c_long;
     fn version() -> c_int;
+    fn offset(x: c_int, y: c_int) -> c_int;
+    fn forget(x: c_long) -> c_long;
+    fn wide(x: u128, k: c_long) -> u128;
+    fn wide_on_stack(a: c_long, b: c_long, c: c_long, d: c_long, e: c_long, x: i128, f: c_long, g: c_long, y: i128) -> c_long;
 }
 #[link(name = "shared")] unsafe extern "C" { fn shared_times(x: c_int) -> c_int; }
 extern "C" fn add(d: *mut c_void, i: c_long) -> c_long { let n = unsafe { &*(d as *const AtomicI64) }; n.fetch_add(i, Ordering::Relaxed); i * 2 }
@@ -68,6 +78,8 @@ fn main() {
         println!("{:?}", CStr::from_ptr(greeting));
         println!("{:?} {:?}", exchange(Pair { x: 7.0, n: 3 }), triple(Triple { a: 1, b: 2, c: 3 }, 10));
         println!("{} {}", sum_ints(3, 4, 5, 6), shared_times(6));
+        println!("{} {}", offset(3, 4), forget(41));
+        println!("{:x} {}", wide(5 << 64 | 9, 3), wide_on_stack(1, 1, 1, 1, 1, 2 << 64 | 3, 4, 5, 6 << 64 | 7));
         let n = AtomicI64::new(0);
         let p = &n as *const _ as *mut c_void;
         println!("{} {} {}", apply_all(add, p, 2000), in_threads(add, p), n.load(Ordering::Relaxed));
