@@ -16,8 +16,8 @@ use std::{
 
 use base_db::{SourceDatabase, SourceRoot};
 use hir_def::{
-    AdtId, CallableDefId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, HasModule, ItemContainerId, Lookup,
-    ModuleId, expr_store,
+    AdtId, CallableDefId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, GenericDefId, HasModule, ItemContainerId,
+    Lookup, ModuleId, expr_store,
     nameres::crate_def_map,
     signatures::{FunctionSignature, StaticSignature},
 };
@@ -25,7 +25,7 @@ use hir_expand::{HirFileId, MacroCallKind};
 use hir_ty::{
     InferBodyId, InferenceResult,
     db::InternedCoroutineId,
-    next_solver::{DbInterner, Ty, TyKind},
+    next_solver::{Const, ConstKind, DbInterner, SolverDefId, Ty, TyKind},
 };
 use ide_db::{ChangeWithProcMacros, RootDatabase};
 use rustc_type_ir::{TypeSuperVisitable, TypeVisitable, TypeVisitor, inherent::IntoKind};
@@ -169,6 +169,30 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Find<'_, 'db> {
         let hit = def_of(self.m, t).is_some_and(self.hit);
         if hit { ControlFlow::Break(()) } else { t.super_visit_with(self) }
     }
+    fn visit_const(&mut self, c: Const<'db>) -> ControlFlow<()> {
+        if computed_in(self.m, c).is_some_and(self.hit) { ControlFlow::Break(()) } else { c.super_visit_with(self) }
+    }
+}
+/// Where a constant that is still to be computed is written, such as the length of `[u8; <T as Trait>::SIZE]`: nothing else in
+/// the type tells that it depends on the sources. Like a closure, it is only a number in a body.
+fn computed_in<'db>(m: &Machine<'db>, c: Const<'db>) -> Option<Def<'db>> {
+    let db = m.cx.db;
+    let ConstKind::Unevaluated(u) = c.kind() else { return None };
+    Some(match u.kind.def_id() {
+        SolverDefId::ConstId(c) => Def::Item(c.into()),
+        SolverDefId::StaticId(s) => Def::Item(s.into()),
+        SolverDefId::AnonConstId(a) => match a.loc(db).owner {
+            ExpressionStoreOwnerId::Body(b) => {
+                let b: DefWithBodyId = b;
+                Def::Closure(b.into())
+            }
+            ExpressionStoreOwnerId::VariantFields(v) => Def::Type(v.adt_id(db)),
+            ExpressionStoreOwnerId::Signature(GenericDefId::AdtId(a)) => Def::Type(a),
+            ExpressionStoreOwnerId::Signature(GenericDefId::FunctionId(f)) => Def::Fn(f),
+            ExpressionStoreOwnerId::Signature(_) => Def::Item(a.into()),
+        },
+        _ => return None,
+    })
 }
 /// Where a body is defined: its module, and the syntax items around it, itself included.
 pub(crate) struct Place {
@@ -381,14 +405,14 @@ impl<'db> Machine<'db> {
         }
     }
     /// The file that defines it, possibly made by a macro. Reads nothing that depends on the content of the sources.
-    fn source(&self, d: Def<'db>) -> Option<HirFileId> {
+    pub(crate) fn source(&self, d: &Def<'db>) -> Option<HirFileId> {
         let db = self.cx.db;
         let o = match d {
             Def::Fn(f) => return Some(f.lookup(db).id.file_id),
             Def::Type(AdtId::StructId(s)) => return Some(s.lookup(db).id.file_id),
             Def::Type(AdtId::EnumId(s)) => return Some(s.lookup(db).id.file_id),
             Def::Type(AdtId::UnionId(s)) => return Some(s.lookup(db).id.file_id),
-            Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => o,
+            Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => *o,
         };
         let d = match o {
             InferBodyId::DefWithBodyId(d) => d,
@@ -1014,7 +1038,7 @@ impl<'db> Machine<'db> {
         };
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         let local = |d: Def<'db>| self.in_workspace(d);
-        let old: Vec<_> = self
+        let mut old: Vec<_> = self
             .cx
             .layouts
             .borrow()
@@ -1025,6 +1049,8 @@ impl<'db> Machine<'db> {
         for (t, _) in &old {
             self.cx.layouts.borrow_mut().remove(t);
         }
+        // The name of a type says more than the length of one of its arrays.
+        old.sort_by_key(|(t, _)| !matches!(t.kind(), TyKind::Adt(..)));
         for (t, l) in old {
             if self.mentions(t, &|d| {
                 matches!(d, Def::Closure(o) | Def::Future(o, _) if diff.changed.contains(&o))
@@ -1032,8 +1058,13 @@ impl<'db> Machine<'db> {
             }) {
                 continue;
             }
-            if self.cx.layout(t).is_ok_and(|n| n != l) {
-                r.restart = Some(format!("the layout of {t:?} changed"));
+            // A type of the old code can name a place that no longer exists: its values stay with that code.
+            let mut moved = false;
+            holds(|| moved = self.cx.layout(t).is_ok_and(|n| n != l));
+            if moved {
+                // The length that is still to be computed would only print as an internal number.
+                let what = if matches!(t.kind(), TyKind::Array(..)) { "an array".to_owned() } else { format!("{t:?}") };
+                r.restart = Some(format!("the layout of {what} changed"));
                 return false;
             }
         }
@@ -1175,7 +1206,16 @@ impl<'db> Machine<'db> {
     ) -> (usize, usize) {
         *self.known.borrow_mut() = Default::default();
         self.tracked.borrow_mut().clear();
-        let Some(v) = self.judge(files, kept, delta) else { return self.switch_crates(kept) };
+        let Some(v) = self.judge(files, kept, delta) else {
+            // Without notes, a dependency with other options changes everything above it.
+            let mut lost: HashSet<base_db::Crate> = delta.options.iter().map(|o| o.0).collect();
+            for k in base_db::all_crates(self.cx.db).iter() {
+                if k.data(self.cx.db).dependencies.iter().any(|d| lost.contains(&d.crate_id)) {
+                    lost.insert(*k);
+                }
+            }
+            return self.switch_crates(&kept.difference(&lost).copied().collect());
+        };
         let had = self.entries.borrow().values().filter(|e| e.code.get().is_some()).count();
         self.bodies.borrow_mut().retain(|k, _| v.body(self, self.owner(k)));
         self.locations.borrow_mut().retain(|(o, _), _| v.owner(self, *o));
@@ -1232,9 +1272,9 @@ impl<'db> Machine<'db> {
                 k
             })
         };
-        let lost = |d: Def<'db>| !keeps(self.source(d));
-        self.bodies.borrow_mut().retain(|k, _| keeps(self.source(Def::Item(self.owner(k)))));
-        self.locations.borrow_mut().retain(|(o, _), _| keeps(self.source(Def::Item(*o))));
+        let lost = |d: Def<'db>| !keeps(self.source(&d));
+        self.bodies.borrow_mut().retain(|k, _| keeps(self.source(&Def::Item(self.owner(k)))));
+        self.locations.borrow_mut().retain(|(o, _), _| keeps(self.source(&Def::Item(*o))));
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
@@ -1243,7 +1283,7 @@ impl<'db> Machine<'db> {
             .borrow_mut()
             .retain(&mut |t| !self.mentions(t, &lost), &mut |f, a| !lost(Def::Fn(f)) && !self.mentions(a, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
-        self.cx.coroutines.borrow_mut().retain(|k, _| keeps(self.source(Def::Item(k.0.loc(self.cx.db).owner))));
+        self.cx.coroutines.borrow_mut().retain(|k, _| keeps(self.source(&Def::Item(k.0.loc(self.cx.db).owner))));
         // A reload looks here for which futures contain others: those whose layout remains must remain.
         self.cx
             .futures

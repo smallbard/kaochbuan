@@ -230,6 +230,34 @@ impl Default for Front {
         }
     }
 }
+/// True if a dependency can see the difference between these environments. The output folder of its build script has another
+/// name as soon as an option changes, even if nothing reads it.
+fn env_matters(db: &RootDatabase, k: Crate, old: &base_db::Env, new: &base_db::Env) -> bool {
+    if old == new {
+        return false;
+    }
+    const OUT: &str = "OUT_DIR";
+    let rest = |e: &base_db::Env| {
+        let mut v: Vec<(String, String)> = e.clone().into();
+        v.retain(|(k, _)| k != OUT);
+        v.sort();
+        v
+    };
+    if rest(old) != rest(new) {
+        return true;
+    }
+    let main = k.root_file_id(db).file_id(db);
+    let root = db.source_root(db.file_source_root(main).source_root_id(db)).source_root(db);
+    // Not the build script itself, beside this folder.
+    let Some(dir) = root.path_for_file(&main).and_then(|p| p.parent()) else { return true };
+    root.iter()
+        .filter(|f| {
+            root.path_for_file(f).is_some_and(|p| {
+                p.starts_with(&dir) && p.name_and_extension().is_some_and(|n| n.1 == Some("rs") && n.0 != "build")
+            })
+        })
+        .any(|f| db.file_text(f).text(db).contains(OUT))
+}
 impl Front {
     pub fn open(&mut self, project: &Path) -> anyhow::Result<Times> {
         let mut clock = Instant::now();
@@ -418,13 +446,16 @@ impl Front {
             };
             let (mut a, mut b) = (old.0.clone(), new.0.clone());
             let (was, now) = (std::mem::take(&mut a.dependencies), std::mem::take(&mut b.dependencies));
-            let env = old.3 != new.3 || old.1.version != new.1.version;
-            // A procedural macro acts only through its results, which will be compared.
+            let env = old.1.version != new.1.version
+                || if local { old.3 != new.3 } else { env_matters(&self.db, *k, &old.3, &new.3) };
+            // A procedural macro acts only through its results, which will be compared. The code of the workspace notes
+            // what it uses of a dependency: `depend` judges it.
             let mut lost = !local && (env || touched.contains(k))
                 || a != b
                 || old.1.display_name != new.1.display_name
-                || old.2 != new.2
-                || now.iter().any(|d| was.contains(d) && delta.lost.contains(&d.crate_id) && !named(&d.crate_id));
+                || local && old.2 != new.2
+                || !local
+                    && now.iter().any(|d| was.contains(d) && delta.lost.contains(&d.crate_id) && !named(&d.crate_id));
             // One name more or less only concerns the code that writes it. In the text of a dependency, which has not
             // changed and still compiles, none does: an optional dependency that nothing used.
             for d in &was {
@@ -435,13 +466,23 @@ impl Front {
                     Some(n) if named(&n.crate_id) => {
                         delta.env.insert(*k);
                     }
-                    Some(_) => lost = true,
-                    None => delta.names.push((*k, d.name.to_string())),
+                    Some(_) if !local => lost = true,
+                    _ => delta.names.push((*k, d.name.to_string())),
                 }
             }
             for d in &now {
-                if !was.iter().any(|w| w.name == d.name) {
+                if !was.iter().any(|w| w.name == d.name)
+                    || local && delta.lost.contains(&d.crate_id) && !named(&d.crate_id)
+                {
                     delta.names.push((*k, d.name.to_string()));
+                }
+            }
+            // Its text is the same, but not what `cfg` keeps of it.
+            if !lost && old.2 != new.2 {
+                if named(k) {
+                    lost = true;
+                } else {
+                    delta.options.push((*k, old.2.clone(), new.2.clone()));
                 }
             }
             if env {

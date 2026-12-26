@@ -10,9 +10,10 @@ use std::{
 };
 
 use base_db::{Crate, relevant_crates};
+use cfg::CfgOptions;
 use hir_def::{
     AdtId, ConstId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, GenericDefId, HasModule, ItemContainerId,
-    Lookup, TraitId, VariantId, expr_store::Body,
+    Lookup, TraitId, VariantId, expr_store::Body, nameres::crate_def_map,
 };
 use hir_expand::{HirFileId, MacroCallId, MacroDefKind};
 use hir_ty::{
@@ -24,6 +25,7 @@ use rustc_type_ir::{
     inherent::{BoundExistentialPredicates, IntoKind},
 };
 use span::ErasedFileAstId;
+use syntax::SyntaxKind;
 use triomphe::Arc;
 use vfs::FileId;
 
@@ -90,6 +92,8 @@ struct Item {
     row: u32,
     /// What designates it for rust-analyzer: numbers that another item of the same name could take.
     nodes: Vec<(HirFileId, ErasedFileAstId)>,
+    /// Written in a body.
+    inside: bool,
     /// Macros it calls whose result does not come only from its text, and a digest of this result.
     calls: Vec<(MacroCallId, Option<u64>)>,
     body_seen: bool,
@@ -112,8 +116,11 @@ pub struct Deps<'db> {
     items: Vec<Item>,
     item_of: HashMap<(HirFileId, ErasedFileAstId), u32>,
     body_of: HashMap<InferBodyId<'db>, Ref>,
-    crates: Vec<Crate>,
-    crate_of: HashMap<Crate, u32>,
+    /// Files of the dependencies that the code uses. Without a file, any of the crate.
+    outer: Vec<(Crate, Option<FileId>)>,
+    outer_of: HashMap<(Crate, Option<FileId>), u32>,
+    /// Files of each dependency that a `mod` leads to.
+    reached: HashMap<Crate, HashSet<FileId>>,
     types: Vec<Type>,
     type_of: HashMap<Ty<'db>, u32>,
     funcs: Vec<Func<'db>>,
@@ -124,6 +131,8 @@ pub struct Deps<'db> {
     digests: HashMap<MacroCallId, Option<u64>>,
     texts: HashMap<FileId, Arc<str>>,
     tables: HashMap<FileId, Table>,
+    /// Crates of the files, once the sources are known.
+    owners: HashMap<FileId, Vec<Crate>>,
 }
 /// Difference between two loaded projects, apart from the text of the workspace.
 #[derive(Default)]
@@ -132,8 +141,10 @@ pub struct Delta {
     pub lost: HashSet<Crate>,
     /// Their environment or their data files changed: their macros can give something else.
     pub env: HashSet<Crate>,
-    /// New dependencies.
+    /// Dependencies that they have more or less, or that are lost.
     pub names: Vec<(Crate, String)>,
+    /// Dependencies whose sources did not change, but which are no longer compiled with the same options: the old and the new.
+    pub options: Vec<(Crate, CfgOptions, CfgOptions)>,
 }
 /// What remains valid.
 pub struct Verdict<'db> {
@@ -249,9 +260,17 @@ impl<'db> Machine<'db> {
                 d.def(self, &Def::Item(*o));
             }
             d.expand(self);
+            if d.reached.is_empty() {
+                d.reached = base_db::all_crates(self.cx.db)
+                    .iter()
+                    .filter(|k| !k.data(self.cx.db).origin.is_local())
+                    .map(|k| (*k, reached(self.cx.db, *k)))
+                    .collect();
+            }
             let d = &mut *d;
             (d.outside, d.digests) = Default::default();
             source::refresh(&mut d.tables, &mut d.texts, &now);
+            d.owners = owners(self.cx.db, now.iter().map(|x| x.0));
             for i in &mut d.items {
                 if i.row == source::NONE
                     && let Some(t) = d.tables.get(&i.file)
@@ -292,10 +311,16 @@ impl<'db> Machine<'db> {
 fn digest_of(m: &Machine<'_>, c: MacroCallId) -> Option<u64> {
     let mut h = DefaultHasher::new();
     let l = c.loc(m.cx.db);
-    if matches!(l.def.kind, MacroDefKind::BuiltInEager(..))
-        && l.to_node(m.cx.db).value.text().to_string().matches('!').count() > 1
-    {
-        return None;
+    if matches!(l.def.kind, MacroDefKind::BuiltInEager(..)) {
+        let text = l.to_node(m.cx.db).value.text().to_string();
+        // Those that only depend on this text do no harm.
+        let harmless = ["stringify!", "concat!", "module_path!", "file!", "line!", "column!"]
+            .iter()
+            .map(|n| text.matches(n).count())
+            .sum::<usize>();
+        if text.matches('!').count() > harmless.max(1) {
+            return None;
+        }
     }
     let r = c.parse_macro_expansion(m.cx.db);
     r.value.0.syntax_node().text().for_each_chunk(|t| h.write(t.as_bytes()));
@@ -308,10 +333,12 @@ fn reads(m: &Machine<'_>, c: MacroCallId) -> bool {
 }
 
 impl<'db> Deps<'db> {
-    fn krate(&mut self, k: Crate) -> Ref {
-        let n = self.crates.len();
-        let n = *self.crate_of.entry(k).or_insert_with(|| {
-            self.crates.push(k);
+    fn outer(&mut self, m: &Machine<'db>, k: Crate, file: Option<HirFileId>) -> Ref {
+        // For the code of a macro, the file that calls it.
+        let at = (k, file.map(|f| f.original_file(m.cx.db).file_id(m.cx.db)));
+        let n = self.outer.len();
+        let n = *self.outer_of.entry(at).or_insert_with(|| {
+            self.outer.push(at);
             n as u32
         });
         to(CRATE, n as usize)
@@ -322,11 +349,11 @@ impl<'db> Deps<'db> {
         krate: Crate,
         nodes: impl FnOnce() -> Vec<(HirFileId, ErasedFileAstId)>,
     ) -> Ref {
-        if !krate.data(m.cx.db).origin.is_local() {
-            return self.krate(krate);
-        }
         let nodes = nodes();
-        let Some(first) = nodes.first().copied() else { return self.krate(krate) };
+        let first = nodes.first().copied();
+        let Some(first) = first.filter(|_| krate.data(m.cx.db).origin.is_local()) else {
+            return self.outer(m, krate, first.map(|n| n.0));
+        };
         if let Some(n) = self.item_of.get(&first) {
             return to(SIG, *n as usize);
         }
@@ -340,7 +367,9 @@ impl<'db> Deps<'db> {
             f = c.loc(m.cx.db).kind.file_id();
         }
         let n = self.items.len();
-        self.items.push(Item { file, at, krate, row: source::NONE, nodes, calls, body_seen: false });
+        let inside =
+            nodes.iter().skip(1).any(|(f, id)| f.ast_id_map(m.cx.db).get_erased(*id).kind() == SyntaxKind::BLOCK_EXPR);
+        self.items.push(Item { file, at, krate, row: source::NONE, nodes, inside, calls, body_seen: false });
         self.item_of.insert(first, n as u32);
         to(SIG, n)
     }
@@ -366,14 +395,14 @@ impl<'db> Deps<'db> {
     fn new_def(&mut self, m: &Machine<'db>, d: &Def<'db>) -> Ref {
         let k = m.def_crate(d);
         if !k.data(m.cx.db).origin.is_local() {
-            return self.krate(k);
+            return self.outer(m, k, m.source(d));
         }
         let p = match d {
             Def::Fn(f) => m.place((*f).into()),
             Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => m.place(*o),
             Def::Type(a) => Some(m.type_place(*a)),
         };
-        self.place(m, p).unwrap_or_else(|| self.krate(k))
+        self.place(m, p).unwrap_or_else(|| self.outer(m, k, None))
     }
     fn of_trait(&mut self, m: &Machine<'db>, t: TraitId) -> Ref {
         let l = t.lookup(m.cx.db);
@@ -615,8 +644,12 @@ impl<'db> Deps<'db> {
         delta: &Delta,
     ) -> Verdict<'db> {
         let db = m.cx.db;
-        let mut diff = Diff::new(&self.tables, new);
-        for (k, n) in &delta.names {
+        let far = self.look_at_options(db, delta);
+        let (mut before, mut after) = (source::refs(&self.tables), source::refs(new));
+        before.extend(source::refs(&far.old));
+        after.extend(source::refs(&far.new));
+        let mut diff = Diff::new(&before, &after, scope(db, &self.owners, before.keys().chain(after.keys()).copied()));
+        for (k, n) in delta.names.iter().chain(&far.names) {
             diff.crates.entry(*k).or_default().insert(source::name(n));
         }
         // The procedural macros of a modified crate are no longer the same.
@@ -630,6 +663,7 @@ impl<'db> Deps<'db> {
             })
             .flat_map(|f| relevant_crates(db, *f).iter().copied())
             .chain(delta.lost.iter().copied())
+            .chain(delta.options.iter().map(|o| o.0))
             .collect();
         for k in all.iter() {
             if k.data(db).dependencies.iter().any(|d| moved.contains(&d.crate_id)) {
@@ -651,7 +685,8 @@ impl<'db> Deps<'db> {
                 };
                 let there = new.get(&i.file).map(|n| (n, &keys[&i.file]));
                 let mut f = diff.fate(i.file, &[i.krate], t, i.row, there);
-                if f.sig {
+                // What a body defines goes away with it: rust-analyzer makes its blocks again, and all that they contain.
+                if f.sig || f.body && i.inside {
                     return lost();
                 }
                 // Same number for rust-analyzer, but perhaps for another item.
@@ -696,7 +731,18 @@ impl<'db> Deps<'db> {
                 f
             })
             .collect();
-        let crates: Vec<bool> = self.crates.iter().map(|k| kept.contains(k)).collect();
+        let crates: Vec<bool> = self
+            .outer
+            .iter()
+            .map(|(k, f)| {
+                kept.contains(k)
+                    && !far.lost.contains(k)
+                    && match f {
+                        Some(f) => !far.files.contains(&(*k, *f)),
+                        None => !far.files.iter().any(|x| x.0 == *k),
+                    }
+            })
+            .collect();
         let good = |r: &Ref| match (r & 7, (r >> 3) as usize) {
             (SIG, n) => !items[n].sig,
             (BODY, n) => !items[n].body,
@@ -798,6 +844,94 @@ impl<'db> Deps<'db> {
         let stats = (codes.iter().filter(|c| **c).count(), self.funcs.iter().filter(|f| f.code.is_some()).count());
         Verdict { items, crates, types, funcs, codes, values, clean, stats, _db: std::marker::PhantomData }
     }
+    /// What the dependencies that are no longer compiled with the same options change.
+    fn look_at_options(&self, db: &dyn hir_ty::db::HirDatabase, delta: &Delta) -> Far {
+        let mut far = Far::default();
+        if delta.options.is_empty() {
+            return far;
+        }
+        for (k, a, b) in &delta.options {
+            let (was, now) = (self.reached.get(k).cloned().unwrap_or_default(), reached(db, *k));
+            let all: Vec<(FileId, Arc<str>)> =
+                was.union(&now).map(|f| (*f, db.file_text(*f).text(db).clone())).collect();
+            let mut wrappers = HashMap::new();
+            for (_, t) in &all {
+                if t.contains("macro_rules!") {
+                    source::wrappers(t, &mut wrappers);
+                }
+            }
+            let tables: Vec<_> = all
+                .iter()
+                .filter(|(f, t)| was.contains(f) != now.contains(f) || t.contains("cfg"))
+                .map(|(f, t)| {
+                    let of = |files: &HashSet<FileId>, cfg| {
+                        if files.contains(f) {
+                            Table::with(t, &source::Options { cfg: Some(cfg), wrappers: wrappers.clone() })
+                        } else {
+                            Table::default()
+                        }
+                    };
+                    (*f, of(&was, a), of(&now, b))
+                })
+                .filter(|(_, a, b)| !a.same(b))
+                .collect();
+            // The same crate can be there twice, with different options: only one state of a file can be compared.
+            if tables.iter().any(|t| far.old.contains_key(&t.0))
+                || !source::only_adds(&tables.iter().map(|(_, a, b)| (a, b)).collect::<Vec<_>>())
+            {
+                far.lost.insert(*k);
+                continue;
+            }
+            for (f, a, b) in tables {
+                far.files.insert((*k, f));
+                far.old.insert(f, a);
+                far.new.insert(f, b);
+            }
+        }
+        let all = base_db::all_crates(db);
+        // The code of another dependency changes only if a new method takes the place of the one it called.
+        let added: Vec<_> =
+            Diff::new(&source::refs(&far.old), &source::refs(&far.new), source::Scope::default()).methods().collect();
+        let names: HashSet<Name> = added.iter().flat_map(|(m, h, t)| [Some(*m), *h, *t]).flatten().collect();
+        let mut above: HashSet<Crate> = delta.options.iter().map(|o| o.0).collect();
+        for k in all.iter() {
+            let macros = |k: Crate| k.data(db).target_kind.is_proc_macro();
+            let d = k.data(db);
+            let lost: Vec<_> =
+                d.dependencies.iter().filter(|d| far.lost.contains(&d.crate_id) && !macros(d.crate_id)).collect();
+            if d.origin.is_local() {
+                far.names.extend(lost.iter().map(|d| (*k, d.name.to_string())));
+                continue;
+            }
+            if !lost.is_empty() {
+                far.lost.insert(*k);
+                continue;
+            }
+            if !d.dependencies.iter().any(|d| above.contains(&d.crate_id) && !macros(d.crate_id)) {
+                continue;
+            }
+            above.insert(*k);
+            if added.is_empty() {
+                continue;
+            }
+            for f in reached(db, *k) {
+                let t = db.file_text(f).text(db);
+                let here: HashSet<Name> = t
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .map(source::name)
+                    .filter(|n| names.contains(n))
+                    .collect();
+                if added
+                    .iter()
+                    .any(|(m, h, t)| here.contains(m) && [h, t].iter().all(|n| n.is_none_or(|n| here.contains(&n))))
+                {
+                    far.files.insert((*k, f));
+                }
+            }
+        }
+        far
+    }
     /// True if `key` is that of this row or of an item around it.
     fn is_around(&self, t: &Table, row: u32, key: u64) -> bool {
         let mut n = row;
@@ -874,6 +1008,58 @@ impl<'db> Verdict<'db> {
     }
     pub fn ty(&self, m: &Machine<'db>, t: Ty<'db>) -> bool {
         m.deps.borrow().type_of.get(&t).is_some_and(|n| self.types[*n as usize])
+    }
+}
+/// What changed in the dependencies whose sources are the same.
+#[derive(Default)]
+struct Far {
+    /// Their files that differ, and those that these differences reach.
+    files: HashSet<(Crate, FileId)>,
+    old: HashMap<FileId, Table>,
+    new: HashMap<FileId, Table>,
+    /// Crates to translate again entirely.
+    lost: HashSet<Crate>,
+    /// Their names, for the crates of the workspace that use them.
+    names: Vec<(Crate, String)>,
+}
+/// Files of this crate that a `mod` leads to.
+fn reached(db: &dyn hir_ty::db::HirDatabase, k: Crate) -> HashSet<FileId> {
+    crate_def_map(db, k).modules().filter_map(|(_, m)| m.origin.file_id()).map(|f| f.file_id(db)).collect()
+}
+/// Crates that contain each of these files.
+fn owners(db: &dyn hir_ty::db::HirDatabase, files: impl Iterator<Item = FileId>) -> HashMap<FileId, Vec<Crate>> {
+    files
+        .filter_map(|f| {
+            let mut of = vec![];
+            holds(|| of.extend(relevant_crates(db, f).iter().copied()));
+            (!of.is_empty()).then_some((f, of))
+        })
+        .collect()
+}
+/// Which file can name what others define. `before`: the crates of the files in the old version.
+fn scope(
+    db: &dyn hir_ty::db::HirDatabase,
+    before: &HashMap<FileId, Vec<Crate>>,
+    files: impl Iterator<Item = FileId>,
+) -> source::Scope {
+    let all = base_db::all_crates(db);
+    let number: HashMap<Crate, u32> = all.iter().enumerate().map(|(n, k)| (*k, n as u32)).collect();
+    // The dependencies come before the crates that use them.
+    let mut uses: Vec<HashSet<u32>> = vec![];
+    for (n, k) in all.iter().enumerate() {
+        let mut mine = HashSet::from([n as u32]);
+        for d in &k.data(db).dependencies {
+            mine.extend(&uses[number[&d.crate_id] as usize]);
+        }
+        uses.push(mine);
+    }
+    let mut now = owners(db, files);
+    for (f, k) in before {
+        now.entry(*f).or_default().extend(k);
+    }
+    source::Scope {
+        crates: now.into_iter().map(|(f, k)| (f, k.iter().filter_map(|k| number.get(k).copied()).collect())).collect(),
+        uses,
     }
 }
 /// File and offset of an item, outside macros.

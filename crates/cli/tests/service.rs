@@ -149,6 +149,7 @@ fn expect(r: &Receiver<String>, what: &str) {
         if l == what {
             return;
         }
+        assert!(!l.contains("restarting") || l.contains("the layout of Holder"), "`{l}` while waiting for `{what}`");
         last = l;
     }
     panic!("`{what}` never appeared; last line: {last}");
@@ -482,7 +483,10 @@ pub mod defs {
 pub mod one { pub fn which() -> &'static str { "one" } }
 pub mod two { pub fn which() -> &'static str { "two" } }
 pub mod front { pub use crate::parts::one::which; }
-pub mod many { pub fn extra() -> &'static str { "extra" } }
+/// A block with its own items, that another text makes again.
+macro_rules! shown { ($t:expr) => {{ static TEXT: (usize, &str) = ({ const FROM: usize = first(&[0, 1]); FROM }, $t); &TEXT.1[TEXT.0..] }} }
+pub mod many { pub fn extra() -> &'static str { let f = move || shown!("extra"); f() }
+    const fn first(n: &[usize]) -> usize { n[0] } }
 pub mod hidden {
     pub fn outer() -> impl Fn() -> usize { inner() }
     pub fn inner() -> impl Fn() -> usize { let a = 1u8; move || a as usize }
@@ -511,6 +515,7 @@ fn boxed() -> String { format!("{} {}", Of(1u8).go8(), Of(1u16).go16()) }
 #[track_caller] fn here() -> u32 { std::panic::Location::caller().line() }
 fn place() -> u32 { here() }
 fn beside() -> String { format!("{} {} {:?}", side::volume(), [0u8; side::SIDE].len(), side::twice(side::Unit(1))) }
+fn outside() -> String { use outer::Named; format!("{} {} {} {}", outer::volume(), outer::Tone.name(), upper::name(), upper::size()) }
 fn joined() -> &'static str { concat!("v", env!("CARGO_PKG_VERSION"), "-", include_str!("../note.txt")) }
 fn read() -> String { format!("{} {}", include_str!("../note.txt").trim(), env!("CARGO_PKG_VERSION")) }
 // The identity of a type: kept code and new code must agree on it.
@@ -518,11 +523,23 @@ fn make() -> Box<dyn std::any::Any> { Box::new(Wide { a: 1, b: 2 }) }
 pub fn all() -> String {
     let h = Holder { id: 1, pair: (1, 1), room: [0; COUNT] };
     let _ = (h.id, h.pair, h.room);
-    [sizes(), plain().to_string(), speak(), guard().to_string(), order().to_string(), hide(), later(), shadow().into(), boxed(), which().into(), crate::word!().into(), defs::START.to_string(), place().to_string(), read(), beside(), joined().trim().into(), make().is::<Wide>().to_string()].join("|")
+    [sizes(), plain().to_string(), speak(), guard().to_string(), order().to_string(), hide(), later(), shadow().into(), boxed(), which().into(), crate::word!().into(), defs::START.to_string(), place().to_string(), read(), beside(), joined().trim().into(), make().is::<Wide>().to_string(), outside()].join("|")
 }
 "##;
 const SIDE: &str = "pub const SIDE: usize = 2;\n#[derive(Debug, Clone, Copy)] pub struct Unit(pub u8);\npub fn twice<T: Copy>(t: T) -> (T, T) { (t, t) }\npub fn volume() -> &'static str { if cfg!(feature = \"loud\") { \"loud\" } else { \"quiet\" } }\n";
-const FIRST: &str = "6 8 3 13 4|3|default 0|false|true|1 1|Ready(4)|extra|u8 u16|one|word|30|LINE|note A 0.1.0|quiet 2 (Unit(1), Unit(1))|v0.1.0-note A|true";
+/// Two dependencies that do not belong to the workspace, as if they came from a registry. The second uses the first.
+const OUTER: &str = r#"
+macro_rules! cfg_more { ($($item:item)*) => { $( #[cfg(feature = "more")] $item )* } }
+cfg_more! { mod more; }
+pub fn volume() -> &'static str { if cfg!(feature = "loud") { "LOUD" } else { "low" } }
+pub struct Cell { #[cfg(feature = "wide")] pub pad: u64, pub v: u8 }
+pub struct Tone;
+pub trait Named { fn name(&self) -> &'static str { "plain" } }
+impl Named for Tone {}
+"#;
+const MORE: &str = "impl crate::Tone { pub fn name(&self) -> &'static str { \"more\" } }\n";
+const UPPER: &str = "pub struct Wrap(pub outer::Cell);\npub fn size() -> usize { size_of::<Wrap>() }\npub fn name() -> &'static str { use outer::Named; outer::Tone.name() }\n";
+const FIRST: &str = "6 8 3 13 4|3|default 0|false|true|1 1|Ready(4)|extra|u8 u16|one|word|30|LINE|note A 0.1.0|quiet 2 (Unit(1), Unit(1))|v0.1.0-note A|true|low plain plain 1";
 /// Worktree `a`, with what the changes will touch, and the result of its program.
 fn parts(r: &Repo) -> (usize, String) {
     let a = r.tree("a");
@@ -536,8 +553,23 @@ fn parts(r: &Repo) -> (usize, String) {
     )
     .unwrap();
     std::fs::write(a.join("side/src/lib.rs"), SIDE).unwrap();
-    std::fs::write(a.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nside = { path = \"side\" }\n").unwrap();
-    std::fs::write(a.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\ndependencies = [\n \"side\",\n]\n\n[[package]]\nname = \"side\"\nversion = \"0.3.0\"\n").unwrap();
+    std::fs::write(a.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nside = { path = \"side\" }\nouter = { version = \"0.1.0\", features = [] }\nupper = \"0.1.0\"\n").unwrap();
+    let far = "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    std::fs::write(a.join("Cargo.lock"), format!("version = 4\n\n[[package]]\nname = \"outer\"\nversion = \"0.1.0\"\n{far}\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\ndependencies = [\n \"outer\",\n \"side\",\n \"upper\",\n]\n\n[[package]]\nname = \"side\"\nversion = \"0.3.0\"\n\n[[package]]\nname = \"upper\"\nversion = \"0.1.0\"\n{far}dependencies = [\n \"outer\",\n]\n")).unwrap();
+    // All the worktrees read the same copy, as in the cache of cargo.
+    r.write(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = \"near\"\n[source.near]\ndirectory = \"registry\"\n",
+    );
+    for (name, more, text) in [
+        ("outer", "[features]\nloud = []\nmore = []\nwide = []\n", OUTER),
+        ("upper", "[dependencies]\nouter = \"0.1.0\"\n", UPPER),
+    ] {
+        r.write(&format!("registry/{name}/Cargo.toml"), package(name, more));
+        r.write(&format!("registry/{name}/src/lib.rs"), text);
+        r.write(&format!("registry/{name}/.cargo-checksum.json"), "{\"files\":{}}");
+    }
+    r.write("registry/outer/src/more.rs", MORE);
     r.git(&["add", "."]);
     r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "parts"]);
     let line = USERS.lines().position(|l| l.contains("fn place()")).unwrap() + 1;
@@ -622,9 +654,15 @@ fn only_what_depends_on_a_change_is_translated_again() {
             &[("side/Cargo.toml", "default = []", "default = [\"loud\"]")],
             &[(14, "loud 2 (Unit(1), Unit(1))")],
         ),
+        ("option_body", &[("Cargo.toml", "features = []", "features = [\"loud\"]")], &[(17, "LOUD plain plain 1")]),
+        ("option_method", &[("Cargo.toml", "features = []", "features = [\"more\"]")], &[(17, "low more more 1")]),
+        ("option_field", &[("Cargo.toml", "features = []", "features = [\"wide\"]")], &[(17, "low plain plain 16")]),
         (
             "version",
-            &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")],
+            &[
+                ("Cargo.toml", "0.1.0", "0.2.0"),
+                ("Cargo.lock", "name = \"sample\"\nversion = \"0.1.0\"", "name = \"sample\"\nversion = \"0.2.0\""),
+            ],
             &[(13, "note A 0.2.0"), (15, "v0.2.0-note A")],
         ),
     ];

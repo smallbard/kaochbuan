@@ -147,60 +147,37 @@ Measured on 2026-12-26: the web server of the backend project (PostgreSQL, backg
 
 ## Complete preparation
 
-Measured on 2026-12-26 with the same server, one or two measurements each. "Before" is the table above.
+Measured on 2026-12-26 with the same server, one measurement each. "Before" translates again every crate that depends on a
+change, "Items" compares the items of the workspace, "Options" is the current state, with the two rules below.
 
-| | Before | After |
-|---|---|---|
-| Functions prepared by the base | 15 % | 99.8 % |
-| Ready, same worktree, prepared base | not measured | 12 s |
-| Ready, worktree 5 commits away | 42 s | 32 to 34 s |
-| Memory private to a session, same worktree | about 7 GB | 2.1 to 2.7 GB |
-| Memory private to a session, 5 commits away | 7.1 GB | 6.0 to 6.8 GB |
-| Memory of the base | 3.1 GB | 6.7 GB |
-| First reload, then the next ones | 2.4 s, 1.6 to 1.9 s | 3.5 s, 1.7 to 2.1 s |
+| | Before | Items | Options |
+|---|---|---|---|
+| Functions kept, worktree 5 commits away | not measured | 96 % | 98 % |
+| Functions kept, 60 commits away | not measured | 27 % | 74 % |
+| Ready, 5 commits away | 33 s | 24 s | 22 to 23 s |
+| Ready, 60 commits away | 37 s | 36 s | 26 to 27 s |
+| Ready, same worktree | 11 to 13 s | 11 to 12 s | 11 s |
+| Memory private to a session, same worktree | not measured | 2.3 GB | 2.0 GB |
+| Memory private to a session, 5 commits away | 6.7 GB | 4.7 GB | 4.1 GB |
+| Memory private to a session, 60 commits away | 7.7 GB | 7.8 GB | 5.8 GB |
+| Memory of the base | 7.0 GB | 7.4 GB | 7.4 GB |
+| First reload, 60 commits away | not measured | 3.2 s | 3.9 s |
 
-The base needs about one minute, after its first program, to be ready.
-
-- **Calls through a `dyn Trait`** were the cause: their target depends on the value. The base notes which types become
-  which `dyn`, and which methods are called on it, then prepares the combinations already used.
-- **The profile includes the generic parameters.** Without them, the base translated every instance of a function in use:
-  three times too many, for 9 GB.
-- **Generated code belongs to a worktree.** Cargo gives the same output folder to the build scripts of all the worktrees,
-  and only compares dates: a worktree could run with the generated code, or the macros, of another one. Each one now
-  copies its outputs to `out/` in the cache, and what was built for another one is built again (`project::Turn`).
-- **An included file** (`include_str!`) that differs is a modification of the crates that include it. Before, the session
-  reloaded everything, and the base started over.
-- **Not solved at this step**: a worktree whose crates at the bottom of the graph differ translates again everything that
-  mentions the workspace. The next section deals with it.
-
-## Keeping what a change does not concern
-
-The base notes what each translated function depends on: signatures, bodies, types, traits, constants and macros. When a
-session changes version, it compares the text of these items, without asking rust-analyzer. Asking it was tried: about
-10 s, and 3.5 to 3.9 GB of copied pages.
-
-Measured on 2026-12-26 with the same server, one measurement each, on the same day for both columns.
-
-| | Before | After |
-|---|---|---|
-| Functions kept, worktree 5 commits away | not measured | 96 % |
-| Functions kept, 60 commits away | not measured | 27 % |
-| Ready, 5 commits away | 33 s | 24 s |
-| Ready, 60 commits away | 37 s | 36 s |
-| Ready, same worktree | 11 to 13 s | 11 to 12 s |
-| Memory private to a session, 5 commits away | 6.7 GB | 4.8 GB |
-| Memory private to a session, 60 commits away | 7.7 GB | 7.8 GB |
-| Memory of the base | 7.0 GB | 7.3 GB |
-| First reload after a change of version | 2.1 s | 3.1 s |
-
-- **Nothing is gained when an external crate changes its features.** This is the case 60 commits away: everything above
-  such a crate is translated again. Only its text is known to be the same, not what `cfg` keeps of it.
+- **An external crate that changes its features** is read with the old `cfg` and with the new one. If they only add or
+  remove items, or change bodies, only the files that differ are lost, and those that write the name of an added method. If a
+  type, a constant or a macro that remains is different, the crate is lost with all the external crates above it. The code of
+  the workspace that uses it is translated again.
+- **The names that a change reaches** are compared with the way the code writes them (alone, after `::`, as a method, as a
+  macro), and only in the crates that can see them.
+- **What a body defines goes away with it**: rust-analyzer makes the blocks of a modified body again, with their items.
+- **The counters of passes are side by side**, away from the code that they count. Otherwise a session copies a page of the
+  base for almost each function that it runs. The speed of the interpreter is the same.
 - **Macros that read something** (`env!`, `include_str!`, procedural macros) are judged by their result. When a macro
   evaluated in advance contains another one, as in `concat!(env!("A"))`, its result is assumed to differ.
 - **The first reload is slower**: rust-analyzer has not looked at the kept bodies yet.
 - **Control.** `KAO_CHECK=1` translates again all that was kept and prints the differences in code, constants and layouts.
-  It ignores padding, unions and code already optimized. No difference on the backend project, for 228,232 and 64,704
-  functions. The tests use it with one case per kind of dependency.
+  It ignores padding, unions and code already optimized. No difference on the backend project, for 233,925 and 175,851
+  functions, nor for 159,622 from the distant version to the recent one. The tests use it with one case per kind of dependency.
 - **Accepted limit**: importing a trait of an external crate, without naming it anywhere else, can change which method a
   call reaches. The functions of that file that do not write its name are kept.
 
@@ -212,8 +189,6 @@ Measured on 2026-12-26 with the same server, one measurement each, on the same d
   reads something else, such as the commit number, will give the base's value.
 - The first reload of a program launched without the service takes about 200 ms if it comes before the first cleanup,
   at least 5 s after launch. The following ones take 20 to 40 ms on ripgrep.
-- A reload does not see that an array length changed if it comes from a constant that the type only names, such as
-  `[u8; <T as Trait>::LEN]`: the old size remains until the program is restarted.
 
 ## Points to watch
 

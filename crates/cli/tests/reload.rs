@@ -54,7 +54,10 @@ impl Live {
             if l.contains(what) {
                 return;
             }
-            assert!(!l.contains("restarting") || what.contains("v6 9"), "`{l}` while waiting for `{what}`");
+            assert!(
+                !l.contains("restarting") || what.contains("v6 9") || what.starts_with("restarting"),
+                "`{l}` while waiting for `{what}`"
+            );
             if std::env::var_os("KAO_TEST_LOG").is_some() {
                 eprintln!("{l}");
             }
@@ -402,4 +405,38 @@ fn an_error_in_a_thread_is_reported() {
     std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut text).unwrap();
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("a thread stopped") && text.contains("kao_missing"), "{text}");
+}
+
+/// A constant of a trait gives its length to an array: the values that exist have the old one.
+#[test]
+fn a_length_from_a_constant_restarts() {
+    let main = r#"
+mod game;
+fn main() { let kept = game::Holder::<game::Kind> { cells: game::fresh() }; loop { println!("{} {}", size_of_val(&kept), game::sizes()); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+"#;
+    let game = "pub trait Sized2 { type Cells; const LEN: usize; }\npub struct Kind;\npub const SIZE: usize = <Kind as Sized2>::LEN;\nimpl Sized2 for Kind { type Cells = [u8; <Kind as Sized2>::LEN]; const LEN: usize = 4; }\npub struct Holder<T: Sized2> { pub cells: T::Cells }\npub fn fresh() -> [u8; SIZE] { [0; SIZE] }\npub fn sizes() -> String { format!(\"{} {SIZE}\", size_of::<Holder<Kind>>()) }\n";
+    let p = Live::start("length", main, game);
+    p.expect("4 4 4");
+    p.save(&game.replace("= 4;", "= 6;"));
+    p.expect("restarting: the layout of");
+    p.expect("6 6 6");
+}
+
+/// A body that computes the length of an array goes away with it, while the types that name this length are still known.
+#[test]
+fn a_length_can_go_away() {
+    let main = r#"
+mod game;
+fn main() { loop { println!("{}", game::turn()); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+"#;
+    let game = "pub trait Len { const LEN: usize; }\npub struct Kind;\nimpl Len for Kind { const LEN: usize = 4; }\npub struct Holder<T>(pub T);\nfn held<T: Default>() -> usize { size_of_val(&Holder(T::default())) }\npub fn turn() -> String { let n = held::<[u8; <Kind as Len>::LEN * 2]>(); format!(\"v1 {n}\") }\n";
+    let p = Live::start("length-gone", main, game);
+    p.expect("v1 8");
+    let gone = game.replace("held::<[u8; <Kind as Len>::LEN * 2]>()", "held::<u16>()").replace("v1", "v2");
+    p.save(&gone);
+    p.expect("v2 2");
+    p.save(&gone.replace("v2", "v3"));
+    p.expect("v3 2");
+    p.save(&game.replace("v1", "v4"));
+    p.expect("v4 8");
 }

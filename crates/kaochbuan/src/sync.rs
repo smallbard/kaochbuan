@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{
-            AtomicBool, AtomicPtr, AtomicUsize,
+            AtomicBool, AtomicPtr, AtomicU32, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -27,14 +27,6 @@ pub trait Word: Copy {
     /// # Safety
     /// `w` must come from `word`.
     unsafe fn from(w: usize) -> Self;
-}
-impl Word for u32 {
-    fn word(self) -> usize {
-        self as usize
-    }
-    unsafe fn from(w: usize) -> u32 {
-        w as u32
-    }
 }
 impl Word for usize {
     fn word(self) -> usize {
@@ -82,13 +74,32 @@ impl<T: Word> Default for Shared<T> {
         Shared(AtomicUsize::new(0), PhantomData)
     }
 }
-impl Shared<u32> {
+/// Counter of passes. All of them are side by side, away from what they count: a session that shares the code of its base
+/// would otherwise copy a page of it for almost each function that it runs.
+pub struct Count(&'static AtomicU32);
+impl Count {
     /// Counts a pass. Two threads may count only one: it is only a usage measurement.
     #[inline(always)]
     pub fn tick(&self) -> u32 {
-        let n = self.0.load(Relaxed) as u32 + 1;
-        self.0.store(n as usize, Relaxed);
+        let n = self.0.load(Relaxed) + 1;
+        self.0.store(n, Relaxed);
         n
+    }
+    #[inline(always)]
+    pub fn set(&self, n: u32) {
+        self.0.store(n, Relaxed);
+    }
+}
+impl Default for Count {
+    fn default() -> Self {
+        static FREE: Mutex<&[AtomicU32]> = Mutex::new(&[]);
+        let mut free = grab(&FREE);
+        if free.is_empty() {
+            *free = Box::leak((0..1 << 14).map(|_| AtomicU32::new(0)).collect());
+        }
+        let (first, rest) = free.split_first().expect("filled above");
+        *free = rest;
+        Count(first)
     }
 }
 

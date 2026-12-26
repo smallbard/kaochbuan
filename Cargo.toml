@@ -13,6 +13,7 @@ publish = false
 anyhow = "1"
 base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 cfg = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21", features = ["syntax"] }
+intern = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 hir = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 hir-def = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 hir-expand = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }

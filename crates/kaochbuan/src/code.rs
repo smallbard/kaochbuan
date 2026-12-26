@@ -26,7 +26,7 @@ use crate::{
     interp::Machine,
     intrinsics::{self, NativeFn},
     opt::Ir,
-    sync::Shared,
+    sync::{Count, Shared},
     ty::Cx,
 };
 
@@ -467,7 +467,7 @@ pub struct Code<'db> {
     pub starts: Vec<u32>,
     pub locals: Vec<(u32, u32)>,
     /// Calls and loop turns since the translation.
-    pub hits: Shared<u32>,
+    pub hits: Count,
     /// Replaced by a reload: the active frames finish on it, without optimizing it.
     pub stale: Shared<bool>,
     pub entry: Shared<Option<&'db Entry<'db>>>,

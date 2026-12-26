@@ -11,6 +11,7 @@ use std::{
 };
 
 use base_db::Crate;
+use cfg::CfgOptions;
 use syntax::{
     AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind as K, SyntaxNode, WalkEvent,
     ast::{self, HasName, HasVisibility},
@@ -21,6 +22,8 @@ use vfs::FileId;
 /// Digest of a name.
 pub type Name = u32;
 pub const NONE: u32 = u32::MAX;
+/// What comes before the name of a macro, in place of the module.
+const MACRO: Name = 1;
 
 pub struct Row {
     pub start: u32,
@@ -29,26 +32,50 @@ pub struct Row {
     pub parent: u32,
     pub kind: K,
     pub name: Name,
+    public: bool,
     /// The same in both versions for the same item: its path, and its rank among those of the same name.
     pub key: u64,
     /// What its users see, and all its text. Comments do not count, except documentation, which macros can read.
     sig: u64,
     all: u64,
     /// Names in what its users see, then in the rest.
-    sig_ids: Box<[Name]>,
-    ids: Box<[Name]>,
+    sig_ids: Ids,
+    ids: Ids,
     about: Option<Box<Impl>>,
     /// `const fn`, or an item that contains implementations.
     is_const: bool,
     holds_impl: bool,
 }
+/// Names that a text writes, by the way it does, which tells what they can designate.
+#[derive(Default)]
+struct Ids {
+    /// Alone or at the start of a path.
+    bare: Box<[Name]>,
+    /// After `::`, with what comes before.
+    path: Box<[(Name, Name)]>,
+    /// Methods called with a dot.
+    call: Box<[Name]>,
+}
+impl Ids {
+    fn all(&self) -> impl Iterator<Item = Name> {
+        self.bare.iter().copied().chain(self.path.iter().map(|p| p.1)).chain(self.call.iter().copied())
+    }
+    /// Names of methods and associated constants.
+    fn members(&self) -> impl Iterator<Item = Name> {
+        self.path.iter().filter(|p| p.0 != MACRO).map(|p| p.1).chain(self.call.iter().copied())
+    }
+}
 struct Impl {
     of: Option<Name>,
     /// Its type; `None` if it can be any.
     head: Option<Name>,
+    /// It gives types or constants, that the code can use without naming it.
+    gives: bool,
 }
 struct Use {
     leaf: Name,
+    /// The name it has where it comes from.
+    last: Name,
     path: u64,
     public: bool,
     glob: bool,
@@ -58,6 +85,11 @@ pub struct Table {
     pub rows: Vec<Row>,
     uses: Vec<Use>,
     glob: bool,
+    /// Names that its imports write.
+    imported: HashSet<Name>,
+    /// Among them, those that can come from the imports of another module of the crate.
+    near: HashSet<Name>,
+    near_glob: bool,
 }
 
 pub fn name(s: &str) -> Name {
@@ -69,12 +101,103 @@ fn is_type(k: K) -> bool {
     matches!(k, K::STRUCT | K::ENUM | K::UNION)
 }
 
+/// How to read a text whose `cfg` are known: what they remove is not there. By default, they are only text.
+#[derive(Default)]
+pub struct Options<'a> {
+    pub cfg: Option<&'a CfgOptions>,
+    /// Macros that only put a `cfg` on the items that they receive, with its condition.
+    pub wrappers: HashMap<Name, String>,
+}
+impl Options<'_> {
+    /// Value of the condition of a `cfg`, without its parentheses.
+    fn is_on(&self, text: &str) -> Option<bool> {
+        Some(is_on(self.cfg?, text.trim()))
+    }
+    /// True if an attribute removes this node.
+    fn is_off(&self, n: &SyntaxNode) -> bool {
+        self.cfg.is_some()
+            && n.children().filter(|x| x.kind() == K::ATTR).any(|a| {
+                let t = a.text().to_string();
+                let inner = t.trim_start_matches(['#', '!', '[', ' ']);
+                inner
+                    .strip_prefix("cfg")
+                    .map(str::trim_start)
+                    .filter(|t| t.starts_with('('))
+                    .is_some_and(|t| self.is_on(within(t)) == Some(false))
+            })
+    }
+}
+/// What is between the parenthesis that starts this text and the one that closes it.
+fn within(t: &str) -> &str {
+    let mut depth = 0;
+    for (i, c) in t.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &t[1..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    t.get(1..).unwrap_or("")
+}
+/// The parts of a text that commas separate.
+fn parts(t: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut all) = (0, 0, vec![]);
+    for (i, c) in t.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                all.push(&t[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    all.push(&t[start..]);
+    all.into_iter().map(str::trim).filter(|p| !p.is_empty()).collect()
+}
+fn is_on(cfg: &CfgOptions, t: &str) -> bool {
+    let call =
+        |n: &str| t.strip_prefix(n).map(str::trim_start).filter(|t| t.starts_with('(')).map(|t| parts(within(t)));
+    if let Some(p) = call("all") {
+        return p.iter().all(|p| is_on(cfg, p));
+    }
+    if let Some(p) = call("any") {
+        return p.iter().any(|p| is_on(cfg, p));
+    }
+    if let Some(p) = call("not") {
+        return !p.iter().all(|p| is_on(cfg, p));
+    }
+    match t.split_once('=') {
+        Some((k, v)) => cfg.get_cfg_values(k.trim()).any(|x| x.as_str() == v.trim().trim_matches('"')),
+        None => t == "true" || cfg.get_cfg_keys().any(|x| x.as_str() == t),
+    }
+}
+/// Macros of this text that only put a `cfg` on the items that they receive.
+pub fn wrappers(text: &str, all: &mut HashMap<Name, String>) {
+    for (i, _) in text.match_indices("macro_rules!") {
+        let Some((n, rest)) = text[i + 12..].split_once('{') else { continue };
+        let body: String = rest.chars().take(600).filter(|c| !c.is_whitespace()).collect();
+        let Some(body) = body.strip_prefix("($($item:item)*)=>{$(") else { continue };
+        let Some((attrs, _)) = body.split_once("$item)*}") else { continue };
+        if let Some(c) = attrs.strip_prefix("#[cfg") {
+            all.insert(name(n.trim()), within(c).to_owned());
+        }
+    }
+}
+
 /// Digest of the text of `n`, without the nodes that `skip` designates.
-fn digest(n: &SyntaxNode, skip: &dyn Fn(&SyntaxNode) -> bool) -> u64 {
+fn digest(n: &SyntaxNode, o: &Options, skip: &dyn Fn(&SyntaxNode) -> bool) -> u64 {
     let mut h = DefaultHasher::new();
     let mut walk = n.preorder_with_tokens();
     while let Some(e) = walk.next() {
         match e {
+            WalkEvent::Enter(NodeOrToken::Node(c)) if &c != n && o.is_off(&c) => walk.skip_subtree(),
             WalkEvent::Enter(NodeOrToken::Node(c)) if &c != n && skip(&c) => {
                 walk.skip_subtree();
                 0u8.hash(&mut h);
@@ -85,26 +208,102 @@ fn digest(n: &SyntaxNode, skip: &dyn Fn(&SyntaxNode) -> bool) -> u64 {
                 if doc || !t.kind().is_trivia() {
                     t.text().hash(&mut h);
                 }
+                // `cfg!(..)`, `cfg_attr(..)`, or the arguments of a macro.
+                if o.cfg.is_some() && ["cfg", "cfg_attr"].contains(&t.text()) {
+                    let after: String = std::iter::successors(t.next_token(), |t| t.next_token())
+                        .take(200)
+                        .map(|t| t.text().to_string())
+                        .collect();
+                    let after = after.trim_start_matches(['!', ' ', '\n']);
+                    if after.starts_with('(') {
+                        let c = within(after);
+                        o.is_on(if t.text() == "cfg" { c } else { parts(c).first().copied().unwrap_or("") })
+                            .hash(&mut h);
+                    }
+                }
             }
             _ => {}
         }
     }
     h.finish()
 }
-fn idents(n: &SyntaxNode, skip: &dyn Fn(&SyntaxNode) -> bool, out: &mut Vec<Name>) {
-    let mut walk = n.preorder_with_tokens();
-    while let Some(e) = walk.next() {
-        match e {
-            WalkEvent::Enter(NodeOrToken::Node(c)) if &c != n && skip(&c) => walk.skip_subtree(),
-            WalkEvent::Enter(NodeOrToken::Token(t)) if t.kind() == K::IDENT => out.push(name(t.text())),
-            _ => {}
+#[derive(Default)]
+struct Found {
+    bare: Vec<Name>,
+    path: Vec<(Name, Name)>,
+    call: Vec<Name>,
+}
+impl Found {
+    fn set(mut self) -> Ids {
+        for v in [&mut self.bare, &mut self.call] {
+            v.sort();
+            v.dedup();
+        }
+        self.path.sort();
+        self.path.dedup();
+        Ids { bare: self.bare.into(), path: self.path.into(), call: self.call.into() }
+    }
+    /// Notes the names of `n`, except the one that each item, field or parameter gives itself. The fields do not count
+    /// either: their type leads to them. `defines`: a macro can make any item from the names it receives, so they all count.
+    fn read(&mut self, n: &SyntaxNode, o: &Options, skip: &dyn Fn(&SyntaxNode) -> bool, defines: bool) {
+        let mut tokens = vec![];
+        let mut walk = n.preorder_with_tokens();
+        while let Some(e) = walk.next() {
+            match e {
+                WalkEvent::Enter(NodeOrToken::Node(c)) if &c != n && (skip(&c) || o.is_off(&c)) => {
+                    walk.skip_subtree();
+                    tokens.push(None);
+                }
+                WalkEvent::Enter(NodeOrToken::Token(t)) if !t.kind().is_trivia() => tokens.push(Some(t)),
+                _ => {}
+            }
+        }
+        // In the arguments of a macro, `::` and `..` are two tokens.
+        let text = |i: usize| tokens.get(i).and_then(|t| t.as_ref()).map_or("", |t| t.text());
+        let path = |i: usize| match text(i) {
+            "::" => 1,
+            ":" if i > 0 && text(i - 1) == ":" => 2,
+            _ => 0,
+        };
+        for (i, t) in tokens.iter().enumerate() {
+            let Some(t) = t.as_ref().filter(|t| t.kind() == K::IDENT) else { continue };
+            let is_new = t
+                .parent()
+                .filter(|p| p.kind() == K::NAME)
+                .and_then(|p| p.parent())
+                .is_some_and(|p| p.kind() != K::IDENT_PAT);
+            // Nor do the parameters of a macro: `$name`.
+            if is_new || i > 0 && text(i - 1) == "$" {
+                continue;
+            }
+            let me = name(t.text());
+            let follows = text(i + 1) == "::" || text(i + 1) == ":" && text(i + 2) == ":";
+            let before = if i > 0 { path(i - 1) } else { 0 };
+            let called = text(i + 1) == "!" && text(i + 2) != "=";
+            if called {
+                self.path.push((MACRO, me));
+            } else if t.parent_ancestors().any(|p| p.kind() == K::USE_TREE) {
+                self.path.push((0, me));
+            } else if before > 0 {
+                let q = i.checked_sub(1 + before).map_or(0, |q| match text(q) {
+                    "" => 0,
+                    ">" => name("Self"),
+                    t => name(t),
+                });
+                self.path.push((q, me));
+            } else if i > 0 && text(i - 1) == "." && !(i > 1 && text(i - 2) == ".") {
+                if follows || text(i + 1) == "(" {
+                    self.call.push(me);
+                }
+            } else if defines || follows || text(i + 1) != ":" {
+                self.bare.push(me);
+            }
         }
     }
 }
-fn set(mut v: Vec<Name>) -> Box<[Name]> {
-    v.sort();
-    v.dedup();
-    v.into()
+/// Visible from the other crates.
+fn is_public(v: Option<ast::Visibility>) -> bool {
+    v.is_some_and(|v| v.syntax().text() == "pub")
 }
 /// Test code is not part of the program.
 fn is_test(n: &SyntaxNode) -> bool {
@@ -116,11 +315,17 @@ fn is_test(n: &SyntaxNode) -> bool {
 
 impl Table {
     pub fn of(text: &str) -> Table {
+        Table::with(text, &Options::default())
+    }
+    pub fn with(text: &str, o: &Options) -> Table {
         let file = SourceFile::parse(text, Edition::CURRENT).tree();
         let mut t = Table::default();
+        if o.is_off(file.syntax()) {
+            return t;
+        }
         let mut h = DefaultHasher::new();
         for a in file.syntax().children().filter(|n| n.kind() == K::ATTR) {
-            digest(&a, &|_| false).hash(&mut h);
+            digest(&a, o, &|_| false).hash(&mut h);
         }
         let sig = h.finish();
         t.rows.push(Row {
@@ -129,23 +334,24 @@ impl Table {
             parent: NONE,
             kind: K::SOURCE_FILE,
             name: 0,
+            public: true,
             key: 0,
             sig,
             all: sig,
-            sig_ids: [].into(),
-            ids: [].into(),
+            sig_ids: Default::default(),
+            ids: Default::default(),
             about: None,
             is_const: false,
             holds_impl: false,
         });
-        t.walk(file.syntax(), 0, &mut HashMap::new());
+        t.walk(file.syntax(), 0, o, &mut HashMap::new());
         t
     }
-    fn walk(&mut self, n: &SyntaxNode, parent: u32, ranks: &mut HashMap<u64, u32>) {
+    fn walk(&mut self, n: &SyntaxNode, parent: u32, o: &Options, ranks: &mut HashMap<u64, u32>) {
         for c in n.children() {
             let kind = c.kind();
             if matches!(kind, K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST) {
-                self.walk(&c, parent, ranks);
+                self.walk(&c, parent, o, ranks);
                 continue;
             }
             if !matches!(
@@ -167,11 +373,38 @@ impl Table {
                     | K::TYPE_ALIAS
                     | K::EXTERN_BLOCK
             ) || is_test(&c)
+                || o.is_off(&c)
             {
                 continue;
             }
+            if !o.wrappers.is_empty() && matches!(kind, K::MACRO_RULES | K::MACRO_CALL) {
+                let n = if kind == K::MACRO_RULES {
+                    c.children().find_map(ast::Name::cast).map(|n| name(n.text()))
+                } else {
+                    ast::MacroCall::cast(c.clone())
+                        .and_then(|m| m.path()?.segment()?.name_ref())
+                        .map(|n| name(n.text()))
+                };
+                if let Some(cond) = n.and_then(|n| o.wrappers.get(&n)) {
+                    if kind == K::MACRO_CALL
+                        && o.is_on(cond) != Some(false)
+                        && let Some(items) = c.children().find(|x| x.kind() == K::TOKEN_TREE)
+                    {
+                        let t = items.text().to_string();
+                        self.walk(
+                            SourceFile::parse(&t[1..t.len().saturating_sub(1).max(1)], Edition::CURRENT)
+                                .tree()
+                                .syntax(),
+                            parent,
+                            o,
+                            ranks,
+                        );
+                    }
+                    continue;
+                }
+            }
             if let Some(u) = ast::Use::cast(c.clone()) {
-                let public = u.visibility().is_some();
+                let public = is_public(u.visibility());
                 if let Some(t) = u.use_tree() {
                     self.uses(&t, "", public);
                 }
@@ -184,7 +417,14 @@ impl Table {
                     .map(|n| n.text().to_string())
                     .or_else(|| x.name_ref().map(|n| n.text().to_string()))
                     .unwrap_or_default();
-                self.uses.push(Use { leaf: name(&n), path: digest(&c, &|_| false), public: true, glob: false });
+                self.imported.insert(name(&n));
+                self.uses.push(Use {
+                    leaf: name(&n),
+                    last: name(&n),
+                    path: digest(&c, o, &|_| false),
+                    public: true,
+                    glob: false,
+                });
                 continue;
             }
             let is_body = |x: &SyntaxNode| x.kind() == K::BLOCK_EXPR && x.parent().as_ref() == Some(&c);
@@ -209,10 +449,10 @@ impl Table {
                     .map_or_default(|p| p.syntax().text().to_string()),
                 _ => c.children().find_map(ast::Name::cast).map_or_default(|n| n.text().to_string()),
             };
-            let all = digest(&c, &|_| false);
-            let mut sig = digest(&c, &hidden);
-            let (mut sig_ids, mut ids) = (vec![], vec![]);
-            idents(&c, &hidden, &mut sig_ids);
+            let all = digest(&c, o, &|_| false);
+            let mut sig = digest(&c, o, &hidden);
+            let (mut sig_ids, mut ids) = (Found::default(), Found::default());
+            sig_ids.read(&c, o, &hidden, kind == K::MACRO_CALL);
             let mut about = None;
             match kind {
                 K::FN => {
@@ -223,7 +463,7 @@ impl Table {
                     {
                         sig = all;
                     }
-                    idents(&c, &|x| !is_body(x) && x.parent().as_ref() == Some(&c), &mut ids);
+                    ids.read(&c, o, &|x| !is_body(x) && x.parent().as_ref() == Some(&c), false);
                     // The lengths of the arrays decide the types: what computes them counts even without a call.
                     for a in
                         c.descendants().filter(|x| matches!(x.kind(), K::ARRAY_TYPE | K::ARRAY_EXPR | K::CONST_ARG))
@@ -233,7 +473,7 @@ impl Table {
                             .filter(|x| ast::Expr::can_cast(x.kind()) || x.kind() == K::CONST_ARG)
                             .skip((a.kind() == K::ARRAY_EXPR) as usize)
                         {
-                            idents(&x, &|_| false, &mut sig_ids);
+                            sig_ids.read(&x, o, &|_| false, false);
                         }
                     }
                 }
@@ -265,14 +505,19 @@ impl Table {
                         about = Some(Box::new(Impl {
                             of: i.trait_().map(|t| path(Some(t)).unwrap_or(0)),
                             head: path(i.self_ty()).filter(|h| !params.contains(h)),
+                            gives: c
+                                .children()
+                                .filter(|x| x.kind() == K::ASSOC_ITEM_LIST)
+                                .flat_map(|l| l.children())
+                                .any(|x| matches!(x.kind(), K::TYPE_ALIAS | K::CONST)),
                         }));
                         if i.trait_().is_some()
                             && let Some(l) = c.children().find(|x| x.kind() == K::ASSOC_ITEM_LIST)
                         {
                             // Which defaults of the trait it replaces, and its types.
                             let mut h = DefaultHasher::new();
-                            (sig, digest(&l, &|x| x.kind() == K::FN || x.kind() == K::CONST)).hash(&mut h);
-                            for x in l.children() {
+                            (sig, digest(&l, o, &|x| x.kind() == K::FN || x.kind() == K::CONST)).hash(&mut h);
+                            for x in l.children().filter(|x| !o.is_off(x)) {
                                 if let Some(n) = x.children().find_map(ast::Name::cast) {
                                     n.text().hash(&mut h);
                                 }
@@ -281,7 +526,7 @@ impl Table {
                         }
                     }
                 }
-                K::TRAIT => idents(&c, &|_| false, &mut ids),
+                K::TRAIT => ids.read(&c, o, &|_| false, false),
                 _ => {}
             }
             let named = if kind == K::MACRO_CALL { 0 } else { name(&header) };
@@ -302,17 +547,19 @@ impl Table {
                 parent,
                 kind,
                 name: named,
+                public: is_public(c.children().find_map(ast::Visibility::cast))
+                    || matches!(kind, K::MACRO_RULES | K::MACRO_DEF | K::MACRO_CALL),
                 key,
                 sig,
                 all,
-                sig_ids: set(sig_ids),
-                ids: set(ids),
+                sig_ids: sig_ids.set(),
+                ids: ids.set(),
                 about,
                 is_const: kind == K::FN && ast::Fn::cast(c.clone()).is_some_and(|f| f.const_token().is_some()),
                 holds_impl: !container && c.descendants().any(|x| x.kind() == K::IMPL),
             });
             if container {
-                self.walk(&c, me, ranks);
+                self.walk(&c, me, o, ranks);
             }
         }
     }
@@ -327,6 +574,8 @@ impl Table {
         }
         let glob = t.star_token().is_some();
         self.glob |= glob;
+        let near = ["::super", "::crate", "::self"].iter().any(|p| path.starts_with(p));
+        self.near_glob |= glob && near;
         let last = path.trim_end_matches("::self").rsplit("::").next().unwrap_or_default();
         let leaf = match t.rename() {
             Some(r) => r.name().map_or("_".into(), |n| n.text().to_string()),
@@ -334,7 +583,17 @@ impl Table {
         };
         let mut h = DefaultHasher::new();
         (&path, &leaf, public, glob).hash(&mut h);
-        self.uses.push(Use { leaf: name(&leaf), path: h.finish(), public, glob });
+        self.imported.extend([name(&leaf), name(last)]);
+        if near {
+            self.near.extend([name(&leaf), name(last)]);
+        }
+        self.uses.push(Use { leaf: name(&leaf), last: name(last), path: h.finish(), public, glob });
+    }
+    /// True if nothing distinguishes them.
+    pub fn same(&self, o: &Table) -> bool {
+        self.rows.len() == o.rows.len()
+            && self.rows.iter().zip(&o.rows).all(|(a, b)| (a.key, a.sig, a.all) == (b.key, b.sig, b.all))
+            && self.uses.iter().map(|u| u.path).eq(o.uses.iter().map(|u| u.path))
     }
     /// Innermost item at this place.
     pub fn at(&self, offset: u32) -> u32 {
@@ -343,6 +602,62 @@ impl Table {
     pub fn keys(&self) -> HashMap<u64, u32> {
         self.rows.iter().enumerate().map(|(i, r)| (r.key, i as u32)).collect()
     }
+}
+/// True if two states of a crate, whose texts are the same but not the `cfg`, only differ by items added or removed and by
+/// the bodies of functions: what uses the rest sees no difference, whatever the crate. The files that are not in one of the
+/// states have an empty table there.
+pub fn only_adds(files: &[(&Table, &Table)]) -> bool {
+    let (mut gone, mut come) = (HashSet::new(), HashSet::new());
+    let mut globs = [false; 2];
+    for (a, b) in files {
+        let (ka, kb) = (a.keys(), b.keys());
+        let mut mine = [HashSet::new(), HashSet::new()];
+        for (k, i) in &ka {
+            let (x, Some(y)) = (&a.rows[*i as usize], kb.get(k).map(|i| &b.rows[*i as usize])) else { continue };
+            // The value of a static is only read through it.
+            if (x.sig != y.sig && x.kind != K::STATIC) || x.is_const && x.all != y.all {
+                return false;
+            }
+        }
+        for (t, other, set, glob) in [(a, &kb, &mut gone, 0), (b, &ka, &mut come, 1)] {
+            for r in t.rows.iter().skip(1).filter(|r| !other.contains_key(&r.key)) {
+                // The language itself looks at these, unless the type came or went with them.
+                let with_type =
+                    |h: Name| t.rows.iter().any(|x| is_type(x.kind) && x.name == h && !other.contains_key(&x.key));
+                if r.about.as_ref().is_some_and(|i| {
+                    i.of.is_some_and(|t| t == name("Drop") || t == name("Copy")) && !i.head.is_some_and(with_type)
+                }) {
+                    return false;
+                }
+                if t.rows.get(r.parent as usize).is_none_or(|p| !matches!(p.kind, K::IMPL | K::TRAIT))
+                    && !matches!(r.kind, K::IMPL | K::MACRO_CALL)
+                {
+                    set.insert(r.name);
+                }
+                // It can make anything.
+                if r.kind == K::MACRO_CALL {
+                    set.extend(r.sig_ids.bare.iter().filter(|n| !common(**n)));
+                }
+            }
+            let paths: HashSet<u64> = if glob == 0 { b } else { a }.uses.iter().map(|u| u.path).collect();
+            for u in t.uses.iter().filter(|u| !paths.contains(&u.path)) {
+                if u.glob {
+                    globs[glob] = true;
+                } else {
+                    mine[glob].insert(u.leaf);
+                    if u.public {
+                        set.insert(u.leaf);
+                    }
+                }
+            }
+        }
+        // An import, even private, reaches the modules of the file.
+        if mine[0].iter().any(|n| mine[1].contains(n) || come.contains(n)) || mine[1].iter().any(|n| gone.contains(n)) {
+            return false;
+        }
+    }
+    // The same name now leads elsewhere.
+    gone.is_disjoint(&come) && globs != [true; 2]
 }
 /// Tables of these texts, with several threads.
 pub fn tables(texts: &[(FileId, Arc<str>)]) -> Vec<(FileId, Table)> {
@@ -370,19 +685,53 @@ pub fn tables(texts: &[(FileId, Arc<str>)]) -> Vec<(FileId, Table)> {
 /// What changed between two versions, by the names that can lead to it.
 #[derive(Default)]
 pub struct Diff {
-    /// Anyone who writes these names is concerned: aliases, constants, macros, traits, re-exports.
-    names: HashSet<Name>,
+    /// Whoever these names lead to is concerned: aliases, constants, traits, re-exports, with the files that define them.
+    names: Names,
     /// Same thing, but only outside the bodies: elsewhere, the call or the constant is known.
-    outside: HashSet<Name>,
-    /// Items added or removed: they can hide others for whoever imports `*`.
-    free: HashSet<Name>,
-    /// Methods added or removed, and the types that have them.
-    methods: HashMap<Name, HashSet<Option<Name>>>,
+    outside: Names,
+    /// Imports that only the modules of the crate can use in their turn: `use super::Name`.
+    inner: Names,
+    /// Their names lead to them without any import.
+    macros: Names,
+    pub scope: Scope,
+    /// Items added: they can hide others for whoever imports `*`.
+    free: Names,
+    /// Methods added and associated constants changed, the types that have them, and their trait if it is of the workspace.
+    methods: HashMap<Name, HashSet<(Option<Name>, Option<Name>)>>,
     types: HashSet<Name>,
     traits: HashSet<Name>,
+    /// All the types of the workspace, unless a module has the same name: `Type::NAME` does not lead to a free item.
+    known: HashSet<Name>,
+    /// All the types. A macro can make others.
+    types_of: HashSet<Name>,
     files: HashMap<FileId, Local>,
     /// New dependencies of a crate.
     pub crates: HashMap<Crate, HashSet<Name>>,
+}
+/// Names, with the files where what they designate changed, and whether another crate can see it.
+#[derive(Default)]
+struct Names(HashMap<Name, HashMap<FileId, bool>>);
+impl Names {
+    fn add(&mut self, n: Name, f: FileId, public: bool) {
+        *self.0.entry(n).or_default().entry(f).or_default() |= public;
+    }
+    fn has(&self, n: Name, f: FileId) -> bool {
+        self.0.get(&n).is_some_and(|s| s.contains_key(&f))
+    }
+}
+/// Crates of the files, by number, and those that each crate uses, itself included. A file that is not there can see and be
+/// seen from everywhere; one without a crate belonged to one that is gone, which nothing can name any more.
+#[derive(Default)]
+pub struct Scope {
+    pub crates: HashMap<FileId, Vec<u32>>,
+    pub uses: Vec<HashSet<u32>>,
+}
+impl Scope {
+    /// True if code of the file `f` can name what the file `from` defines.
+    fn sees(&self, f: FileId, from: FileId, public: bool) -> bool {
+        let (Some(a), Some(b)) = (self.crates.get(&f), self.crates.get(&from)) else { return true };
+        a.iter().any(|a| b.iter().any(|b| a == b || public && self.uses[*a as usize].contains(b)))
+    }
 }
 #[derive(Default)]
 struct Local {
@@ -478,23 +827,20 @@ fn common(t: Name) -> bool {
     })
     .contains(&t)
 }
-fn hit(ids: &[Name], set: &HashSet<Name>) -> bool {
-    if set.len() < ids.len() {
-        set.iter().any(|n| ids.binary_search(n).is_ok())
-    } else {
-        ids.iter().any(|n| set.contains(n))
-    }
-}
 
 impl Diff {
     /// `old`: all the files of the old version. `new`: those whose text changed, empty if they are gone.
-    pub fn new(old: &HashMap<FileId, Table>, new: &HashMap<FileId, Table>) -> Diff {
-        let mut d = Diff::default();
-        let (none, mut types, mut traits) = (Table::default(), HashSet::new(), HashMap::<Name, Vec<Name>>::new());
+    pub fn new(old: &HashMap<FileId, &Table>, new: &HashMap<FileId, &Table>, scope: Scope) -> Diff {
+        let mut d = Diff { scope, ..Default::default() };
+        let (none, mut types, mut modules, mut traits) =
+            (Table::default(), HashSet::new(), HashSet::new(), HashMap::<Name, Vec<Name>>::new());
         for t in old.values().chain(new.values()) {
             for r in &t.rows {
                 if is_type(r.kind) {
                     types.insert(r.name);
+                }
+                if r.kind == K::MODULE {
+                    modules.insert(r.name);
                 }
                 if r.kind == K::TRAIT {
                     traits.entry(r.name).or_default();
@@ -507,8 +853,10 @@ impl Diff {
                 }
             }
         }
-        for (f, b) in new {
-            let a = old.get(f).unwrap_or(&none);
+        d.known = types.difference(&modules).copied().collect();
+        d.types_of = types.clone();
+        for (f, b) in new.iter().map(|(f, b)| (f, *b)) {
+            let a = old.get(f).copied().unwrap_or(&none);
             let (ka, kb) = (a.keys(), b.keys());
             let pairs = ka
                 .iter()
@@ -530,11 +878,11 @@ impl Diff {
                 let both = || both.iter().flatten();
                 if both().any(|r| r.holds_impl) {
                     for r in both() {
-                        d.types.extend(r.sig_ids.iter().chain(&r.ids).filter(|n| types.contains(n)));
+                        d.types.extend(r.sig_ids.all().chain(r.ids.all()).filter(|n| types.contains(n)));
                     }
                 }
                 if both().any(|r| r.is_const) {
-                    d.outside.insert(r.name);
+                    d.outside.add(r.name, *f, both().any(|r| r.public));
                 }
                 if let (Some(x), Some(y)) = (x, y)
                     && x.sig == y.sig
@@ -548,70 +896,70 @@ impl Diff {
                 match r.kind {
                     K::SOURCE_FILE => {}
                     K::MACRO_RULES | K::MACRO_DEF => {
-                        d.names.insert(r.name);
+                        d.macros.add(r.name, *f, true);
                     }
                     K::TRAIT => {
-                        d.names.insert(r.name);
+                        d.names.add(r.name, *f, r.public);
                     }
                     K::IMPL => {
                         let i = r.about.as_ref().expect("impl");
                         let Some(tr) = i.of else { continue };
                         if let Some(m) = traits.get(&tr)
-                            && moved
+                            && x.is_none()
                         {
                             for m in m {
-                                d.methods.entry(*m).or_default().insert(i.head.filter(|h| types.contains(h)));
+                                d.methods.entry(*m).or_default().insert((i.head, Some(tr)));
                             }
                         }
-                        // Added, it only matters if the language itself, or the search for methods, looks at it.
-                        if x.is_none() && (traits.contains_key(&tr) || plain(tr)) {
+                        // Added, it only matters if the language itself, or the search for methods, looks at it. Removed, the
+                        // code that used it depends on its methods, which are gone.
+                        if moved && (x.is_none() || !i.gives) && (traits.contains_key(&tr) || plain(tr)) {
                             continue;
                         }
-                        let mine: Vec<_> =
-                            both().flat_map(|r| r.sig_ids.iter()).filter(|n| types.contains(n)).copied().collect();
+                        let mine: Vec<_> = both().flat_map(|r| r.sig_ids.all()).filter(|n| types.contains(n)).collect();
                         if mine.is_empty() {
                             d.traits.insert(tr);
-                            d.names.insert(tr);
+                            d.macros.add(tr, *f, true);
                         }
                         d.types.extend(mine);
                     }
                     K::MACRO_CALL => {
-                        for n in both().flat_map(|r| r.sig_ids.iter()).copied().filter(|n| !common(*n)) {
+                        for n in both().flat_map(|r| r.sig_ids.bare.iter()).copied().filter(|n| !common(*n)) {
                             if types.contains(&n) {
                                 d.types.insert(n);
                             }
-                            d.free.insert(n);
-                            d.names.insert(n);
+                            d.free.add(n, *f, true);
+                            d.names.add(n, *f, true);
+                            d.macros.add(n, *f, true);
                         }
                     }
                     // Those of an implementation are part of its signature.
                     K::TYPE_ALIAS if member => {}
                     K::FN | K::CONST if member => {
                         if r.kind == K::CONST {
-                            d.outside.insert(r.name);
+                            d.outside.add(r.name, *f, true);
                             // `<T as Trait>::SIZE`, in a type, only names the trait.
                             if let Some(tr) = of.and_then(|i| i.of) {
                                 d.traits.insert(tr);
                                 d.types.extend(of.and_then(|i| i.head).filter(|h| types.contains(h)));
                             }
                         }
-                        if moved || r.kind == K::CONST {
-                            d.methods
-                                .entry(r.name)
-                                .or_default()
-                                .insert(of.and_then(|i| i.head).filter(|h| types.contains(h)));
+                        // Removed, the code that called it depends on it.
+                        if x.is_none() || r.kind == K::CONST {
+                            let tr = of.map_or(parent.map(|p| p.name), |i| i.of).filter(|t| traits.contains_key(t));
+                            d.methods.entry(r.name).or_default().insert((of.and_then(|i| i.head), tr));
                         }
                     }
                     k => {
                         if matches!(k, K::TYPE_ALIAS | K::CONST) {
-                            d.names.insert(r.name);
+                            d.names.add(r.name, *f, r.public);
                         }
                         if k == K::STATIC {
-                            d.outside.insert(r.name);
+                            d.outside.add(r.name, *f, r.public);
                         }
                         d.files.entry(*f).or_default().names.insert(r.name);
-                        if moved {
-                            d.free.insert(r.name);
+                        if x.is_none() {
+                            d.free.add(r.name, *f, r.public);
                         }
                     }
                 }
@@ -625,9 +973,9 @@ impl Diff {
                     l.names.insert(u.leaf);
                     // An imported trait brings methods into scope without being named again.
                     let named = || {
-                        t.rows
-                            .iter()
-                            .any(|r| r.sig_ids.binary_search(&u.leaf).is_ok() || r.ids.binary_search(&u.leaf).is_ok())
+                        t.rows.iter().any(|r| {
+                            r.sig_ids.bare.binary_search(&u.leaf).is_ok() || r.ids.bare.binary_search(&u.leaf).is_ok()
+                        })
                     };
                     if u.glob
                         || u.leaf == name("_")
@@ -638,40 +986,123 @@ impl Diff {
                     if let Some(m) = traits.get(&u.leaf) {
                         l.names.extend(m);
                     }
-                    if u.public && u.glob {
-                        d.free.extend(old.get(f).into_iter().chain([b]).flat_map(|t| t.rows.iter().map(|r| r.name)));
+                    if u.public && u.glob && !gone {
+                        for r in old.get(f).copied().into_iter().chain([b]).flat_map(|t| &t.rows) {
+                            d.free.add(r.name, *f, true);
+                        }
                     }
-                    if u.public && gone {
-                        d.names.insert(u.leaf);
-                    } else if u.public {
-                        d.free.insert(u.leaf);
+                    if gone {
+                        if u.public { &mut d.names } else { &mut d.inner }.add(u.leaf, *f, u.public);
+                    } else {
+                        d.free.add(u.leaf, *f, u.public);
                     }
                 }
             }
         }
         // An alias of a changed alias also changes.
-        let through: Vec<&Row> = old
+        let through: Vec<_> = old
             .iter()
-            .flat_map(|(f, t)| t.rows.iter().map(move |r| (f, t, r)))
+            .flat_map(|(f, t)| t.rows.iter().map(move |r| (*f, *t, r)))
             .filter(|(_, t, r)| {
                 matches!(r.kind, K::TYPE_ALIAS | K::CONST | K::MACRO_RULES | K::MACRO_DEF)
                     && t.rows.get(r.parent as usize).is_none_or(|p| !matches!(p.kind, K::IMPL | K::TRAIT))
                     && r.name != name("_")
             })
-            .map(|x| x.2)
+            .collect();
+        let renamed: Vec<_> = old
+            .iter()
+            .flat_map(|(f, t)| t.uses.iter().map(move |u| (*f, u)))
+            .filter(|(_, u)| u.leaf != u.last && !u.glob)
             .collect();
         loop {
-            let more: Vec<Name> = through
+            let is_macro = |r: &Row| matches!(r.kind, K::MACRO_RULES | K::MACRO_DEF);
+            let mut more: Vec<(Name, FileId, bool, bool)> = through
                 .iter()
-                .filter(|r| !d.names.contains(&r.name) && (hit(&r.sig_ids, &d.names) || hit(&r.sig_ids, &d.outside)))
-                .map(|r| r.name)
+                .filter(|(f, t, r)| {
+                    if is_macro(r) {
+                        // What a macro writes is looked for where it is called.
+                        !d.macros.has(r.name, *f)
+                            && r.sig_ids
+                                .all()
+                                .any(|n| [&d.names, &d.outside, &d.macros].iter().any(|s| d.anywhere(s, *f, &n)))
+                    } else {
+                        !d.names.has(r.name, *f) && d.reaches(*f, t, &r.sig_ids)
+                    }
+                })
+                .map(|(f, _, r)| (r.name, *f, r.public, is_macro(r)))
                 .collect();
+            more.extend(
+                renamed
+                    .iter()
+                    .filter(|(f, u)| !d.names.has(u.leaf, *f) && d.anywhere(&d.names, *f, &u.last))
+                    .map(|(f, u)| (u.leaf, *f, u.public, false)),
+            );
             if more.is_empty() {
                 break;
             }
-            d.names.extend(more);
+            for (n, f, public, is_macro) in more {
+                if is_macro { &mut d.macros } else { &mut d.names }.add(n, f, public);
+            }
         }
         d
+    }
+    /// True if these names can lead to an item of the set, outside implementations.
+    fn free_in(&self, ids: &Ids, set: impl Fn(&Name) -> bool) -> bool {
+        ids.bare.iter().any(&set)
+            || ids.path.iter().any(|(q, n)| set(n) && !self.known.contains(q) && *q != name("Self"))
+    }
+    /// True if this name can designate one of these items in the file `f`.
+    fn anywhere(&self, set: &Names, f: FileId, n: &Name) -> bool {
+        set.0.get(n).is_some_and(|s| s.iter().any(|(from, public)| self.scope.sees(f, *from, *public)))
+    }
+    /// True if a `*` can bring one of the items added or removed.
+    fn brought(&self, f: FileId, t: &Table, n: &Name) -> bool {
+        t.glob
+            && self.free.0.get(n).is_some_and(|s| {
+                s.iter().any(|(from, public)| (*public || t.near_glob) && self.scope.sees(f, *from, *public))
+            })
+    }
+    /// Same thing, for a name that is alone: it comes from the file itself or from its imports.
+    fn alone(&self, set: &Names, f: FileId, t: &Table, n: &Name) -> bool {
+        set.has(*n, f) || (t.glob || t.imported.contains(n)) && self.anywhere(set, f, n)
+    }
+    /// True if these names lead to something that acts wherever it is written.
+    fn named(&self, f: FileId, t: &Table, ids: &Ids) -> bool {
+        self.free_in(ids, |n| self.anywhere(&self.macros, f, n))
+            || ids
+                .bare
+                .iter()
+                .any(|n| self.alone(&self.names, f, t, n) || t.near.contains(n) && self.anywhere(&self.inner, f, n))
+            || ids.path.iter().any(|(q, n)| {
+                !self.known.contains(q)
+                    && *q != name("Self")
+                    && (self.anywhere(&self.names, f, n) || self.anywhere(&self.inner, f, n))
+            })
+    }
+    /// True if what these names tell from the outside changed.
+    fn reaches(&self, f: FileId, t: &Table, ids: &Ids) -> bool {
+        self.named(f, t, ids)
+            || ids.bare.iter().any(|n| self.alone(&self.outside, f, t, n))
+            || ids.members().any(|n| self.anywhere(&self.outside, f, &n))
+    }
+    /// Types on which this method, called by an item, changed. That of a trait is only found where the trait is named.
+    fn heads(&self, t: &Table, r: &Row, n: Name) -> impl Iterator<Item = Option<Name>> {
+        let named = move |tr: &Name| {
+            t.glob
+                || t.imported.contains(tr)
+                || r.sig_ids.all().chain(r.ids.all()).any(|x| x == *tr)
+                || t.rows.iter().any(|r| r.kind == K::TRAIT && r.name == *tr)
+        };
+        self.methods
+            .get(&n)
+            .into_iter()
+            .flatten()
+            .filter(move |x| x.1.as_ref().is_none_or(named))
+            .map(|x| x.0.filter(|h| self.types_of.contains(h)))
+    }
+    /// Methods added, with the types that have them and their trait.
+    pub fn methods(&self) -> impl Iterator<Item = (Name, Option<Name>, Option<Name>)> {
+        self.methods.iter().flat_map(|(m, on)| on.iter().map(|x| (*m, x.0, x.1)))
     }
     /// Fate of the item `i` of this file, whose text may not have changed.
     pub fn fate(
@@ -699,7 +1130,7 @@ impl Diff {
                 }
             }
             // The implementation or the module around an item says how its names are to be read.
-            if hit(&p.sig_ids, &self.names) || hit(&p.sig_ids, &self.outside) {
+            if self.reaches(f, old, &p.sig_ids) {
                 return LOST;
             }
             at = p.parent;
@@ -708,24 +1139,22 @@ impl Diff {
             return LOST;
         }
         // Its own name does not make an item depend on itself.
-        let scope = |ids: &[Name]| {
-            ids.iter().any(|n| {
+        let scope = |ids: &Ids| {
+            self.free_in(ids, |n| {
                 *n != r.name
                     && (local.is_some_and(|l| l.names.contains(n))
-                        || old.glob && self.free.contains(n)
+                        || self.brought(f, old, n)
                         || krates.iter().any(|k| self.crates.get(k).is_some_and(|s| s.contains(n))))
             })
         };
         fate.sig = scope(&r.sig_ids) || local.is_some_and(|l| l.whole) && r.kind != K::FN;
-        fate.body |= fate.sig || scope(&r.ids) || hit(&r.ids, &self.names) || local.is_some_and(|l| l.whole);
+        fate.body |= fate.sig || scope(&r.ids) || self.named(f, old, &r.ids) || local.is_some_and(|l| l.whole);
         if fate.body {
             return fate;
         }
         let mut heads: HashSet<Option<Name>> = HashSet::new();
-        for n in r.sig_ids.iter().chain(&r.ids) {
-            if let Some(h) = self.methods.get(n) {
-                heads.extend(h);
-            }
+        for n in r.sig_ids.members().chain(r.ids.members()) {
+            heads.extend(self.heads(old, r, n));
         }
         if heads.contains(&None) {
             fate.body = true;
@@ -734,6 +1163,9 @@ impl Diff {
         }
         fate
     }
+}
+pub fn refs(t: &HashMap<FileId, Table>) -> HashMap<FileId, &Table> {
+    t.iter().map(|(f, t)| (*f, t)).collect()
 }
 /// Adds the tables that are missing or whose text changed; returns the files concerned.
 pub fn refresh(
@@ -785,7 +1217,7 @@ mod tests {
         let table = |v: &[&str]| v.iter().enumerate().map(|(i, t)| (id(i), Table::of(t))).collect::<HashMap<_, _>>();
         let (a, mut b) = (table(old), table(new));
         b.retain(|f, _| old.get(f.index() as usize) != new.get(f.index() as usize));
-        let d = Diff::new(&a, &b);
+        let d = Diff::new(&refs(&a), &refs(&b), Scope::default());
         items
             .iter()
             .map(|n| {
@@ -852,6 +1284,59 @@ mod tests {
         );
     }
     #[test]
+    fn options() {
+        let cfg = |features: &[&str]| {
+            let mut c = CfgOptions::default();
+            for f in features {
+                c.insert_key_value(intern::Symbol::intern("feature"), intern::Symbol::intern(f));
+            }
+            c
+        };
+        let (a, b) = (cfg(&["io", "net"]), cfg(&["io"]));
+        let only = |text: &str| {
+            let mut w = HashMap::new();
+            wrappers(text, &mut w);
+            let t = [&a, &b].map(|c| Table::with(text, &Options { cfg: Some(c), wrappers: w.clone() }));
+            (t[0].same(&t[1]), only_adds(&[(&t[0], &t[1])]))
+        };
+        assert_eq!(only("#[cfg(feature = \"io\")] struct S; #[cfg(not(feature = \"other\"))] fn f() {}"), (true, true));
+        assert_eq!(
+            only(
+                "struct S; #[cfg(any(feature = \"net\", unix))] impl S { fn f() {} } #[cfg(feature = \"net\")] pub mod x;"
+            ),
+            (false, true)
+        );
+        assert_eq!(only("struct S { #[cfg(all(feature = \"net\", feature = \"io\"))] a: u8 }"), (false, false));
+        assert_eq!(only("fn f() { if cfg!(feature = \"net\") { 1 } else { 2 } }"), (false, true));
+        assert_eq!(only("const fn f() { if cfg!(feature = \"net\") { 1 } else { 2 } }"), (false, false));
+        assert_eq!(only("#[cfg_attr(feature = \"net\", repr(C))] struct S;"), (false, false));
+        assert_eq!(
+            only("#[cfg(feature = \"net\")] type A = u8; #[cfg(not(feature = \"net\"))] use b::A;"),
+            (false, false)
+        );
+        assert_eq!(
+            only("#[cfg(feature = \"net\")] type A = u8; #[cfg(not(feature = \"net\"))] pub use b::A;"),
+            (false, false)
+        );
+        assert_eq!(
+            only("struct S; #[cfg(feature = \"net\")] impl Drop for S { fn drop(&mut self) {} }"),
+            (false, false)
+        );
+        assert_eq!(
+            only(
+                "#[cfg(feature = \"net\")] struct S; #[cfg(feature = \"net\")] impl Drop for S { fn drop(&mut self) {} }"
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            only(
+                "macro_rules! cfg_net { ($($item:item)*) => { $( #[cfg(feature = \"net\")] #[cfg_attr(docsrs, doc(cfg(feature = \"net\")))] $item )* } } cfg_net! { pub mod net; }"
+            ),
+            (false, true)
+        );
+        assert_eq!(only("cfg_other! { #[cfg(feature = \"net\")] struct S; }"), (false, false));
+    }
+    #[test]
     fn imports() {
         let (a, b) = ("use x::One; fn f() { One::go() } fn g() { 1.min(2) }", "pub use x::One; pub use y::Two;");
         assert_eq!(fates(&[a, b], &["use y::One; fn f() { One::go() } fn g() { 1.min(2) }", b], &["f", "g"]), "bn");
@@ -861,6 +1346,12 @@ mod tests {
             "bb"
         );
         assert_eq!(fates(&[a, b], &[a, "pub use z::One; pub use y::Two;"], &["f", "g"]), "bn");
+        // The import of a parent module, even private.
+        let (a, b) = (
+            "use super::One; use x::Two; fn f() { One::go() } fn g() { Two::go() } fn h() { super::Two::go() }",
+            "use x::One; use x::Two;",
+        );
+        assert_eq!(fates(&[a, b], &[a, "use y::One; use y::Two;"], &["f", "g", "h"]), "bnb");
         // A new item hides what a `*` brought.
         let a = "use crate::b::*; fn f() { go() } fn g() { stop() }";
         assert_eq!(fates(&[a, ""], &[a, "pub fn go() {}"], &["f", "g"]), "bn");
@@ -868,7 +1359,7 @@ mod tests {
     #[test]
     fn implementations() {
         let (a, b) = (
-            "fn f(s: S) { s.go() } fn g(s: S) { s.stop() } struct S; struct T;",
+            "use crate::b::Go; fn f(s: S) { s.go() } fn g(s: S) { s.stop() } struct S; struct T;",
             "trait Go { fn go(&self) {} type Out; } impl Go for S { type Out = u8; }",
         );
         let to = |b: &str| {

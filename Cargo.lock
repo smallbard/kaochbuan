@@ -804,6 +804,7 @@ dependencies = [
  "hir-expand",
  "hir-ty",
  "ide-db",
+ "intern",
  "la-arena",
  "libc",
  "load-cargo",
