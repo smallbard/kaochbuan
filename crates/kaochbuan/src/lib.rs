@@ -25,6 +25,7 @@ pub mod memory;
 pub mod names;
 mod opt;
 pub mod project;
+pub mod prepare;
 pub mod reload;
 pub mod signal;
 mod shims;

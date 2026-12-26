@@ -57,6 +57,9 @@ pub struct Machine<'db> {
     pub(crate) preparing: Cell<bool>,
     /// C symbols looked up in vain during that time.
     lacking: Cell<u32>,
+    /// See `prepare`: what the code does with `dyn`, noted from the first preparation on.
+    pub(crate) noting: Cell<bool>,
+    pub(crate) virtuals: RefCell<crate::prepare::Virtuals<'db>>,
     /// Number of reloads and cleanups: each thread then clears its solver cache.
     pub version: Cell<u32>,
     /// Initial state of the statics, to run `main` again.
@@ -103,7 +106,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), noting: Default::default(), virtuals: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
     }
     /// Optimizes from the second call or loop turn on: used to test the optimizer.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }

@@ -2,7 +2,7 @@
 //!
 //! rust-analyzer updates its database, then the IL of the workspace bodies already translated is compared. Only those
 //! that differ change: their slot of the table is emptied, and the next call takes the new code.
-use std::{cell::Cell, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, panic::{AssertUnwindSafe, catch_unwind}, sync::{Once, atomic::{AtomicUsize, Ordering::Relaxed}}, time::{Duration, Instant}};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, panic::{AssertUnwindSafe, catch_unwind}, sync::{Once, atomic::{AtomicUsize, Ordering::Relaxed}}, time::{Duration, Instant}};
 
 use base_db::{SourceDatabase, SourceRoot};
 use hir_def::{AdtId, CallableDefId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, HasModule, ItemContainerId, Lookup, ModuleId, expr_store, nameres::crate_def_map, signatures::{FunctionSignature, StaticSignature}};
@@ -109,7 +109,7 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Find<'_, 'db> {
     }
 }
 /// Where a body is defined: its module, and the syntax items around it, itself included.
-struct Place { krate: base_db::Crate, module: ModuleId, nodes: Vec<(HirFileId, span::ErasedFileAstId)> }
+pub(crate) struct Place { krate: base_db::Crate, module: ModuleId, pub(crate) nodes: Vec<(HirFileId, span::ErasedFileAstId)> }
 
 /// Bodies and types of the workspace that the machine mentions, and what was already traversed to find them: from one
 /// reload to the next, only what is new is examined.
@@ -199,7 +199,7 @@ fn owner_crate(m: &Machine<'_>, o: InferBodyId<'_>) -> base_db::Crate { o.expres
 
 impl<'db> Machine<'db> {
     fn is_local(&self, k: base_db::Crate) -> bool { k.data(self.cx.db).origin.is_local() }
-    fn mentions(&self, t: impl TypeVisitable<DbInterner<'db>>, hit: &dyn Fn(Def<'db>) -> bool) -> bool { t.visit_with(&mut Find { m: self, hit }).is_break() }
+    pub(crate) fn mentions(&self, t: impl TypeVisitable<DbInterner<'db>>, hit: &dyn Fn(Def<'db>) -> bool) -> bool { t.visit_with(&mut Find { m: self, hit }).is_break() }
     fn inst_mentions(&self, i: &Inst<'db>, hit: &dyn Fn(Def<'db>) -> bool) -> bool {
         match *i {
             Inst::Fn(f, a) => hit(Def::Fn(f)) || self.mentions(a, hit),
@@ -220,6 +220,24 @@ impl<'db> Machine<'db> {
     fn def_crate(&self, d: Def<'db>) -> base_db::Crate {
         match d { Def::Fn(f) => f.krate(self.cx.db), Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => owner_crate(self, o), Def::Type(a) => a.module(self.cx.db).krate(self.cx.db) }
     }
+    /// The file that defines it, possibly made by a macro. Reads nothing that depends on the content of the sources.
+    fn source(&self, d: Def<'db>) -> Option<HirFileId> {
+        let db = self.cx.db;
+        let o = match d {
+            Def::Fn(f) => return Some(f.lookup(db).id.file_id),
+            Def::Type(AdtId::StructId(s)) => return Some(s.lookup(db).id.file_id),
+            Def::Type(AdtId::EnumId(s)) => return Some(s.lookup(db).id.file_id),
+            Def::Type(AdtId::UnionId(s)) => return Some(s.lookup(db).id.file_id),
+            Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => o,
+        };
+        let d = match o { InferBodyId::DefWithBodyId(d) => d, InferBodyId::AnonConstId(a) => match a.loc(db).owner { ExpressionStoreOwnerId::Body(d) => d, _ => return None } };
+        Some(match d {
+            DefWithBodyId::FunctionId(f) => f.lookup(db).id.file_id,
+            DefWithBodyId::ConstId(c) => c.lookup(db).id.file_id,
+            DefWithBodyId::StaticId(s) => s.lookup(db).id.file_id,
+            DefWithBodyId::VariantId(v) => v.lookup(db).id.file_id,
+        })
+    }
     /// True for the code that the user can modify: it must not be copied into its callers.
     pub fn editable(&self, i: &Inst<'db>) -> bool { self.live && matches!(*i, Inst::Fn(f, _) if self.is_local(f.krate(self.cx.db))) }
 
@@ -234,7 +252,7 @@ impl<'db> Machine<'db> {
         owners.into_iter().filter(|o| self.is_local(owner_crate(self, *o))).map(|o| (o, self.stamp(o))).collect()
     }
 
-    fn place(&self, o: InferBodyId<'db>) -> Option<Place> {
+    pub(crate) fn place(&self, o: InferBodyId<'db>) -> Option<Place> {
         let db = self.cx.db;
         let mut nodes = vec![];
         let def = match o { InferBodyId::DefWithBodyId(d) => d, InferBodyId::AnonConstId(a) => match a.loc(db).owner { ExpressionStoreOwnerId::Body(d) => d, _ => return None } };
@@ -252,7 +270,7 @@ impl<'db> Machine<'db> {
         };
         Some(self.around(module, nodes))
     }
-    fn type_place(&self, a: AdtId) -> Place {
+    pub(crate) fn type_place(&self, a: AdtId) -> Place {
         let db = self.cx.db;
         let (m, n) = match a {
             AdtId::StructId(s) => { let l = s.lookup(db); (l.container, (l.id.file_id, l.id.value.erase())) }
@@ -553,6 +571,7 @@ impl<'db> Machine<'db> {
         again.extend(renewed.into_iter().map(|i| self.entry(i)));
         self.constants.borrow_mut().retain(|i, _| !(self.inst_mentions(i, &retire) || r.wide && !matches!(i, Inst::Static(_)) && self.inst_mentions(i, &workspace)));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
+        self.virtuals.borrow_mut().retain(&mut |t| !self.mentions(t, &retire), &mut |f, a| !retire(Def::Fn(f)) && !self.mentions(a, &retire));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
         let moved: HashSet<_> = touched.union(&gone).copied().collect();
         self.move_locations(&moved, &changed.union(&gone).copied().collect());
@@ -580,68 +599,34 @@ impl<'db> Machine<'db> {
         (self.cx.layouts, self.cx.coroutines, self.cx.futures) = (layouts, coroutines, futures);
         self.version.set(self.version.get() + 1);
         self.epoch.set(self.epoch.get() + 1);
-        // A module absent from the new project no longer even has a crate: what it defined is lost.
-        let keeps = |k: &mut dyn FnMut() -> base_db::Crate| { let mut found = None; holds(|| found = Some(k())); found.is_some_and(|k| kept.contains(&k)) };
-        let lost = |d: Def<'db>| { let mut d = Some(d); !keeps(&mut || self.def_crate(d.take().unwrap())) };
+        // The crate comes from the source file. Asking its module would not do: that of a block belongs to a body that
+        // rust-analyzer may be about to compute again, and it refuses to replace what has just been read.
+        let files: RefCell<HashMap<HirFileId, bool>> = Default::default();
+        let keeps = |o: Option<HirFileId>| o.is_some_and(|f| {
+            if let Some(k) = files.borrow().get(&f) { return *k; }
+            let mut all = vec![];
+            // A file absent from the new project no longer has a crate: what it defined is lost.
+            let known = holds(|| all = match f.macro_file() { Some(m) => vec![m.loc(self.cx.db).krate], None => base_db::relevant_crates(self.cx.db, f.original_file(self.cx.db).file_id(self.cx.db)).to_vec() });
+            let k = known && !all.is_empty() && all.iter().all(|k| kept.contains(k));
+            files.borrow_mut().insert(f, k);
+            k
+        });
+        let lost = |d: Def<'db>| !keeps(self.source(d));
         *self.known.borrow_mut() = Default::default();
         self.tracked.borrow_mut().clear();
-        self.bodies.borrow_mut().retain(|k, _| keeps(&mut || owner_crate(self, self.owner(k))));
-        self.locations.borrow_mut().retain(|(o, _), _| keeps(&mut || owner_crate(self, *o)));
+        self.bodies.borrow_mut().retain(|k, _| keeps(self.source(Def::Item(self.owner(k)))));
+        self.locations.borrow_mut().retain(|(o, _), _| keeps(self.source(Def::Item(*o))));
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
+        self.virtuals.borrow_mut().retain(&mut |t| !self.mentions(t, &lost), &mut |f, a| !lost(Def::Fn(f)) && !self.mentions(a, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
-        self.cx.coroutines.borrow_mut().retain(|k, _| keeps(&mut || owner_crate(self, k.0.loc(self.cx.db).owner)));
+        self.cx.coroutines.borrow_mut().retain(|k, _| keeps(self.source(Def::Item(k.0.loc(self.cx.db).owner))));
         // A reload looks here for which futures contain others: those whose layout remains must remain.
         self.cx.futures.borrow_mut().retain(|t, f| !self.mentions(*t, &lost) && !f.iter().any(|f| self.mentions(*f, &lost)));
     }
-    /// Recognizes a function from one process to another, whatever its generic parameters. `None` for what
-    /// the compiler adds, which follows the rest.
-    fn footprint(&self, i: &Inst<'db>) -> Option<u64> {
-        let db = self.cx.db;
-        let o = match *i { Inst::Fn(f, _) => InferBodyId::from(f), Inst::Closure(c, _) => c.loc(db).owner, Inst::Poll(c, ..) => c.loc(db).owner, _ => return None };
-        let (file, id) = *self.place(o)?.nodes.first()?;
-        let file = file.original_file(db).file_id(db);
-        let path = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).path_for_file(&file)?.to_string();
-        Some(crate::project::digest(format!("{path} {}", id.into_raw()).as_bytes()))
-    }
-    /// Translated functions, hence called at least once or prepared, for `prepare`.
-    pub fn used(&self) -> Vec<u64> {
-        self.locked(|| {
-            let mut v: Vec<u64> = self.entries.borrow().values().filter(|e| e.code.get().is_some()).filter_map(|e| self.footprint(&e.inst)).collect();
-            v.sort();
-            v.dedup();
-            v
-        })
-    }
     /// Changes project for the C libraries.
     pub fn set_libs(&mut self, project: Option<&std::path::Path>) { self.libs = project.map(crate::libs::Libs::of).unwrap_or_default(); }
-    /// Translates ahead of time the functions of `wanted`, for about `budget`. True when nothing remains.
-    /// Only runs constants. `tried`: what has already been seen, failures included: those will be tried again at the call.
-    pub fn prepare(&self, main: FunctionId, budget: std::time::Duration, wanted: &HashSet<u64>, tried: &mut HashSet<usize>) -> bool {
-        let end = Instant::now() + budget;
-        self.preparing.set(true);
-        let done = self.locked(|| {
-            let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]);
-            if let Some(f) = start {
-                let ret = self.cx.norm(self.cx.open(self.cx.db.callable_item_signature(CallableDefId::FunctionId(main)).instantiate_identity().skip_norm_wip()).output());
-                self.entry(Inst::Fn(main, hir_ty::next_solver::GenericArgs::empty()));
-                self.entry(Inst::Fn(f, hir_ty::next_solver::GenericArgs::new_from_slice(&[ret.into()])));
-            }
-            loop {
-                let todo: Vec<_> = self.entries.borrow().values().copied().filter(|e| e.code.get().is_none() && !tried.contains(&(*e as *const _ as usize))).collect();
-                if todo.is_empty() { return true; }
-                for e in todo {
-                    if Instant::now() > end { return false; }
-                    tried.insert(e as *const _ as usize);
-                    if self.footprint(&e.inst).is_some_and(|t| !wanted.contains(&t)) { continue; }
-                    let _ = self.code(e);
-                }
-            }
-        });
-        self.preparing.set(false);
-        done
-    }
     /// Adds or removes a file from the root of its package, without touching the other roots.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {
         let shared = self.cx.db;

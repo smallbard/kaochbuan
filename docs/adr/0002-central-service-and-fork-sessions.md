@@ -142,11 +142,36 @@ Measured on 2026-12-26: the web server of the backend project (PostgreSQL, backg
 | Memory private to each session | 7 to 8 GB |
 | Memory of the base | 3.1 GB |
 
-- **The base prepares too little**: 3,178 of the 21,075 functions the server uses. Each session translates the rest for
-  itself, hence most of its start-up time and memory. Probable cause, not verified: preparation follows calls from
-  `main`, and does not see those that go through a `dyn Trait`.
 - **In a reload**, translation takes 1 ms, rereading and comparing sources 0.6 s. The remaining second is not explained
   yet.
+
+## Complete preparation
+
+Measured on 2026-12-26 with the same server, one or two measurements each. "Before" is the table above.
+
+| | Before | After |
+|---|---|---|
+| Functions prepared by the base | 15 % | 99.8 % |
+| Ready, same worktree, prepared base | not measured | 12 s |
+| Ready, worktree 5 commits away | 42 s | 32 to 34 s |
+| Memory private to a session, same worktree | about 7 GB | 2.1 to 2.7 GB |
+| Memory private to a session, 5 commits away | 7.1 GB | 6.0 to 6.8 GB |
+| Memory of the base | 3.1 GB | 6.7 GB |
+| First reload, then the next ones | 2.4 s, 1.6 to 1.9 s | 3.5 s, 1.7 to 2.1 s |
+
+The base needs about one minute, after its first program, to be ready.
+
+- **Calls through a `dyn Trait`** were the cause: their target depends on the value. The base notes which types become
+  which `dyn`, and which methods are called on it, then prepares the combinations already used.
+- **The profile includes the generic parameters.** Without them, the base translated every instance of a function in use:
+  three times too many, for 9 GB.
+- **Generated code belongs to a worktree.** Cargo gives the same output folder to the build scripts of all the worktrees,
+  and only compares dates: a worktree could run with the generated code, or the macros, of another one. Each one now
+  copies its outputs to `out/` in the cache, and what was built for another one is built again (`project::Turn`).
+- **An included file** (`include_str!`) that differs is a modification of the crates that include it. Before, the session
+  reloaded everything, and the base started over.
+- **Not solved**: a worktree whose crates at the bottom of the graph differ translates again everything that mentions the
+  workspace. Doing better requires knowing what each translated function depends on.
 
 ## Known limits
 

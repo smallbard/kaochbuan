@@ -20,11 +20,100 @@ pub fn cache() -> PathBuf {
 /// only once, and keeps the same `OUT_DIR` from one worktree to another.
 pub fn cargo_dir() -> PathBuf { cache().join("cargo") }
 
+/// Exclusive use of the common folder of cargo, on behalf of a worktree.
+///
+/// Cargo gives the same place there to the packages of all the worktrees of a project, and only compares dates: files
+/// older than the last build pass for already built, even if it was for another worktree. What was built from something
+/// else is therefore first declared to be redone.
+pub struct Turn { _lock: std::fs::File, workspace: String, packages: Vec<(PathBuf, String)> }
+/// Root of the last project opened, name and folder of its local packages.
+static LOCAL: std::sync::Mutex<(PathBuf, Vec<(String, PathBuf)>)> = std::sync::Mutex::new((PathBuf::new(), vec![]));
+impl Turn {
+    pub fn take() -> std::io::Result<Turn> {
+        std::fs::create_dir_all(cache())?;
+        let lock = std::fs::File::create(cache().join("scripts.lock"))?;
+        lock.lock()?;
+        let local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+        let packages = local.1.iter().map(|(name, dir)| (cargo_dir().join("debug/build").join(name), format!("{:016x}", package_digest(&real(dir))))).collect();
+        let t = Turn { _lock: lock, workspace: real(&local.0).display().to_string(), packages };
+        drop(local);
+        for (u, _) in t.foreign() {
+            match std::fs::remove_dir_all(u.join("fingerprint")) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e), _ => {} }
+        }
+        Ok(t)
+    }
+    /// What is built of these packages without carrying our mark, and this mark. A script can read anything in the
+    /// worktree; a compiled crate only depends on its package, and on others that cargo follows.
+    fn foreign(&self) -> Vec<(PathBuf, &str)> {
+        let units = self.packages.iter().flat_map(|(d, content)| std::fs::read_dir(d).into_iter().flatten().flatten().map(move |e| (e.path(), content)));
+        units.map(|(u, content)| { let script = u.join("run").exists(); (u, if script { &*self.workspace } else { content }) })
+            .filter(|(u, mark)| !std::fs::read_to_string(u.join("kaochbuan")).is_ok_and(|m| m == *mark)).collect()
+    }
+    /// To be called once cargo is done: what it built since is ours.
+    pub fn done(&self) { for (u, m) in self.foreign() { if u.join("fingerprint").exists() { let _ = std::fs::write(u.join("kaochbuan"), m); } } }
+}
+/// Digest of the files of a package, without those of the packages it contains.
+fn package_digest(dir: &Path) -> u64 {
+    fn walk(dir: &Path, top: &Path, all: &mut Vec<(PathBuf, u64)>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with('.') || e.file_name() == "target" || p == cache() { continue; }
+            if p.is_dir() { if !p.join("Cargo.toml").exists() { walk(&p, top, all); } }
+            else if let Ok(b) = std::fs::read(&p) { all.push((p.strip_prefix(top).expect("inside").to_owned(), digest(&b))); }
+        }
+    }
+    let mut all = vec![];
+    walk(dir, dir, &mut all);
+    all.sort();
+    digest(format!("{all:?}").as_bytes())
+}
+/// Copies the outputs of the build scripts of this worktree. Cargo gives the same folder to all the worktrees of a
+/// project: without this, another one would replace the generated code of a running program.
+fn keep_outputs(workspace: &Path, dirs: impl Iterator<Item = PathBuf>) -> std::io::Result<()> {
+    fn files(dir: &Path, base: &Path, out: &mut HashSet<PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            if p.is_dir() { files(&p, base, out)?; } else if p.is_file() { out.insert(p.strip_prefix(base).expect("inside").to_owned()); }
+        }
+        Ok(())
+    }
+    let mine = cache().join("out").join(format!("{:016x}", digest(workspace.as_os_str().as_encoded_bytes())));
+    let mut all = vec![];
+    for from in dirs {
+        let to = mine.join(from.strip_prefix(cargo_dir()).expect("in the common folder"));
+        std::fs::create_dir_all(&to)?;
+        let (mut new, mut old) = (HashSet::new(), HashSet::new());
+        files(&from, &from, &mut new)?;
+        files(&to, &to, &mut old)?;
+        for f in old.difference(&new) { std::fs::remove_file(to.join(f))?; }
+        for f in &new {
+            let (text, to) = (std::fs::read(from.join(f))?, to.join(f));
+            if std::fs::read(&to).is_ok_and(|t| t == text) { continue; }
+            std::fs::create_dir_all(to.parent().expect("inside"))?;
+            // Written next to it, then renamed: a program of this worktree can be reading it.
+            let part = to.with_extension(format!("{}.part", std::process::id()));
+            std::fs::write(&part, text)?;
+            std::fs::rename(&part, &to)?;
+        }
+        all.push((from, to));
+    }
+    *hir_expand::OUTPUTS.write().unwrap_or_else(|e| e.into_inner()) = all;
+    Ok(())
+}
 /// Analyzes the worktree `to` as a modification of `from`, whose files keep their name.
 pub fn alias(dirs: Option<(PathBuf, PathBuf)>) { *hir_expand::REAL.write().unwrap_or_else(|e| e.into_inner()) = dirs; }
 pub use hir_expand::{digest, logical, moved, real};
-/// Files included by the code (`include_str!`…), and the digest of what was read there.
-pub fn all_included() -> Vec<(PathBuf, u64)> { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, h)| (p.clone(), *h)).collect() }
+/// Packages that include, by `include_str!` or `include_bytes!`, a file that changed since it was read. It is then forgotten:
+/// `Front::refresh_macros` will have it read again.
+pub fn stale_included() -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p, (h, packages)| {
+        let same = digest(&std::fs::read(real(p)).unwrap_or_default()) == *h;
+        if !same { out.extend(packages.iter().cloned()); }
+        same
+    });
+    out
+}
 
 /// A loaded project, which can be replaced by another: shared files, roots and crates keep their identity,
 /// and so does everything derived from them. Without threads once loaded, it supports a `fork`.
@@ -65,8 +154,16 @@ impl Front {
         let root = AbsPathBuf::assert_utf8(std::env::current_dir()?.join(project));
         let mut ws = ProjectWorkspace::load(ProjectManifest::discover_single(&root)?, &config, &|_| ())?;
         let metadata = lap();
+        if let ProjectWorkspaceKind::Cargo { cargo, .. } = &ws.kind {
+            let local = cargo.packages().map(|p| &cargo[p]).filter(|p| p.is_local).map(|p| (p.name.clone(), PathBuf::from(p.manifest.parent().to_string()))).collect();
+            *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = (PathBuf::from(ws.workspace_root().to_string()), local);
+        }
+        // Until the outputs are read and copied, no other worktree must write its own there.
+        let turn = Turn::take()?;
+        hir_expand::OUTPUTS.write().unwrap_or_else(|e| e.into_inner()).clear();
         let scripts = ws.run_build_scripts(&config, &|_| ())?;
         ws.set_build_scripts(scripts);
+        turn.done();
         let built = lap();
 
         let folders = ProjectFolders::new(std::slice::from_ref(&ws), &[], None);
@@ -84,8 +181,10 @@ impl Front {
                 Entry::Directories(d) => for p in &d.include { if local.contains(&i) || self.read.insert(p.clone()) { dirs.push((d, p.clone())); } },
             }
         }
+        keep_outputs(&self.workspace, self.local.iter().filter(|d| d.starts_with(cargo_dir()) && d.is_dir()).cloned())?;
         let mut seen = HashSet::new();
         for (p, text) in read(&dirs) { let p = known_as(&p); seen.insert(p.clone()); self.vfs.set_file_contents(p.into(), Some(text)); }
+        drop(turn);
         // Seen as a modification of another worktree, this one can have fewer files.
         if let Some((from, _)) = &*hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()) {
             let gone: Vec<_> = self.vfs.iter().filter(|(f, p)| self.vfs.exists(*f) && p.as_path().is_some_and(|p| Path::new(p.as_str()).starts_with(from) && !seen.contains(p) && !real(p.as_ref()).exists())).map(|(_, p)| p.clone()).collect();

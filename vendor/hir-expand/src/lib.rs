@@ -10,8 +10,8 @@
 pub use intern;
 
 /// kaochbuan: files read by `include_str!` and `include_bytes!` that rust-analyzer does not track,
-/// and the digest of what was read there.
-pub static INCLUDED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u64>> =
+/// the digest of what was read there, and the folders of the packages that include them.
+pub static INCLUDED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, (u64, std::collections::BTreeSet<std::path::PathBuf>)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// kaochbuan: digest of a content.
@@ -23,6 +23,9 @@ pub fn digest(b: &[u8]) -> u64 {
 }
 /// kaochbuan: when a worktree is analyzed as a modification of another, the folder of the latter, then the real one.
 pub static REAL: std::sync::RwLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::RwLock::new(None);
+/// kaochbuan: output folders of the build scripts, which cargo shares between the worktrees, and the copy that this one
+/// made of them.
+pub static OUTPUTS: std::sync::RwLock<Vec<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::RwLock::new(Vec::new());
 /// kaochbuan: `p` seen from `to` instead of `from`, without a trailing slash for `from` itself.
 pub fn moved(p: &std::path::Path, from: &std::path::Path, to: &std::path::Path) -> Option<std::path::PathBuf> {
     let rest = p.strip_prefix(from).ok()?;
@@ -30,11 +33,13 @@ pub fn moved(p: &std::path::Path, from: &std::path::Path, to: &std::path::Path) 
 }
 /// The real path of a file known under this one.
 pub fn real(p: &std::path::Path) -> std::path::PathBuf {
+    if let Some(p) = OUTPUTS.read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(from, to)| moved(p, from, to)) { return p; }
     let r = REAL.read().unwrap_or_else(|e| e.into_inner());
     r.as_ref().and_then(|(from, to)| moved(p, from, to)).unwrap_or_else(|| p.to_owned())
 }
 /// The name under which the database knows this file: the inverse of `real`.
 pub fn logical(p: &std::path::Path) -> std::path::PathBuf {
+    if let Some(p) = OUTPUTS.read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|(from, to)| moved(p, to, from)) { return p; }
     let r = REAL.read().unwrap_or_else(|e| e.into_inner());
     r.as_ref().and_then(|(from, to)| moved(p, to, from)).unwrap_or_else(|| p.to_owned())
 }

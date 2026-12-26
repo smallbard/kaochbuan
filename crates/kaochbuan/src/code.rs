@@ -578,7 +578,7 @@ impl<'db> Gen<'_, 'db> {
     fn meta(&self, from: Ty<'db>, to: Ty<'db>) -> Res<usize> {
         Ok(match (from.kind(), to.kind()) {
             (TyKind::Array(_, n), TyKind::Slice(_)) => self.cx.len(n)? as usize,
-            (_, TyKind::Dynamic(..)) => self.m.vtable(from)? as usize,
+            (_, TyKind::Dynamic(..)) => { self.m.note_object(from, to); self.m.vtable(from)? as usize }
             (TyKind::Adt(a, fa), TyKind::Adt(_, ta)) => {
                 let v = self.cx.variant(a.def_id(), None)?;
                 let i = self.cx.field_count(v) - 1;
@@ -627,6 +627,7 @@ impl<'db> Gen<'_, 'db> {
                     Callee::Fn(f, ga) => { let ga = self.cx.subst(*ga, self.ga); match resolve(self.cx, *f, ga)? {
                         To::Dyn => {
                             let by_value = matches!(tys[0].kind(), TyKind::Dynamic(..));
+                            self.m.note_virtual(*f, ga);
                             self.ops.push(Op::CallDyn(Box::new(Dyn { f: *f, ga, args, sizes, ret, by_value, d, next, unwind, seen: Default::default() })));
                             return Ok(());
                         }

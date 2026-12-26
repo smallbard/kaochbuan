@@ -74,8 +74,10 @@ fn load_all(project: &Path, s: &mut State) -> Res<()> {
     // Since Rust 1.101, cargo redoes everything if `RUSTC_BOOTSTRAP` changes from one call to the next.
     let ask = |more: &[&str]| Command::new("cargo").args(["check", "--quiet", "--workspace", "--message-format=json", "--offline", "--keep-going"]).args(more)
         .arg("--target-dir").arg(crate::project::cargo_dir()).env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS", "nightly").current_dir(project).stdin(Stdio::null()).output().map_err(|e| format!("cargo check: {e}"));
+    let turn = crate::project::Turn::take().map_err(|e| e.to_string())?;
     let mut out = ask(&["-Zunstable-options", "--compile-time-deps", "--all-targets"])?;
     if !out.status.success() && out.stdout.is_empty() { out = ask(&[])?; }
+    turn.done();
     let mut libs = vec![];
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines: Vec<&str> = text.lines().collect();

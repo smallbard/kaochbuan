@@ -18,5 +18,6 @@ be redone at each version change; `grep -rn "kaochbuan:" vendor` shows the fixes
 | `hir-ty` | A `derive` inside an unnamed block (`const _: () = { #[derive(PartialEq)] struct … }`) produced two implementations, hence an ambiguity |
 | `hir-ty` | Trait proofs stopped at depth 50, against 128 for rustc: the `Send` proof of a large future failed |
 | `hir-expand` | `include!` only read `.rs` files (ICU4X includes `*.rs.data` files) |
+| `hir-expand` | Also for the service: the build script outputs copied by each worktree, and a file read by `include_str!` read again when the environment of its crate is written |
 
 If a rust-analyzer release fixes one of these points, delete the copy and its line in `[patch]`.

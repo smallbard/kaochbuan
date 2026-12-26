@@ -919,7 +919,13 @@ fn read_included(
     let file = crate::real(&file);
     let read = std::fs::read(&file)
         .map_err(|e| ExpandError::other(span, format!("failed to load file `{path}`: {e}")));
-    crate::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).insert(file, crate::digest(read.as_deref().unwrap_or_default()));
+    // Reading the environment of the crate ties this expansion to it: writing it again makes the file be read again.
+    let package = call_id.loc(db).krate.env(db).get("CARGO_MANIFEST_DIR").map(|d| crate::logical(d.as_ref()));
+    let mut all = crate::INCLUDED.lock().unwrap_or_else(|e| e.into_inner());
+    let known = all.entry(file).or_default();
+    known.0 = crate::digest(read.as_deref().unwrap_or_default());
+    known.1.extend(package);
+    drop(all);
     read
 }
 

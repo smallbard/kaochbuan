@@ -24,7 +24,7 @@ The programs are in `conformance/src/speed.rs`. "jit" = functions compiled to ma
 
 ## Correctness test
 
-    $X exact conformance                 # the whole corpus (230 cases) on the kaochbuan VM
+    $X exact conformance                 # the whole corpus (231 cases) on the kaochbuan VM
     $X exact conformance drops:: --il    # filter by name, with our IL
     $X exact conformance drops:: --ra    # rust-analyzer's MIR interpreter; --mir prints its MIR
     KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # call trace on stderr

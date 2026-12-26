@@ -73,7 +73,7 @@ impl ProcMacroExpander for Macro {
         // A macro that reads files must read those of the real worktree.
         let real = |p: &str| hir_expand::real(p.as_ref()).to_string_lossy().into_owned();
         let mut env = env.clone();
-        for k in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] { if let Some(v) = env.get(k) { env.set(k, real(&v)); } }
+        for k in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "OUT_DIR"] { if let Some(v) = env.get(k) { env.set(k, real(&v)); } }
         m.expand(db, subtree, attrs, &env, def_site, call_site, mixed_site, real(&dir))
     }
     fn eq_dyn(&self, other: &dyn ProcMacroExpander) -> bool {

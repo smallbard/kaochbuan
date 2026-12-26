@@ -8,7 +8,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, hash::{DefaultHasher, Hash,
 use anyhow::{Context, bail};
 use hir_def::FunctionId;
 use ide_db::RootDatabase;
-use kaochbuan::{Machine, project::{Front, cache, alias, all_included, digest, fix, logical, moved, real}};
+use kaochbuan::{Machine, project::{Front, cache, alias, stale_included, digest, fix, logical, moved, real}};
 
 use crate::{argv, edits, main_of, options, service::{env_of, idle, key, tree}, watch, wire::{receive, say, wait}};
 
@@ -91,8 +91,9 @@ impl World {
     /// Reloads the crate graph, keeping the crates that did not change. If `alias` is set, `project` is another
     /// worktree, and its files take the identity of those of the base.
     fn open(&mut self, project: &Path, bin: Option<&str>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
-        let data = self.other_data(shape);
         self.front().open(project)?;
+        // After the build scripts: they may have generated some of these files.
+        let data = self.other_data(shape);
         self.project = project.to_owned();
         if !moved { self.top = tree(project).0; }
         // Before resolving names: changing the environment of a crate forces them to be resolved again.
@@ -107,8 +108,8 @@ impl World {
         if moved { unsafe { (*self.vm).relocate(); } }
         Ok(())
     }
-    /// Packages whose non-Rust files changed.
-    fn other_data(&self, shape: &Shape) -> HashSet<PathBuf> { shape.data.iter().filter(|(p, h)| self.shape.data.get(*p) != Some(h)).map(|(p, _)| self.top.join(p)).collect() }
+    /// Packages whose non-Rust files changed, or that include such a file from elsewhere.
+    fn other_data(&self, shape: &Shape) -> HashSet<PathBuf> { let mut all = stale_included(); all.extend(shape.data.iter().filter(|(p, h)| self.shape.data.get(*p) != Some(h)).map(|(p, _)| self.top.join(p))); all }
     fn switch(&mut self, kept: &HashSet<base_db::Crate>) { hir::attach_db(self.db(), || unsafe { (*self.vm).switch(&self.project, self.krate.into(), kept) }) }
 
     /// Rust files whose content is no longer that of the base.
@@ -169,7 +170,8 @@ impl World {
         for t in [format!("{text}\n"), text] {
             unsafe { (*self.vm).reload(db, &[kaochbuan::reload::Edit { file, text: Some(t), new: None }]); (*self.vm).tidy(db); }
         }
-        eprintln!("[base] {} ready: {} MB after cleanup", self.project.display(), crate::service::rss(std::process::id()));
+        let (have, wanted) = (unsafe { (*self.vm).used() }.into_iter().collect::<HashSet<_>>(), self.profile().unwrap_or_default());
+        eprintln!("[base] {} ready: {} of the {} functions already used, {} MB after cleanup", self.project.display(), have.intersection(&wanted).count(), wanted.len(), crate::service::rss(std::process::id()));
     }
     /// Where the sessions of all worktrees note the functions this program uses.
     fn profile_path(&self) -> PathBuf {
@@ -178,7 +180,6 @@ impl World {
     }
     fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect()) }
     fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool { unsafe { (*self.vm).prepare(self.main, budget, &self.profile().unwrap_or_default(), tried) } }
-    fn included_changed(&self) -> bool { all_included().iter().any(|(p, h)| digest(&std::fs::read(real(p)).unwrap_or_default()) != *h) }
 }
 fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -187,6 +188,8 @@ fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
     }
 }
 
+/// Functions noted at most for a program.
+const PROFILE_MAX: usize = 1 << 20;
 /// Notes what the program of this session used.
 struct Profile { vm: *const Machine<'static>, path: PathBuf }
 unsafe impl Send for Profile {}
@@ -200,6 +203,8 @@ pub fn note_profile() {
     all.sort();
     all.dedup();
     if all.len() * 8 == old.len() { return; }
+    // Each modification adds the new form of some functions: from time to time, only what this program uses is kept.
+    if all.len() > PROFILE_MAX { all = unsafe { (*p.vm).used() }; }
     let new = p.path.with_extension(std::process::id().to_string());
     let _ = p.path.parent().map(std::fs::create_dir_all);
     if std::fs::write(&new, all.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>()).is_ok() { let _ = std::fs::rename(&new, &p.path); }
@@ -234,7 +239,7 @@ pub fn main() -> anyhow::Result<()> {
         if fds.len() != 4 { continue; }
         let client = UnixStream::from(fds.remove(0));
         match request(&mut world, &fields) {
-            Ok(Next::Fork { fresh }) => {
+            Ok(fresh) => {
                 if fresh { todo = Some(HashSet::new()); }
                 // When what will be used is known, better do it here: the session would need it right away.
                 if fresh && !settled && let (Some(tried), Some(w)) = (&mut todo, &world) && w.profile().is_some() && w.prepare(Duration::from_secs(10), tried) {
@@ -259,8 +264,6 @@ pub fn main() -> anyhow::Result<()> {
                 unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC); }
                 sessions.push(Session { pid, end: unsafe { OwnedFd::from_raw_fd(end) }, client });
             }
-            // What the base read is no longer true and cannot be corrected: a new one replaces it.
-            Ok(Next::Retire) => { control = None; todo = None; say(&client, "again"); }
             Err(e) => say(&client, &format!("error {e:?}")),
         }
     }
@@ -277,20 +280,17 @@ fn alone() {
     while names().len() > 2 { if Instant::now() > end { eprintln!("[base] extra threads at the time of the fork: {:?}", names()); return; } std::thread::sleep(Duration::from_millis(1)); }
 }
 
-enum Next { /// `fresh`: the base changed, it has to be prepared again.
-    Fork { fresh: bool }, Retire }
 fn args_of(fields: &[Vec<u8>]) -> Vec<String> { let n: usize = String::from_utf8_lossy(&fields[3]).parse().unwrap_or(0); fields[4..].iter().take(n).map(|a| String::from_utf8_lossy(a).into_owned()).collect() }
 
-/// Brings the base to a state where it can serve this request.
-fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<Next> {
+/// Brings the base to a state where it can serve this request. True if it changed: it has to be prepared again.
+fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<bool> {
     let project = PathBuf::from(std::ffi::OsString::from_vec(fields[2].clone()));
     let env = env_of(fields);
     // The options carry a path relative to the client, but the base only reads the binary name from them.
     let args = args_of(fields);
     let bin = args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str);
-    let Some(w) = world else { *world = Some(World::load(&project, bin, &env)?); return Ok(Next::Fork { fresh: true }) };
-    if w.project != project { return Ok(Next::Fork { fresh: false }); }
-    if w.included_changed() { return Ok(Next::Retire); }
+    let Some(w) = world else { *world = Some(World::load(&project, bin, &env)?); return Ok(true) };
+    if w.project != project { return Ok(false); }
     let shape = w.look(None, &env);
     let fresh = if shape.cargo != w.shape.cargo || shape.env != w.shape.env {
         set_env(&env);
@@ -304,7 +304,7 @@ fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<Next
     };
     // The session will load its C libraries itself.
     unsafe { (*w.vm).set_libs(None); }
-    Ok(Next::Fork { fresh })
+    Ok(fresh)
 }
 fn set_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) {
     // No other thread is running.
@@ -342,9 +342,7 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
         let top = tree(&o.project).0;
         alias(Some((w.top.clone(), top.clone())));
         let shape = w.look(Some(&top), &env);
-        // An included file is read only once under a given name: if it differs, this project has to keep its own.
-        if w.included_changed() { how = ", reloaded"; alias(None); w.open(&o.project, o.bin.as_deref(), &shape, false)?; }
-        else if shape.cargo != w.shape.cargo || shape.env != w.shape.env { how = ", by changing the graph"; w.open(&o.project, o.bin.as_deref(), &shape, true)?; }
+        if shape.cargo != w.shape.cargo || shape.env != w.shape.env { how = ", by changing the graph"; w.open(&o.project, o.bin.as_deref(), &shape, true)?; }
         else { how = ", as a modification"; w.update(&shape, true); }
     }
     let db = w.db();

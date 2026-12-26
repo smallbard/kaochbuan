@@ -13,7 +13,7 @@ use hir_ty::{
 };
 use la_arena::RawIdx;
 use rustc_type_ir::{
-    TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor,
+    Interner, TypeFlags, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable, TypeVisitable, TypeVisitableExt, TypeVisitor,
     inherent::{GenericArgs as _, IntoKind},
 };
 
@@ -48,6 +48,8 @@ impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
                     // No implementation to look at yet: the type stays hidden, it will be resolved at run time.
                     if !matches!(self.cx.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return ty; }
                     if let Some(t) = self.cx.implemented_opaque(ty, f, t) { return t.fold_with(self); }
+                } else if let Some(t) = self.cx.hidden(ty) {
+                    return t.fold_with(self);
                 }
                 let mut ocx = ObligationCtxt::new(&self.cx.infcx);
                 match ocx.structurally_normalize_ty(&ObligationCause::dummy(), self.cx.env.param_env, ty) {
@@ -290,6 +292,15 @@ impl<'db> Cx<'db> {
         let hir_ty::ImplTraitId::ReturnTypeImplTrait(f, _) = def_id.0.loc(self.db) else { return None };
         let ItemContainerId::TraitId(t) = f.lookup(self.db).container else { return None };
         Some((f, t))
+    }
+    /// Type hidden by an `impl Trait` of a function, one step only: rust-analyzer would go on up to the futures of trait
+    /// methods, for which it does not look for the implementation.
+    fn hidden(&self, ty: Ty<'db>) -> Option<Ty<'db>> {
+        if !matches!(self.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return None; }
+        let TyKind::Alias(a) = ty.kind() else { return None };
+        let rustc_type_ir::AliasTyKind::Opaque { def_id } = a.kind else { return None };
+        let t = self.it().type_of(def_id.into()).instantiate(self.it(), a.args).skip_norm_wip();
+        (t != ty && !t.has_type_flags(TypeFlags::HAS_ERROR)).then_some(t)
     }
     /// Its concrete type comes from the implementation, while rust-analyzer looks at the default body, which may
     /// not exist.

@@ -246,3 +246,108 @@ fn prepared_code_leaves_c_to_the_session() {
     for _ in 0..3 { run("a", "15\n"); std::thread::sleep(Duration::from_millis(1500)); run("b", "6\n"); }
     assert_eq!(r.bases(), 1);
 }
+
+/// Cargo gives a single output folder to the build scripts of all the worktrees, but each one keeps its generated code.
+#[test]
+fn each_worktree_keeps_its_generated_code() {
+    let r = Repo::new("generated");
+    let a = r.tree("a");
+    std::fs::write(a.join("build.rs"), "fn main() {\n    println!(\"cargo::rerun-if-changed=source.txt\");\n    let n = std::fs::read_to_string(\"source.txt\").unwrap();\n    std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/made.rs\", format!(\"pub fn {}() -> &'static str {{ \\\"{0}\\\" }}\", n.trim())).unwrap();\n    std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/made.txt\", n).unwrap();\n}\n").unwrap();
+    let main = |n: &str| format!("mod made {{ include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")); }}\nfn main() {{ println!(\"{{}} {{}}\", made::{n}(), include_str!(concat!(env!(\"OUT_DIR\"), \"/made.txt\")).trim()); }}\n");
+    let write = |t: &str, n: &str| { std::fs::write(r.tree(t).join("source.txt"), n).unwrap(); std::fs::write(r.tree(t).join("src/main.rs"), main(n)).unwrap(); };
+    write("a", "first");
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "generated"]);
+    r.git(&["worktree", "add", "-q", "--detach", "../b"]);
+    write("b", "second");
+    let run = |t: &str, want: &str| {
+        let o = r.command(&["run", "--quiet", "--service", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    for _ in 0..2 { run("a", "first first\n"); run("b", "second second\n"); }
+    assert_eq!(r.bases(), 1);
+    // Nothing made the base think that it had changed.
+    let log = std::fs::read_to_string(r.tree("cache/service.log")).unwrap_or_default();
+    assert!(!log.contains("rror"), "{log}");
+    write("a", "third");
+    run("a", "third third\n");
+    run("b", "second second\n");
+}
+
+/// A file included by the code differs from one worktree to another, or changes: it is a modification like any other.
+#[test]
+fn an_included_file_is_a_modification() {
+    let r = Repo::new("included");
+    let a = r.tree("a");
+    std::fs::write(a.join("src/main.rs"), "mod helper;\nfn main() { println!(\"{} {}\", include_str!(\"../../a.txt\").trim().len(), helper::text()); }\n".replace("../../a.txt", "../note.txt")).unwrap();
+    // The items of this block belong to a body that differs: they must not be asked for before it is read again.
+    let helper = |n: u32| format!("pub fn text() -> u32 {{ {} trait Count {{ fn count(&self) -> u32; }} struct One(u32); impl Count for One {{ fn count(&self) -> u32 {{ self.0 + {n} }} }} let all: Vec<Box<dyn Count>> = vec![Box::new(One(1))]; all.iter().map(|c| c.count()).sum() }}\n", if n > 1 { "struct Before; let _ = Before;" } else { "" });
+    std::fs::write(a.join("src/helper.rs"), helper(1)).unwrap();
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "included"]);
+    r.git(&["worktree", "add", "-q", "--detach", "../b"]);
+    std::fs::write(r.tree("b/note.txt"), "a longer note").unwrap();
+    std::fs::write(r.tree("b/src/helper.rs"), helper(7)).unwrap();
+    std::fs::write(r.tree("b/Cargo.toml"), std::fs::read_to_string(a.join("Cargo.toml")).unwrap() + "[features]\ndefault = [\"x\"]\nx = []\n").unwrap();
+    let run = |t: &str, want: &str| {
+        let o = r.command(&["run", "--service", "--no-check", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    for _ in 0..2 { run("a", "6 2\n"); std::thread::sleep(Duration::from_millis(1200)); run("b", "13 8\n"); }
+    std::fs::write(a.join("note.txt"), "short").unwrap();
+    run("a", "5 2\n");
+    run("b", "13 8\n");
+    assert_eq!(r.bases(), 1);
+}
+
+/// The base also prepares what is only called through a `dyn Trait`, and nothing but what a program has used.
+#[test]
+fn virtual_calls_are_prepared() {
+    let r = Repo::new("virtual");
+    let a = r.tree("a");
+    std::fs::write(a.join("src/main.rs"), "trait Shape { fn area(&self) -> u64; fn name(&self) -> String { inner(self.area()) } }\nfn inner(n: u64) -> String { format!(\"<{n}>\") }\nstruct Sq(u64);\nimpl Shape for Sq { fn area(&self) -> u64 { side(self.0) } }\nfn side(n: u64) -> u64 { n * n }\nstruct Two<T>(T);\nimpl<T: Shape> Shape for Two<T> { fn area(&self) -> u64 { 2 * self.0.area() } }\nfn all() -> Vec<Box<dyn Shape>> { vec![Box::new(Sq(2)), Box::new(Two(Two(Sq(3))))] }\nfn main() { for s in all() { println!(\"{}\", s.name()); } }\n").unwrap();
+    let run = || {
+        let o = r.command(&["run", "--quiet", "--service", "."], &a).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "<4>\n<36>\n", "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    // The first program tells what it uses; the base prepares it once it is left alone.
+    run();
+    let end = Instant::now() + Duration::from_secs(60);
+    let (have, wanted) = loop {
+        let log = std::fs::read_to_string(r.tree("cache/service.log")).unwrap_or_default();
+        if let Some(l) = log.lines().rfind(|l| l.contains(" functions already used")) {
+            let n: Vec<u32> = l.split(" ready: ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+            break (n[0], n[1]);
+        }
+        assert!(Instant::now() < end, "{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(wanted > 100 && have * 100 >= wanted * 99, "{have} of {wanted}");
+    run();
+}
+
+/// Same thing for a macro of the project, even if the files of this worktree are older than the last build.
+#[test]
+fn each_worktree_keeps_its_macros() {
+    let r = Repo::new("macros");
+    let a = r.tree("a");
+    let kind = |t: &str, n: &str| std::fs::write(r.tree(t).join("kind/src/lib.rs"), format!("#[proc_macro] pub fn kind(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"\\\"{n}\\\"\".parse().unwrap() }}\n")).unwrap();
+    std::fs::create_dir_all(a.join("kind/src")).unwrap();
+    std::fs::write(a.join("kind/Cargo.toml"), "[package]\nname = \"kind\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n").unwrap();
+    kind("a", "first");
+    std::fs::write(a.join("Cargo.toml"), std::fs::read_to_string(a.join("Cargo.toml")).unwrap() + "members = [\"kind\"]\n[dependencies]\nkind = { path = \"kind\" }\n").unwrap();
+    let _ = std::fs::remove_file(a.join("Cargo.lock"));
+    std::fs::write(a.join("src/main.rs"), "fn main() { println!(\"{}\", kind::kind!()); }\n").unwrap();
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "macros"]);
+    r.git(&["worktree", "add", "-q", "--detach", "../b"]);
+    kind("b", "second");
+    std::fs::write(r.tree("b/Cargo.toml"), std::fs::read_to_string(r.tree("b/Cargo.toml")).unwrap() + "[features]\ndefault = [\"x\"]\nx = []\n").unwrap();
+    let run = |t: &str, want: &str| {
+        let o = r.command(&["run", "--quiet", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+        let o = r.command(&["run", "--quiet", "--service", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "service: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    for _ in 0..2 { run("a", "first\n"); run("b", "second\n"); }
+}
