@@ -200,7 +200,8 @@ change, "Items" compares the items of the workspace, "Options" is the current st
 - **C state.** A C library loaded in the base would keep its state: it must only be loaded in the session.
 - **Terminal.** The client passes on its descriptors, its directory, its environment and signals.
 - **Cargo.** The shared directory is locked during a build: a first compilation makes the others wait.
-- **Disk space.** Nothing empties the shared cache yet.
+- **Disk space.** Only `kaochbuan clean` empties the shared cache. Each process that uses it holds a shared lock on
+  `use.lock`, which the sessions inherit from their base.
 
 ## Steps
 

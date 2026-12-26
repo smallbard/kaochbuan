@@ -2,6 +2,7 @@
 //! With `--service`, the program comes from a service shared by all projects (ADR 0002).
 mod base;
 mod check;
+mod clean;
 mod client;
 mod memory;
 mod service;
@@ -42,7 +43,7 @@ pub struct Options {
 }
 
 fn options(a: &[String]) -> anyhow::Result<Options> {
-    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan list|stop";
+    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan list|stop|clean";
     let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() {
         Some("run") => false,
@@ -137,6 +138,7 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("service") => return service::main(),
         Some("list" | "stop") => std::process::exit(client::ask(&args[0])?),
+        Some("clean") => return clean::main(),
         Some("checker") => return check::main(&args[1..]),
         // Started by the service.
         Some("base") => {

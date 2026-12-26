@@ -109,9 +109,11 @@ functions that it awaits directly.
 
     kaochbuan run   [options] [<project>] [-- <arguments>]
     kaochbuan watch [options] [<project>] [-- <arguments>]
-    kaochbuan list | stop
+    kaochbuan list | stop | clean
 
 `<project>` is the current directory by default. `list` shows what the service keeps in memory, and `stop` stops it.
+`clean` empties the cache that all projects share, unless a program or the service is using it: the next launch of each
+project then builds its macros and build scripts again.
 
 | Option | Effect |
 |---|---|
@@ -230,7 +232,7 @@ The decisions, with the alternatives that were rejected and the measurements, ar
 - Processors are seen as limited to SSE2.
 - All atomic operations use the strictest ordering: one that is too weak in your code may go unnoticed.
 - The size of a future differs from the one that rustc gives.
-- The shared cache is never emptied: delete `~/.cache/kaochbuan` when no program is running to get its space back.
+- The shared cache only grows: `kaochbuan clean` empties it.
 
 The ADRs give the complete lists.
 

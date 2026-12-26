@@ -127,6 +127,7 @@ fn load_all(project: &Path, s: &mut State) -> Res<()> {
             .args(more)
             .arg("--target-dir")
             .arg(crate::project::cargo_dir())
+            .envs(crate::project::cargo_env())
             .env("__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS", "nightly")
             .current_dir(project)
             .stdin(Stdio::null())

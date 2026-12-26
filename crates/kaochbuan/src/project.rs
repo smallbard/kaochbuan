@@ -42,6 +42,38 @@ pub fn cargo_dir() -> PathBuf {
     cache().join("cargo")
 }
 
+/// Settings of every call of cargo in this folder: with others, it would build everything again beside. The symbols of the
+/// build scripts and of the macros would take two thirds of the space.
+pub fn cargo_env() -> Option<(&'static str, &'static str)> {
+    const STRIP: &str = "CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP";
+    std::env::var_os(STRIP).is_none().then_some((STRIP, "true"))
+}
+
+fn users() -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(cache())?;
+    std::fs::File::create(cache().join("use.lock"))
+}
+/// Keeps the content of the cache until the end of this process, and of those that it creates by `fork`.
+fn hold() -> std::io::Result<()> {
+    static HELD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        let f = users()?;
+        f.lock_shared()?;
+        *held = Some(f);
+    }
+    Ok(())
+}
+/// The cache for oneself, as long as the file is open. `None`: a program uses it.
+pub fn exclusive() -> std::io::Result<Option<std::fs::File>> {
+    let f = users()?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Exclusive use of the common folder of cargo, on behalf of a worktree.
 ///
 /// Cargo gives the same place there to the packages of all the worktrees of a project, and only compares dates: files
@@ -56,7 +88,7 @@ pub struct Turn {
 static LOCAL: std::sync::Mutex<(PathBuf, Vec<(String, PathBuf)>)> = std::sync::Mutex::new((PathBuf::new(), vec![]));
 impl Turn {
     pub fn take() -> std::io::Result<Turn> {
-        std::fs::create_dir_all(cache())?;
+        hold()?;
         let lock = std::fs::File::create(cache().join("scripts.lock"))?;
         lock.lock()?;
         let local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,7 +316,9 @@ impl Front {
         // Until the outputs are read and copied, no other worktree must write its own there.
         let turn = Turn::take()?;
         hir_expand::OUTPUTS.write().unwrap_or_else(|e| e.into_inner()).clear();
-        let scripts = ws.run_build_scripts(&config, &|_| ())?;
+        // Only here: the other uses of the configuration would show this variable to the program.
+        let extra_env = cargo_env().map(|(k, v)| (k.to_owned(), Some(v.to_owned()))).into_iter().collect();
+        let scripts = ws.run_build_scripts(&CargoConfig { extra_env, ..config.clone() }, &|_| ())?;
         ws.set_build_scripts(scripts);
         turn.done();
         let built = lap();
