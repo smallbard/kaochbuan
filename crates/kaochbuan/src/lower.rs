@@ -536,11 +536,13 @@ impl<'a, 'db> Lower<'a, 'db> {
                     for (i, alt) in alts.into_iter().enumerate() {
                         self.or_choice.extend(alt);
                         let next = if i + 1 == n { next_arm } else { self.block() };
-                        self.test(arm.pat, &scrut, next)?;
+                        self.test(arm.pat, &scrut, next, *expr)?;
                         if let Some(g) = arm.guard {
+                            // The guard may contain a `match` with its own guards: ours come back after it.
+                            let outer = self.alias.clone();
                             self.guard_aliases(arm.pat, &scrut)?;
                             self.cond(g, depth, next)?;
-                            self.alias.clear();
+                            self.alias = outer;
                             if n > 1 && !self.scopes[depth].drops.is_empty() { bail!("guard with drops on an or-pattern"); }
                         }
                         self.bind(arm.pat, &scrut)?;
@@ -890,11 +892,9 @@ impl<'a, 'db> Lower<'a, 'db> {
             },
             Expr::UnaryOp { expr, op: UnaryOp::Deref } => {
                 let t = self.ty_adj(*expr);
-                if t.is_ref() || t.is_raw_ptr() || t.is_box() {
-                    if self.infer.method_resolution(e).is_none() || self.ty(*expr).builtin_deref(true).is_some() {
-                        let p = self.place_adj(*expr, if self.ty(*expr).builtin_deref(true).is_some() { &[] } else { self.adj(*expr) })?;
-                        return self.project(&p, Proj::Deref);
-                    }
+                if (t.is_ref() || t.is_raw_ptr() || t.is_box()) && (self.infer.method_resolution(e).is_none() || self.ty(*expr).builtin_deref(true).is_some()) {
+                    let p = self.place_adj(*expr, if self.ty(*expr).builtin_deref(true).is_some() { &[] } else { self.adj(*expr) })?;
+                    return self.project(&p, Proj::Deref);
                 }
                 let mutable = matches!(self.infer.method_resolution(e), Some((f, _)) if Some(f) == self.cx.it().lang_items().DerefMut_deref_mut);
                 // The adjustment of the operand is the borrow made by `deref`: start from the bare place.
@@ -939,6 +939,12 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     // ----- paths -----
+    /// What this expression sees, including the items of the blocks around it.
+    fn resolver_at(&self, e: ExprId) -> Resolver<'db> {
+        let mut r = self.resolver.clone();
+        let _ = r.update_to_inner_scope(self.cx.db, self.store_owner, e);
+        r
+    }
     fn resolve(&self, e: ExprId) -> Res<ValueNs> {
         let Expr::Path(p) = &self.store[e] else { bail!("path expected") };
         if self.infer.assoc_resolutions_for_expr(e).is_none() && let Some(v) = self.infer.variant_resolution_for_expr(e) {
@@ -946,9 +952,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
         if let Some((CandidateId::ConstId(c), _)) = self.infer.assoc_resolutions_for_expr(e) { return Ok(ValueNs::ConstId(c)); }
         if let Some((CandidateId::FunctionId(f), _)) = self.infer.assoc_resolutions_for_expr(e) { return Ok(ValueNs::FunctionId(f)); }
-        let mut r = self.resolver.clone();
-        let _ = r.update_to_inner_scope(self.cx.db, self.store_owner, e);
-        r.resolve_path_in_value_ns_fully(self.cx.db, p, self.store.expr_path_hygiene(e)).ok_or_else(|| "name not found".into())
+        self.resolver_at(e).resolve_path_in_value_ns_fully(self.cx.db, p, self.store.expr_path_hygiene(e)).ok_or_else(|| "name not found".into())
     }
     fn const_args(&self, r: Option<(CandidateId, GenericArgs<'db>)>) -> GenericArgs<'db> { r.map_or_else(GenericArgs::empty, |r| self.cx.norm(r.1)) }
     fn path_value(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> {
@@ -1086,7 +1090,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             self.cur = next;
             self.or_choice.extend(alt);
             next = self.block();
-            if n > 1 || else_branch.is_some() { self.test(pat, &v, next)?; }
+            if n > 1 || else_branch.is_some() { self.test(pat, &v, next, init)?; }
             self.bind(pat, &v)?;
             self.end(Term::Goto(bound), next);
         }
@@ -1151,7 +1155,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 for (i, alt) in alts.into_iter().enumerate() {
                     self.or_choice.extend(alt);
                     let next = self.block();
-                    self.test(*pat, &v, next)?;
+                    self.test(*pat, &v, next, *expr)?;
                     self.bind(*pat, &v)?;
                     self.end(Term::Goto(bound), next);
                     if i + 1 == n { self.exit(depth, no); }
@@ -1307,8 +1311,9 @@ impl<'a, 'db> Lower<'a, 'db> {
             _ => { let t = self.temp(ty); self.into_adj(&t, e, &[])?; Ok(Operand::Copy(t.p)) }
         }
     }
-    /// Checks that `v` matches the pattern, otherwise goes to `no`. Binds nothing.
-    fn test(&mut self, p: PatId, v: &Pl<'db>, no: Block) -> Res<()> {
+    /// Checks that `v` matches the pattern, otherwise goes to `no`. Binds nothing. `from`: the expression that gives `v`,
+    /// whose scope is where the names of the pattern are looked up.
+    fn test(&mut self, p: PatId, v: &Pl<'db>, no: Block, from: ExprId) -> Res<()> {
         let store = self.store;
         let v = &self.pat_place(p, v)?;
         if let Some(var) = self.infer.variant_resolution_for_pat(p) && let VariantId::EnumVariantId(ev) = var {
@@ -1322,11 +1327,11 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
         match &store[p] {
             Pat::Or(alts) => {
-                if let Some(a) = self.or_choice.get(&p).copied() { return self.test(a, v, no); }
+                if let Some(a) = self.or_choice.get(&p).copied() { return self.test(a, v, no, from); }
                 let ok = self.block();
                 for (i, a) in alts.iter().enumerate() {
                     let next = if i + 1 == alts.len() { no } else { self.block() };
-                    self.test(*a, v, next)?;
+                    self.test(*a, v, next, from)?;
                     self.end(Term::Goto(ok), next);
                 }
                 self.cur = ok;
@@ -1339,10 +1344,10 @@ impl<'a, 'db> Lower<'a, 'db> {
             Pat::Path(path) if self.infer.variant_resolution_for_pat(p).is_none() => {
                 let c = match self.infer.assoc_resolutions_for_pat(p) {
                     Some((CandidateId::ConstId(c), a)) => Const::Item(c, self.cx.norm(a)),
-                    _ => match self.resolver.resolve_path_in_value_ns_fully(self.cx.db, path, self.store.pat_path_hygiene(p)) {
+                    _ => match self.resolver_at(from).resolve_path_in_value_ns_fully(self.cx.db, path, self.store.pat_path_hygiene(p)) {
                         Some(ValueNs::ConstId(c)) => Const::Item(c, GenericArgs::empty()),
                         Some(ValueNs::StructId(_)) => return Ok(()),
-                        _ => return self.pat_block_const(p, v, no),
+                        _ => bail!("pattern constant not found"),
                     },
                 };
                 self.test_eq(v, Operand::Const(c, v.ty), no)?;
@@ -1358,21 +1363,8 @@ impl<'a, 'db> Lower<'a, 'db> {
             Pat::NotNull | Pat::Box { .. } | Pat::Deref { .. } => bail!("unsupported pattern"),
             _ => {}
         }
-        for (s, sv) in self.sub_pats(p, v)? { self.test(s, &sv, no)?; }
+        for (s, sv) in self.sub_pats(p, v)? { self.test(s, &sv, no, from)?; }
         Ok(())
-    }
-    /// Constant local to a block: the resolver of the function does not see it, that of the block does.
-    fn pat_block_const(&mut self, p: PatId, v: &Pl<'db>, no: Block) -> Res<()> {
-        let Pat::Path(path) = &self.store[p] else { bail!("path expected") };
-        let hygiene = self.store.pat_path_hygiene(p);
-        for (e, _) in self.store.exprs() {
-            let mut r = self.resolver.clone();
-            let _ = r.update_to_inner_scope(self.cx.db, self.store_owner, e);
-            if let Some(ValueNs::ConstId(c)) = r.resolve_path_in_value_ns_fully(self.cx.db, path, hygiene) {
-                return self.test_eq(v, Operand::Const(Const::Item(c, GenericArgs::empty()), v.ty), no);
-            }
-        }
-        bail!("pattern constant not found")
     }
     /// Binds the variables of the pattern, already checked.
     fn bind(&mut self, p: PatId, v: &Pl<'db>) -> Res<()> {

@@ -161,6 +161,17 @@ cases! {
         bindings => |t| { let mut p = (1u64, Some(5u64)); if let (ref mut a, Some(b)) = p { *a += b; } t.p(p.0); match &mut p { (a, Some(b)) => { *b += *a; } _ => {} } t.p(p.1.unwrap()); }
         or_and_consts => |t| { const K: u64 = 4; for x in [1u64, 4, 8, 100] { t.p(match x { 1 | 2 => 1, K => 2, 5..10 => 3, _ => 4 }); } }
         strings => |t| { for s in ["a", "bc", ""] { t.p(match s { "a" => 1, "bc" => 2, _ => 3 }); } t.p(match b"xy" { b"xy" => 5, _ => 6 }); }
+        nested_guards => |t| {
+            fn f(v: u64, o: Option<u64>) -> u64 { match v { n if matches!(o, Some(b) if b > 0) && n > 3 => n, n if let Some(x) = o && matches!(x, y if y > n) => x + n, _ => 0 } }
+            t.p(f(10, Some(1))); t.p(f(2, Some(1))); t.p(f(2, Some(5))); t.p(f(10, None));
+        }
+        block_constants => |t| {
+            const K: u64 = 1;
+            fn siblings(x: u64) -> u64 { let a = { const Z: u64 = 5; matches!(x, Z) }; let b = { const Z: u64 = 6; matches!(x, Z) }; a as u64 * 10 + b as u64 }
+            fn hides(x: u64) -> u64 { let r = { const K: u64 = 2; match x { K => 1, _ => 0 } }; r * 10 + matches!(x, K) as u64 }
+            fn bound(x: u64) -> u64 { const K: u64 = 3; let K = x else { return 7 }; if let K | 9 = x { 8 } else { 0 } }
+            for x in [1, 2, 3, 5, 6] { t.p(siblings(x)); t.p(hides(x)); t.p(bound(x)); }
+        }
         let_chains => |t| { let o = Some(3u64); if let Some(x) = o && x > 2 && let Some(y) = o.map(|v| v * 2) { t.p(x + y); } }
         labelled => |t| { let r = 'o: loop { let mut i = 0u64; loop { i += 1; if i == 7 { break 'o i * 2; } } }; t.p(r); t.p('b: { if r == 14 { break 'b 1; } 2 }); }
         nested_refs => |t| { let v = &&Some(&5u64); if let Some(x) = v { t.p(**x); } }
