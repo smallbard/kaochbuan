@@ -15,5 +15,8 @@ be redone at each version change; `grep -rn "kaochbuan :" vendor` shows the fixe
 | `hir-ty` | An associated type inherited from the specialized implementation (`Fuse<I>` for `I: FusedIterator`) remained unknown |
 | `hir-ty` | A const generic parameter passed as an argument (`_mm_slli_si128(a, 2)`) had no value |
 | `hir-ty` | The hidden type of an alias `type T = impl …` defined by `#[define_opaque(T)]` remained unknown: `Backtrace`, `env::split_paths` |
+| `hir-ty` | A `derive` inside an unnamed block (`const _: () = { #[derive(PartialEq)] struct … }`) produced two implementations, hence an ambiguity |
+| `hir-ty` | Trait proofs stopped at depth 50, against 128 for rustc: the `Send` proof of a large future failed |
+| `hir-expand` | `include!` only read `.rs` files (ICU4X includes `*.rs.data` files) |
 
 If a rust-analyzer release fixes one of these points, delete the copy and its line in `[patch]`.

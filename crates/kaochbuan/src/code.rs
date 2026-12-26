@@ -275,6 +275,8 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
     if FunctionSignature::is_intrinsic(cx.db, f) || matches!(container, ItemContainerId::ExternBlockId(_)) || !sig.has_body() { return Ok(To::Native(f, ga)); }
     // Fonctions créées par `syscall!`, ou qui utilisent `dlsym!` : rust-analyzer perd les macros imbriquées.
     if is_core() && (matches!(fname.as_str(), "min_stack_size" | "__cpuid" | "__cpuid_count" | "_xgetbv") || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
+    // Appels système en assembleur, sans passer par la libc.
+    if crate::intrinsics::raw_syscall(&fname) && f.krate(cx.db).extra_data(cx.db).display_name.as_ref().is_some_and(|n| n.canonical_name().as_str() == "rustix") { return Ok(To::Native(f, ga)); }
     Ok(To::Inst(Inst::Fn(f, ga)))
 }
 
@@ -361,7 +363,10 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
     let mut locals: Vec<(u32, u32)> = g.offs.iter().enumerate().filter_map(|(i, o)| { let e = g.offs.get(i + 1).copied().or(caller).unwrap_or(at as u32); (e > *o).then_some((*o, e - o)) }).collect();
     locals.extend(caller.map(|c| (c, 8)));
     locals.sort();
-    Ok(Code { keep: body.keep, starts, locals, hits: Shared::new(0), stale: Shared::new(false), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![],
+    // Le résultat d'une constante peut contenir l'adresse d'un de ses temporaires, que rustc prolonge alors sans fin :
+    // `&[NOM.as_str()]` dans une statique.
+    let keep = body.keep || matches!(inst, Inst::Const(..) | Inst::Static(_) | Inst::Inline(..)) && body.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(&s.rv, Rvalue::Addr(p) if !p.proj.iter().any(|p| matches!(p, Proj::Deref))));
+    Ok(Code { keep, starts, locals, hits: Shared::new(0), stale: Shared::new(false), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![],
          ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
 }
 
@@ -676,7 +681,7 @@ impl<'db> Gen<'_, 'db> {
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
                             // Instruction du processeur : seul son `link_name` la désigne.
                             None if let name = crate::find::symbol(self.cx.db, f, &n) && name.starts_with("llvm.") => {
-                                let Some(f) = intrinsics::native(self.m, &name, ga, &tys, dt)? else { bail!("instruction {name} non prise en charge") };
+                                let Some(f) = crate::simd::sse(&name) else { bail!("instruction {name} non prise en charge") };
                                 self.ops.push(Op::Native { f, args, sizes, d, ret, direct: None });
                                 Op::Jump(next)
                             }

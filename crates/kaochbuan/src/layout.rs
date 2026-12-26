@@ -15,6 +15,7 @@ use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
 use crate::{Res, bail, ty::Cx};
 
 impl<'db> Cx<'db> {
+    pub fn owner_name(&self, o: hir_ty::InferBodyId<'db>) -> String { match o.as_function() { Some(f) => hir_def::signatures::FunctionSignature::of(self.db, f).name.as_str().to_owned(), None => "{constante}".into() } }
     pub(crate) fn compute_layout(&self, t: Ty<'db>) -> Res<Layout> {
         let dl = self.db.target_data_layout_or_default(self.env.krate);
         let calc = LayoutCalculator::new(dl);
@@ -44,7 +45,11 @@ impl<'db> Cx<'db> {
         let Some((id, by_move, _)) = crate::coroutine::of(t) else { bail!("futur attendu") };
         let c = self.coroutine(id, by_move)?;
         let fields = self.future(t)?;
-        let parts = fields.iter().map(|t| { let l = self.layout(*t)?; Ok((l.size.bytes(), l.align.bytes())) }).collect::<Res<Vec<_>>>()?;
+        let parts = fields.iter().zip(&c.fields).map(|(t, declared)| {
+            // Le type avant remplacement des paramètres dit d'où vient un champ impossible à placer.
+            let l = self.layout(*t).map_err(|e| if e.len() > 1500 { e } else { format!("{e} < champ {declared:?} de {}", self.owner_name(id.loc(self.db).owner)) })?;
+            Ok((l.size.bytes(), l.align.bytes()))
+        }).collect::<Res<Vec<_>>>()?;
         let mut order: Vec<usize> = (0..parts.len()).collect();
         order.sort_by_key(|i| (*i != crate::coroutine::STATE as usize, cmp::Reverse(parts[*i]), *i));
         let mut at = vec![0u64; parts.len()];

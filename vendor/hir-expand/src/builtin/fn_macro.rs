@@ -831,6 +831,14 @@ fn parse_string(tt: &tt::TopSubtree, allow_rest_args: bool) -> Result<(Symbol, S
     .map_err(expect_literal)
 }
 
+/// kaochbuan : un fichier lu directement n'a pas de position propre, tout y est à l'endroit de l'appel.
+struct AtCall(Span);
+impl syntax_bridge::SpanMapper for AtCall {
+    fn span_for(&self, _: syntax::TextRange) -> Span {
+        self.0
+    }
+}
+
 fn include_expand(
     db: &dyn SourceDatabase,
     arg_id: MacroCallId,
@@ -840,10 +848,25 @@ fn include_expand(
     let editioned_file_id = match include_input_to_file_id(db, arg_id, tt) {
         Ok(editioned_file_id) => editioned_file_id,
         Err(e) => {
-            return ExpandResult::new(
-                tt::TopSubtree::empty(DelimSpan { open: span, close: span }),
-                e,
-            );
+            // kaochbuan : rust-analyzer ne charge que les fichiers `.rs`. ICU4X inclut des `.rs.data`.
+            let read = parse_string(tt, false).ok().filter(|(path, _)| !path.as_str().ends_with(".rs"));
+            let read = read.and_then(|(path, at)| read_included(db, arg_id, path.as_str(), at).ok());
+            let edition = arg_id.loc(db).krate.data(db).edition;
+            let parsed = read.and_then(|b| String::from_utf8(b).ok()).map(|text| {
+                syntax_node_to_token_tree(
+                    &syntax::SourceFile::parse(&text, edition).syntax_node(),
+                    AtCall(span),
+                    span,
+                    syntax_bridge::DocCommentDesugarMode::ProcMacro,
+                )
+            });
+            return match parsed {
+                Some(tt) => ExpandResult::ok(tt),
+                None => ExpandResult::new(
+                    tt::TopSubtree::empty(DelimSpan { open: span, close: span }),
+                    e,
+                ),
+            };
         }
     };
     // FIXME: Parse errors

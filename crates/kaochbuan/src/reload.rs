@@ -580,16 +580,18 @@ impl<'db> Machine<'db> {
         (self.cx.layouts, self.cx.coroutines, self.cx.futures) = (layouts, coroutines, futures);
         self.version.set(self.version.get() + 1);
         self.epoch.set(self.epoch.get() + 1);
-        let lost = |d: Def<'db>| !kept.contains(&self.def_crate(d));
+        // Un module absent du nouveau projet n'a même plus de crate : ce qu'il définissait est perdu.
+        let keeps = |k: &mut dyn FnMut() -> base_db::Crate| { let mut found = None; holds(|| found = Some(k())); found.is_some_and(|k| kept.contains(&k)) };
+        let lost = |d: Def<'db>| { let mut d = Some(d); !keeps(&mut || self.def_crate(d.take().unwrap())) };
         *self.known.borrow_mut() = Default::default();
         self.tracked.borrow_mut().clear();
-        self.bodies.borrow_mut().retain(|k, _| kept.contains(&owner_crate(self, self.owner(k))));
-        self.locations.borrow_mut().retain(|(o, _), _| kept.contains(&owner_crate(self, *o)));
+        self.bodies.borrow_mut().retain(|k, _| keeps(&mut || owner_crate(self, self.owner(k))));
+        self.locations.borrow_mut().retain(|(o, _), _| keeps(&mut || owner_crate(self, *o)));
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
-        self.cx.coroutines.borrow_mut().retain(|k, _| kept.contains(&owner_crate(self, k.0.loc(self.cx.db).owner)));
+        self.cx.coroutines.borrow_mut().retain(|k, _| keeps(&mut || owner_crate(self, k.0.loc(self.cx.db).owner)));
         // Un rechargement cherche ici quels futurs en contiennent d'autres : ceux dont la disposition reste doivent rester.
         self.cx.futures.borrow_mut().retain(|t, f| !self.mentions(*t, &lost) && !f.iter().any(|f| self.mentions(*f, &lost)));
     }
@@ -618,7 +620,8 @@ impl<'db> Machine<'db> {
     /// N'exécute que des constantes. `tried` : ce qui a déjà été vu, y compris les échecs, qui seront retentés à l'appel.
     pub fn prepare(&self, main: FunctionId, budget: std::time::Duration, wanted: &HashSet<u64>, tried: &mut HashSet<usize>) -> bool {
         let end = Instant::now() + budget;
-        self.locked(|| {
+        self.preparing.set(true);
+        let done = self.locked(|| {
             let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]);
             if let Some(f) = start {
                 let ret = self.cx.norm(self.cx.open(self.cx.db.callable_item_signature(CallableDefId::FunctionId(main)).instantiate_identity().skip_norm_wip()).output());
@@ -635,7 +638,9 @@ impl<'db> Machine<'db> {
                     let _ = self.code(e);
                 }
             }
-        })
+        });
+        self.preparing.set(false);
+        done
     }
     /// Ajoute ou retire un fichier de la racine de son paquet, sans toucher aux autres racines.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {

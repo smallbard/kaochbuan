@@ -1221,7 +1221,8 @@ impl<'db> Interner for DbInterner<'db> {
     }
 
     fn recursion_limit(self) -> usize {
-        50
+        // kaochbuan: rustc's default. With 50, `Send` cannot be proved for a state holding an HTTP client.
+        128
     }
 
     fn is_type_const(self, _def_id: Self::DefId) -> bool {
@@ -1490,6 +1491,10 @@ impl<'db> Interner for DbInterner<'db> {
                 };
                 module.block(self.db)
             });
+            // kaochbuan: `const _: () = { .. }` blocks are already collected with their crate. Visiting them again
+            // as the block of the type gives the same impl twice, which is ambiguous for builtin derives.
+            let in_block = type_block.is_some() || trait_block.is_some();
+            let mut seen: Vec<Self::ImplId> = Vec::new();
             TraitImpls::for_each_crate_and_block_trait_and_type(
                 self.db,
                 in_self_and_deps(),
@@ -1498,11 +1503,16 @@ impl<'db> Interner for DbInterner<'db> {
                 &mut |impls| {
                     let (regular_impls, builtin_derive_impls) =
                         impls.for_trait_and_self_ty(trait_def_id.0, &simp);
-                    for &impl_ in regular_impls {
-                        try_visit!(f(impl_.into()));
-                    }
-                    for &impl_ in builtin_derive_impls {
-                        try_visit!(f(impl_.into()));
+                    let regular_impls = regular_impls.iter().map(|&impl_| impl_.into());
+                    let builtin_derive_impls = builtin_derive_impls.iter().map(|&impl_| impl_.into());
+                    for impl_ in regular_impls.chain(builtin_derive_impls) {
+                        if in_block {
+                            if seen.contains(&impl_) {
+                                continue;
+                            }
+                            seen.push(impl_);
+                        }
+                        try_visit!(f(impl_));
                     }
                     R::output()
                 },

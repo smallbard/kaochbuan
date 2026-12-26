@@ -104,3 +104,31 @@ pub fn native<'db>(cx: &Cx<'db>, name: &str, tys: &[Ty<'db>], ret: Ty<'db>) -> R
         _ => return Ok(None),
     }))
 }
+
+/// Instructions SSE que `core::arch` ne sait pas décrire autrement : le binaire de la VM les a aussi.
+pub fn sse(name: &str) -> Option<NativeFn> {
+    use std::arch::x86_64::*;
+    // Lecture, opération et écriture d'un vecteur.
+    macro_rules! ints { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_si128(d as *mut _, $f(_mm_loadu_si128(a[0] as *const _), _mm_loadu_si128(a[1] as *const _))); Ok(()) }) } }
+    macro_rules! singles { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_ps(d as *mut _, $f(_mm_loadu_ps(a[0] as *const _), _mm_loadu_ps(a[1] as *const _))); Ok(()) }) } }
+    macro_rules! doubles { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_pd(d as *mut _, $f(_mm_loadu_pd(a[0] as *const _), _mm_loadu_pd(a[1] as *const _))); Ok(()) }) } }
+    macro_rules! single { ($f:ident as $t:ty) => { Rc::new(|a, d| unsafe { (d as *mut $t).write_unaligned($f(_mm_loadu_ps(a[0] as *const _))); Ok(()) }) } }
+    macro_rules! double { ($f:ident as $t:ty) => { Rc::new(|a, d| unsafe { (d as *mut $t).write_unaligned($f(_mm_loadu_pd(a[0] as *const _))); Ok(()) }) } }
+    macro_rules! plain { ($f:ident) => { Rc::new(|_, _| { #[allow(unused_unsafe)] unsafe { $f() }; Ok(()) }) } }
+    let (set, op) = name.strip_prefix("llvm.x86.")?.split_once('.')?;
+    Some(match (set, op) {
+        ("sse", "sfence") => plain!(_mm_sfence), ("sse2", "lfence") => plain!(_mm_lfence), ("sse2", "mfence") => plain!(_mm_mfence), ("sse2", "pause") => plain!(_mm_pause),
+        ("sse", "min.ps") => singles!(_mm_min_ps), ("sse", "max.ps") => singles!(_mm_max_ps), ("sse", "min.ss") => singles!(_mm_min_ss), ("sse", "max.ss") => singles!(_mm_max_ss),
+        ("sse2", "min.pd") => doubles!(_mm_min_pd), ("sse2", "max.pd") => doubles!(_mm_max_pd), ("sse2", "min.sd") => doubles!(_mm_min_sd), ("sse2", "max.sd") => doubles!(_mm_max_sd),
+        ("sse", "cvtss2si") => single!(_mm_cvtss_si32 as i32), ("sse", "cvttss2si") => single!(_mm_cvttss_si32 as i32), ("sse", "cvtss2si64") => single!(_mm_cvtss_si64 as i64), ("sse", "cvttss2si64") => single!(_mm_cvttss_si64 as i64),
+        ("sse2", "cvtsd2si") => double!(_mm_cvtsd_si32 as i32), ("sse2", "cvttsd2si") => double!(_mm_cvttsd_si32 as i32), ("sse2", "cvtsd2si64") => double!(_mm_cvtsd_si64 as i64), ("sse2", "cvttsd2si64") => double!(_mm_cvttsd_si64 as i64),
+        ("sse2", "cvtps2dq") => single!(_mm_cvtps_epi32 as __m128i), ("sse2", "cvttps2dq") => single!(_mm_cvttps_epi32 as __m128i), ("sse2", "cvtpd2dq") => double!(_mm_cvtpd_epi32 as __m128i), ("sse2", "cvttpd2dq") => double!(_mm_cvttpd_epi32 as __m128i),
+        ("sse2", "packssdw.128") => ints!(_mm_packs_epi32), ("sse2", "packsswb.128") => ints!(_mm_packs_epi16), ("sse2", "packuswb.128") => ints!(_mm_packus_epi16),
+        ("sse2", "pavg.b") => ints!(_mm_avg_epu8), ("sse2", "pavg.w") => ints!(_mm_avg_epu16), ("sse2", "psad.bw") => ints!(_mm_sad_epu8),
+        ("sse2", "pmadd.wd") => ints!(_mm_madd_epi16), ("sse2", "pmulh.w") => ints!(_mm_mulhi_epi16), ("sse2", "pmulhu.w") => ints!(_mm_mulhi_epu16),
+        ("sse2", "psll.w") => ints!(_mm_sll_epi16), ("sse2", "psll.d") => ints!(_mm_sll_epi32), ("sse2", "psll.q") => ints!(_mm_sll_epi64),
+        ("sse2", "psrl.w") => ints!(_mm_srl_epi16), ("sse2", "psrl.d") => ints!(_mm_srl_epi32), ("sse2", "psrl.q") => ints!(_mm_srl_epi64),
+        ("sse2", "psra.w") => ints!(_mm_sra_epi16), ("sse2", "psra.d") => ints!(_mm_sra_epi32),
+        _ => return None,
+    })
+}

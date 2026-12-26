@@ -128,6 +128,26 @@ Measured on 2026-12-25 with the backend project, 16 cores. "Before": `main` at c
 
 `KAO_THREADS` sets the number of threads.
 
+## A real server
+
+Measured on 2026-12-26: the web server of the backend project (PostgreSQL, background jobs), in `watch` mode with
+`--service`. Single measurements, except for reloads.
+
+| | Result |
+|---|---|
+| Ready without the service | 50 s |
+| Ready, first worktree of the service | 52 s |
+| Ready, worktree 5 or 60 commits away | 42 s, 41 s |
+| Modified page visible, server running (5 tries in each of 2 worktrees) | 1.6 to 1.9 s, 2.4 s the first time |
+| Memory private to each session | 7 to 8 GB |
+| Memory of the base | 3.1 GB |
+
+- **The base prepares too little**: 3,178 of the 21,075 functions the server uses. Each session translates the rest for
+  itself, hence most of its start-up time and memory. Probable cause, not verified: preparation follows calls from
+  `main`, and does not see those that go through a `dyn Trait`.
+- **In a reload**, translation takes 1 ms, rereading and comparing sources 0.6 s. The remaining second is not explained
+  yet.
+
 ## Known limits
 
 - `--natif` and `--eco` are not accepted with `--service`.

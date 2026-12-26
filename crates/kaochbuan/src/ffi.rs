@@ -347,6 +347,15 @@ pub fn sig_of<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Sig> {
 }
 
 pub fn symbol(name: &str) -> Option<usize> {
+    // La glibc met ces fonctions dans chaque binaire (`libc_nonshared.a`), pas dans l'objet partagé : `dlsym` ne les
+    // trouve pas. Les nôtres font la même chose.
+    unsafe extern "C" { fn at_quick_exit(f: extern "C" fn()) -> libc::c_int; }
+    match name {
+        "pthread_atfork" => return Some(libc::pthread_atfork as *const () as usize),
+        "atexit" => return Some(libc::atexit as *const () as usize),
+        "at_quick_exit" => return Some(at_quick_exit as *const () as usize),
+        _ => {}
+    }
     let c = CString::new(name).ok()?;
     let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
     (!p.is_null()).then_some(p as usize)

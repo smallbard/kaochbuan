@@ -20,11 +20,13 @@ mod layout;
 mod libs;
 mod lower;
 mod macros;
+pub mod last;
 pub mod memory;
 pub mod names;
 mod opt;
 pub mod project;
 pub mod reload;
+pub mod signal;
 mod shims;
 mod ty;
 

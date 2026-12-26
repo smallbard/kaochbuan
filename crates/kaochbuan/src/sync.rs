@@ -127,11 +127,21 @@ thread_local! {
 /// que ses propres données de thread existent encore.
 pub extern "C" fn at_thread_exit(f: usize, p: *mut u8, _: *mut u8) -> i32 { unsafe { (*CURRENT.get()).exit.borrow_mut().push((f, p)); } 0 }
 
+/// Une erreur de la machine termine le code lancé dans ce thread, sans personne pour la recevoir : le programme
+/// attendrait ce thread sans fin. Elle est donc affichée, et arrête le programme si `stop`.
+pub fn report(stop: bool) {
+    let Some(t) = (unsafe { CURRENT.get().as_ref() }) else { return };
+    let Some(Fault::Error(e) | Fault::Panic(e)) = t.failed.take() else { return };
+    eprintln!("[kaochbuan] arrêt d'un thread : {e}");
+    if stop { std::process::exit(1); }
+}
+
 struct Start { machine: crate::interp::Handle, f: extern "C" fn(*mut u8) -> *mut u8, arg: *mut u8 }
 extern "C" fn start(s: *mut Start) -> *mut u8 {
     let s = unsafe { Box::from_raw(s) };
     let m = s.machine.get();
     let r = (s.f)(s.arg);
+    report(!m.live);
     m.finish_thread();
     m.threads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     r

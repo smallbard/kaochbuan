@@ -312,3 +312,43 @@ fn commands_keep_running_across_reloads() {
     }
     p.expect("long fini-v7");
 }
+
+/// Le programme gère lui-même Ctrl-C et se termine : la surveillance aussi, au lieu d'attendre une modification.
+#[test]
+fn a_handled_signal_ends_the_watch() {
+    let main = r#"
+mod jeu;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+static FIN: AtomicBool = AtomicBool::new(false);
+extern "C" fn fin(_: i32) { FIN.store(true, SeqCst); }
+unsafe extern "C" { fn signal(s: i32, h: usize) -> usize; }
+fn main() {
+    unsafe { signal(2, fin as *const () as usize); }
+    println!("{}", jeu::pret());
+    while !FIN.load(SeqCst) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+    println!("au revoir");
+}
+"#;
+    let mut p = Live::start("signal", main, "pub fn pret() -> &'static str { \"pret\" }\n");
+    p.expect("pret");
+    unsafe { libc::kill(p.child.id() as i32, libc::SIGINT); }
+    p.expect("au revoir");
+    assert_eq!(p.child.wait().unwrap().code(), Some(130));
+}
+
+/// Une erreur de la machine dans un thread du programme s'affiche et arrête le programme, qui sinon l'attendrait.
+#[test]
+fn an_error_in_a_thread_is_reported() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("thread-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"essai\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+    std::fs::write(dir.join("src/main.rs"), "unsafe extern \"C\" { fn kao_absente(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let garde = t.clone(); std::thread::spawn(move || { unsafe { kao_absente() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(garde); }\n").unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--quiet", "--no-check"]).arg(&dir).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let code = loop { if let Some(s) = c.try_wait().unwrap() { break s.code(); } if Instant::now() > end { let _ = c.kill(); break None; } std::thread::sleep(Duration::from_millis(20)); };
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut text).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("arrêt d'un thread") && text.contains("kao_absente"), "{text}");
+}

@@ -53,6 +53,10 @@ pub struct Machine<'db> {
     /// Le programme peut être rechargé : son code n'est pas intégré chez les appelants, et une erreur de
     /// traduction devient une panique au lieu d'arrêter la machine.
     pub live: bool,
+    /// Traduit d'avance, sans les bibliothèques C : un échec ne doit pas être retenu.
+    pub(crate) preparing: Cell<bool>,
+    /// Symboles C cherchés en vain pendant ce temps.
+    lacking: Cell<u32>,
     /// Nombre de rechargements et de ménages : chaque thread vide alors son cache du solveur.
     pub version: Cell<u32>,
     /// État initial des statiques, pour relancer `main`.
@@ -99,7 +103,7 @@ fn layout(n: usize, a: usize) -> std::alloc::Layout { std::alloc::Layout::from_s
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
-        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
+        Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
     }
     /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
@@ -181,7 +185,7 @@ impl<'db> Machine<'db> {
         self.locked(|| e.code.get().map_or_else(|| self.translate(e), Ok))
     }
     fn translate(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
-        let name = self.name(&e.inst);
+        let (name, lacking) = (self.name(&e.inst), self.lacking.get());
         let ctx = |m: String| format!("{m} [dans {name}]");
         let c = match shims::body(&self.cx, &e.inst).map_err(ctx)? {
             Some(b) => generate(self, e.inst, &b, GenericArgs::empty(), name.clone()),
@@ -203,6 +207,8 @@ impl<'db> Machine<'db> {
                 match &*self.body(k) { Ok(b) => generate(self, e.inst, b, ga, name.clone()), Err(m) => Err(m.clone()) }
             }
         }.map_err(ctx)?;
+        // Ce code contient un échec que la session, qui a les bibliothèques, n'aura pas.
+        if self.lacking.get() != lacking { return Err(format!("{name} : bibliothèques C pas encore chargées")); }
         let c: &'db Code<'db> = Box::leak(Box::new(c));
         c.entry.set(Some(e));
         e.code.set(Some(c));
@@ -223,7 +229,7 @@ impl<'db> Machine<'db> {
     fn first(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> { self.relieve(self.thread()); self.locked(|| self.first_alone(e)) }
     fn first_alone(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         match self.code(e) {
-            Err(m) if self.live => {
+            Err(m) if self.live && !self.preparing.get() => {
                 let c: &'db Code<'db> = Box::leak(Box::new(Code::trap(self.name(&e.inst), m)));
                 c.entry.set(Some(e));
                 e.code.set(Some(c));
@@ -288,7 +294,7 @@ impl<'db> Machine<'db> {
         e.code.set(Some(n));
         n
     }
-    pub fn owner_name(&self, o: InferBodyId<'db>) -> String { match o.as_function() { Some(f) => FunctionSignature::of(self.cx.db, f).name.as_str().to_owned(), None => "{constante}".into() } }
+    pub fn owner_name(&self, o: InferBodyId<'db>) -> String { self.cx.owner_name(o) }
     pub fn name(&self, i: &Inst<'db>) -> String {
         match i {
             Inst::Fn(f, _) => FunctionSignature::of(self.cx.db, *f).name.as_str().to_owned(),
@@ -426,13 +432,18 @@ impl<'db> Machine<'db> {
             "miri_get_backtrace" => return Ok(no_frame as *const () as usize),
             _ => {}
         }
-        self.libs.find(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("fonction native {name} introuvable"))
+        self.c_symbol(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("fonction native {name} introuvable"))
+    }
+    fn c_symbol(&self, name: &str, link: impl FnOnce() -> Vec<crate::libs::Lib>) -> Res<Option<usize>> {
+        let r = self.libs.find(name, link);
+        if self.preparing.get() && !matches!(r, Ok(Some(_))) { self.lacking.set(self.lacking.get() + 1); }
+        r
     }
     /// Statique d'un bloc `extern`.
     pub fn extern_static(&self, s: hir_def::StaticId) -> Res<*mut u8> {
         let i = crate::find::static_info(self.cx.db, s);
         // Liaison faible : la statique contient l'adresse du symbole, ou zéro.
-        let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else if i.weak { crate::ffi::symbol(&i.symbol) } else { self.libs.find(&i.symbol, || crate::find::links(self.cx.db, s.lookup(self.cx.db).container, s.krate(self.cx.db)))? };
+        let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else if i.weak { crate::ffi::symbol(&i.symbol) } else { self.c_symbol(&i.symbol, || crate::find::links(self.cx.db, s.lookup(self.cx.db).container, s.krate(self.cx.db)))? };
         if i.weak { return Ok(Box::leak(Box::new(p.unwrap_or(0))) as *mut usize as *mut u8); }
         p.map(|p| p as *mut u8).ok_or_else(|| format!("symbole {} introuvable", i.symbol))
     }
@@ -472,7 +483,7 @@ impl<'db> Machine<'db> {
             macro_rules! enter { ($e:expr, $d:expr, $next:expr, $unwind:expr, $catch:expr, |$nb:ident, $nc:ident| $fill:block) => {{
                 let $nc = self.warm($e).map_err(|m| self.trace(m, code, &frames))?;
                 if self.world.contended() { self.pause(); }
-                if self.trace { eprintln!("{}{}", " ".repeat(frames.len()), $nc.name); }
+                if self.trace { crate::last::call(frames.len(), &$nc.name); }
                 let dest = $d;
                 let old = t.sp.get();
                 let $nb = self.push(t, $nc)?;
@@ -615,7 +626,7 @@ impl<'db> Machine<'db> {
                             *(nb.add(nc.args[0].0 as usize) as *mut u64) = data as u64;
                         })
                     }
-                    Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; raise!(*unwind) }
+                    Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; if std::env::var_os("KAO_PILE").is_some() { eprintln!("panic : {:?}", self.trace(String::new(), code, &frames)); } raise!(*unwind) }
                     Op::Return => leave!(),
                     Op::Resume => raise!(NONE),
                     Op::Unreachable => return Err(self.trace("instruction inatteignable exécutée".into(), code, &frames)),
@@ -657,7 +668,7 @@ impl<'db> Machine<'db> {
         }
     }
     fn trace(&self, m: String, code: &Code<'db>, frames: &[Frame<'db>]) -> Fault {
-        let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(6).collect();
+        let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(std::env::var("KAO_PILE").ok().and_then(|n| n.parse().ok()).unwrap_or(6)).collect();
         Fault::Error(format!("{m} [pile : {}]", at.join(" < ")))
     }
 }

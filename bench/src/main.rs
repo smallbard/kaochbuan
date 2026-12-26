@@ -6,6 +6,7 @@ mod exact;
 mod ra_bench;
 mod scan;
 mod speed;
+mod types;
 
 use std::{path::{Path, PathBuf}, time::Duration};
 
@@ -85,6 +86,7 @@ pub fn summary(samples: &[Sample]) -> String {
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let [_, cmd, project] = &args[..] && cmd == "scan" { return scan::run(&std::fs::canonicalize(project)?); }
+    if let [_, cmd, project, rest @ ..] = &args[..] && cmd == "types" { return types::run(&std::fs::canonicalize(project)?, rest.first().map_or("", |s| s)); }
     if let [_, cmd, project, rest @ ..] = &args[..] && (cmd == "exact" || cmd == "speed") {
         // L'interpréteur est récursif : grande pile.
         let (project, rest, exact) = (std::fs::canonicalize(project)?, rest.to_vec(), cmd == "exact");
@@ -95,7 +97,8 @@ fn main() -> anyhow::Result<()> {
         bail!("usage : rust-vm-bench <ra|cargo> <projet> <scenarios.json> [options]\n  \
                ra    [iterations] [--deps]\n  cargo <iterations> <target-dir> <args cargo...>\n\
                ou    rust-vm-bench exact <corpus> [filtre] [--ra] [--il] [--mir]\n\
-               ou    rust-vm-bench speed <corpus> [filtre] [--il]");
+               ou    rust-vm-bench speed <corpus> [filtre] [--il]\n\
+               ou    rust-vm-bench types <projet> [crate]");
     };
     let project = std::fs::canonicalize(Path::new(project))?;
     let scenarios: Vec<Scenario> = serde_json::from_str(&std::fs::read_to_string(scenarios)?)?;

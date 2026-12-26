@@ -24,3 +24,21 @@ fn a_macro_remembers_its_crate() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// Un bloc écrit par une macro suit l'édition de la crate qui la définit : c'est elle qui décide si les temporaires
+/// de sa dernière expression meurent avant ou après ses variables.
+#[test]
+fn a_macro_keeps_its_edition() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("edition-{}", std::process::id()));
+    let write = |p: &str, t: &str| { let p = dir.join(p); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); };
+    const MACRO: &str = "#[macro_export] macro_rules! bloc { () => { { let _a = $crate::Dit(\"variable\"); $crate::Dit(\"temporaire\").taille() } } }\npub struct Dit(pub &'static str);\nimpl Dit { pub fn taille(&self) -> usize { self.0.len() } }\nimpl Drop for Dit { fn drop(&mut self) { println!(\"{}\", self.0); } }\n";
+    for (n, e) in [("ancienne", "2021"), ("neuve", "2024")] {
+        write(&format!("{n}/Cargo.toml"), &format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"{e}\"\n"));
+        write(&format!("{n}/src/lib.rs"), MACRO);
+    }
+    write("Cargo.toml", "[package]\nname = \"essai\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nancienne = { path = \"ancienne\" }\nneuve = { path = \"neuve\" }\n");
+    write("src/main.rs", "fn main() { let n = ancienne::bloc!(); println!(\"{n}\"); let n = neuve::bloc!(); println!(\"{n}\"); }\n");
+    let o = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--quiet"]).arg(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "variable\ntemporaire\n10\ntemporaire\nvariable\n10\n", "{}", String::from_utf8_lossy(&o.stderr));
+}

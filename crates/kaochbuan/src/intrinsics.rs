@@ -37,6 +37,9 @@ pub fn direct<'db>(cx: &crate::ty::Cx<'db>, name: &str, ga: GenericArgs<'db>) ->
 }
 
 /// `None` : pas d'implémentation ici, le corps de secours de la bibliothèque sert.
+/// `syscall0` à `syscall6` de `rustix`, avec leurs variantes.
+pub fn raw_syscall(name: &str) -> bool { name.strip_prefix("syscall").is_some_and(|n| matches!(n.strip_suffix("_readonly").unwrap_or(n), "0" | "1" | "2" | "3" | "4" | "5" | "6")) }
+
 pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<NativeFn>> {
     let cx = &m.cx;
     let t0 = ga.as_slice().iter().find_map(|a| a.ty());
@@ -243,12 +246,6 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "__rust_realloc" => Rc::new(|a, d| unsafe { us_w(d, std::alloc::realloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?, us!(a[3])) as usize); Ok(()) }),
         // Aucune extension du processeur annoncée : les crates gardent leur version de base (SSE2).
         "__cpuid" | "__cpuid_count" | "_xgetbv" => { let n = cx.size(ret)?; Rc::new(move |_, d| unsafe { std::ptr::write_bytes(d, 0, n); Ok(()) }) }
-        // Somme des écarts, sur chaque moitié (`_mm_sad_epu8`).
-        "llvm.x86.sse2.psad.bw" => Rc::new(|a, d| unsafe {
-            let sum = |h: usize| (h..h + 8).map(|i| (*a[0].add(i)).abs_diff(*a[1].add(i)) as u64).sum::<u64>();
-            let r = [sum(0), sum(8)];
-            std::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, d, 16); Ok(())
-        }),
         // L'interpréteur a besoin de plus de pile que le programme n'en demande.
         "pthread_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe { *(d as *mut i32) = crate::sync::create(h, a); Ok(()) }) }
         "pthread_key_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe {
@@ -265,13 +262,15 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "miri_spin_loop" => Rc::new(|_, _| { std::hint::spin_loop(); Ok(()) }),
         "min_stack_size" => konst(libc::PTHREAD_STACK_MIN as u128, 8),
         "pthread_attr_setstacksize" => Rc::new(|a, d| unsafe { *(d as *mut i32) = libc::pthread_attr_setstacksize(ptr!(a[0]) as *mut _, us!(a[1]).max(256 << 20)); Ok(()) }),
-        // Les fautes de mémoire restent celles de la machine : on annonce un gestionnaire déjà posé.
-        "sigaction" => Rc::new(|a, d| unsafe {
-            let (s, new, old) = (*(a[0] as *const i32), ptr!(a[1]) as *const libc::sigaction, ptr!(a[2]) as *mut libc::sigaction);
-            if matches!(s, libc::SIGSEGV | libc::SIGBUS) { if !old.is_null() { std::ptr::write_bytes(old, 0, 1); (*old).sa_sigaction = libc::SIG_IGN; } *(d as *mut i32) = 0; return Ok(()); }
-            if !new.is_null() && !matches!((*new).sa_sigaction, libc::SIG_DFL | libc::SIG_IGN) { return Err("gestionnaire de signal".into()); }
-            *(d as *mut i32) = libc::sigaction(s, new, old); Ok(())
-        }),
+        n if raw_syscall(n) => { let (h, count) = (crate::interp::Handle::new(m), tys.len()); Rc::new(move |a, d| unsafe {
+            let mut x = [0usize; 7];
+            for (x, a) in x.iter_mut().zip(&a[..count]) { *x = us!(*a); }
+            let mut r = x[0];
+            h.get().outside(|| std::arch::asm!("syscall", inlateout("rax") r, in("rdi") x[1], in("rsi") x[2], in("rdx") x[3], in("r10") x[4], in("r8") x[5], in("r9") x[6], lateout("rcx") _, lateout("r11") _, options(nostack)));
+            us_w(d, r); Ok(())
+        }) }
+        "sigaction" => Rc::new(|a, d| unsafe { *(d as *mut i32) = crate::signal::action(*(a[0] as *const i32), ptr!(a[1]) as *const _, ptr!(a[2]) as *mut _); Ok(()) }),
+        "signal" => Rc::new(|a, d| unsafe { us_w(d, crate::signal::simple(*(a[0] as *const i32), us!(a[1]))); Ok(()) }),
         _ => return crate::simd::native(cx, name, tys, ret),
     }))
 }

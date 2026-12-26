@@ -476,7 +476,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.call(Callee::Fn(f, GenericArgs::new_from_slice(&args.as_slice()[..1])), vec![], dest)?;
             }
             Expr::Literal(l) => { let o = self.literal(l, self.ty(e))?; self.set(d, Rvalue::Use(o)); }
-            Expr::Block { statements, tail, label, .. } => self.block_expr(dest, statements, *tail, *label)?,
+            Expr::Block { statements, tail, label, .. } => self.block_expr(dest, e, statements, *tail, *label)?,
             Expr::Const(x) => self.set(d, Rvalue::Use(Operand::Const(Const::Inline(self.owner, *x), dest.ty))),
             Expr::If { condition, then_branch, else_branch } => {
                 let (no, end) = (self.block(), self.block());
@@ -687,6 +687,19 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::InlineAsm(a) if self.empty_asm(e) && a.operands.iter().all(|(_, o)| matches!(o, AsmOperand::In { .. } | AsmOperand::InOut { .. })) => {
                 for (_, o) in &a.operands { if let AsmOperand::In { expr, .. } = o { self.to_temp(*expr, self.adj(*expr))?; } }
             }
+            // Barrière mémoire d'`event-listener`.
+            Expr::InlineAsm(a) if matches!(self.asm_text(e).as_deref(), Some([t]) if t.trim() == "lock not qword ptr [{0}]") && let [(None, AsmOperand::In { expr, .. })] = &a.operands[..] => {
+                let p = self.to_temp(*expr, self.adj(*expr))?;
+                let TyKind::RawPtr(t, _) = p.ty.kind() else { bail!("adresse d'un `lock not` : {:?}", p.ty) };
+                if self.cx.size(t)? != 8 { bail!("`lock not` sur {t:?}"); }
+                let Some(xor) = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "atomic_xor"]) else { bail!("atomic_xor introuvable") };
+                let Some(hir_def::ModuleDefId::AdtId(order)) = crate::find::type_of(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "Ordering"]) else { bail!("Ordering introuvable") };
+                let seq = self.temp(Ty::new_adt(self.cx.it(), order, GenericArgs::empty()));
+                self.set(seq.p.clone(), Rvalue::Aggregate(Some(self.cx.variant(order, Some(4))?), vec![]));
+                let old = self.temp(t);
+                let all = Operand::Const(Const::Bits(u64::MAX as u128), t);
+                self.call(Callee::Fn(xor, GenericArgs::new_from_slice(&[t.into(), t.into()])), vec![Operand::Copy(p.p), all, Operand::Copy(seq.p)], &old)?;
+            }
             other => bail!("expression non prise en charge : {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
         Ok(())
@@ -709,13 +722,13 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     /// `asm!` dont le texte est vide ou en commentaire.
+    fn asm_text(&self, e: ExprId) -> Option<Vec<String>> {
+        let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
+        let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
+        asm.template().map(|t| match t { ast::Expr::Literal(l) => match l.kind() { ast::LiteralKind::String(s) => Some(s.value().ok()?.into_owned()), _ => None }, _ => None }).collect()
+    }
     fn empty_asm(&self, e: ExprId) -> bool {
-        let text = || {
-            let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
-            let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
-            asm.template().map(|t| match t { ast::Expr::Literal(l) => match l.kind() { ast::LiteralKind::String(s) => Some(s.value().ok()?.into_owned()), _ => None }, _ => None }).collect::<Option<Vec<_>>>()
-        };
-        text().is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
+        self.asm_text(e).is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
     }
     /// Texte de l'appel de macro non résolu à l'origine d'une expression manquante.
     fn missing_macro(&self, e: ExprId) -> Option<String> {
@@ -752,6 +765,13 @@ impl<'a, 'db> Lower<'a, 'db> {
         let (lt, rt) = (self.ty(lhs), self.ty(rhs));
         let prim = |t: Ty<'db>| matches!(t.kind(), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::FnPtr(..));
         let builtin = prim(lt) && prim(rt);
+        // `f64::NAN` : rustc calcule cette division lui-même, et son NaN est positif. Celui du processeur est négatif.
+        let zero = |x: ExprId| matches!(&self.store[x], Expr::Literal(Literal::Float(f, _)) if f.to_string().parse() == Ok(0.0f64));
+        if let (BinaryOp::ArithOp(ArithOp::Div), TyKind::Float(_), InferBodyId::DefWithBodyId(hir_def::DefWithBodyId::ConstId(_))) = (op, lt.kind(), self.owner) && zero(lhs) && zero(rhs) {
+            let nan = match self.cx.size(lt)? { 4 => f32::NAN.to_bits() as u128, 8 => f64::NAN.to_bits() as u128, _ => bail!("NaN de type {lt:?}") };
+            self.set(dest.p.clone(), Rvalue::Use(Operand::Const(Const::Bits(nan), lt)));
+            return Ok(());
+        }
         if !builtin && let Some((f, ga)) = self.infer.method_resolution(e) {
             let ops = vec![self.operand(lhs)?, self.operand(rhs)?];
             self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
@@ -958,19 +978,27 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => exprs.iter().all(|x| self.promotable(*x)),
             Expr::Array(Array::Repeat { initializer, .. }) => self.promotable(*initializer),
             Expr::Ref { expr, mutability, .. } => mutability.is_shared() && self.promotable(*expr),
-            Expr::RecordLit { fields, spread: RecordSpread::None, .. } => self.promotable_ty(self.ty(e)) && fields.iter().all(|f| self.promotable(f.expr)),
+            Expr::RecordLit { fields, spread: RecordSpread::None, .. } => self.inert(self.ty(e)) && fields.iter().all(|f| self.promotable(f.expr)),
             Expr::Call { callee, args } => self.infer.method_resolution(e).is_none()
-                && args.iter().all(|a| self.promotable(*a)) && matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if match d.0 { CallableDefId::FunctionId(f) => crate::find::is_promotable(self.cx.db, f), _ => true })
-                && self.promotable_ty(self.ty(e)),
+                && args.iter().all(|a| self.promotable(*a)) && matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if match d.0 { CallableDefId::FunctionId(f) => crate::find::is_promotable(self.cx.db, f) && self.promotable_ty(self.ty(e)), _ => self.inert(self.ty(e)) }),
             Expr::Field { expr, .. } => self.adj(*expr).is_empty() && self.promotable(*expr),
             Expr::Cast { expr, .. } => self.ty(*expr).is_scalar() && self.ty(e).is_scalar() && self.promotable(*expr),
             Expr::BinaryOp { op: Some(op), lhs, rhs } => !matches!(op, BinaryOp::Assignment { .. } | BinaryOp::ArithOp(ArithOp::Div | ArithOp::Rem)) && self.ty(*lhs).is_scalar() && self.ty(*rhs).is_scalar() && self.promotable(*lhs) && self.promotable(*rhs),
             Expr::Path(_) => match self.resolve(e) {
-                Ok(ValueNs::EnumVariantId(_) | ValueNs::StructId(_) | ValueNs::FunctionId(_)) => self.promotable_ty(self.ty(e)),
+                Ok(ValueNs::EnumVariantId(_) | ValueNs::StructId(_) | ValueNs::FunctionId(_)) => self.inert(self.ty(e)),
                 Ok(ValueNs::ConstId(_)) => self.promotable_ty(self.ty(e)),
                 _ => false,
             },
             _ => false,
+        }
+    }
+    /// Le type n'a par lui-même ni destruction ni mutabilité intérieure. Quand on voit la valeur, ses champs se jugent
+    /// un par un : `Cow::Borrowed("a")` n'a rien à détruire, même si un autre `Cow` le peut.
+    fn inert(&self, t: Ty<'db>) -> bool {
+        let TyKind::Adt(a, _) = t.kind() else { return true };
+        match a.def_id() {
+            AdtId::UnionId(_) => self.promotable_ty(t),
+            d => self.cx.db.destructor(d).is_none() && Some(d) != self.cx.it().lang_items().UnsafeCell.map(AdtId::StructId),
         }
     }
     /// Ni destruction, ni mutabilité intérieure.
@@ -995,7 +1023,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     // ----- blocs et instructions -----
-    fn block_expr(&mut self, dest: &Pl<'db>, stmts: &[Statement], tail: Option<ExprId>, label: Option<LabelId>) -> Res<()> {
+    fn block_expr(&mut self, dest: &Pl<'db>, e: ExprId, stmts: &[Statement], tail: Option<ExprId>, label: Option<LabelId>) -> Res<()> {
         let exit = label.map(|_| self.block());
         if let Some(exit) = exit { self.targets.push(Target { label, is_loop: false, dest: dest.clone(), depth: self.scopes.len(), exit, next: exit }); }
         let scope = self.push();
@@ -1014,13 +1042,23 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
         match tail {
             // Depuis l'édition 2024, les temporaires finaux meurent avant les variables du bloc.
-            Some(t) if self.edition >= Edition::Edition2024 && !self.extended.contains_key(&t) => self.temps(|s| s.into(dest, t))?,
+            Some(t) if !self.extended.contains_key(&t) && self.since_2024(e) => self.temps(|s| s.into(dest, t))?,
             Some(t) => self.into(dest, t)?,
             None => if dest.ty.is_unit() { self.set(dest.p.clone(), Rvalue::Aggregate(None, vec![])) },
         }
         self.pop();
         if let Some(exit) = exit { self.targets.pop(); self.end(Term::Goto(exit), exit); }
         Ok(())
+    }
+    /// Règles de l'édition 2024 pour les temporaires de cette expression ? C'est l'édition du texte qui compte : un bloc
+    /// écrit par une macro suit celle de la crate qui définit la macro.
+    fn since_2024(&self, e: ExprId) -> bool {
+        let made = || {
+            let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
+            src.file_id.macro_file()?;
+            Some(src.file_id.span_map(self.cx.db).span_for_range(src.value.syntax_node_ptr().text_range()).ctx.edition(self.cx.db))
+        };
+        made().unwrap_or(self.edition) >= Edition::Edition2024
     }
     /// `super let`, que rust-analyzer lit comme un `let` : variable qu'il crée pour `format_args!`, ou macro de
     /// `std` comme `pin!`. Les paramètres d'une `async fn` ont le même genre de nom, mais sont `mut`.
@@ -1074,7 +1112,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::RecordLit { fields, .. } => for f in fields.iter() { self.extend(f.expr, scope) },
             Expr::Call { callee, args } if matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_))) => for a in args.iter() { self.extend(*a, scope) },
             Expr::Cast { expr, .. } => self.extend(*expr, scope),
-            Expr::Block { tail: Some(t), statements, .. } => { for s in statements.iter() { if let Statement::Let { pat, .. } = s && self.is_super(*pat) { self.supers.insert(*pat, scope); } } self.extend(*t, scope); if self.edition >= Edition::Edition2024 && matches!(store[*t], Expr::Ref { .. }) { self.extended.insert(*t, scope); } }
+            Expr::Block { tail: Some(t), statements, .. } => { for s in statements.iter() { if let Statement::Let { pat, .. } = s && self.is_super(*pat) { self.supers.insert(*pat, scope); } } self.extend(*t, scope); if matches!(store[*t], Expr::Ref { .. }) && self.since_2024(e) { self.extended.insert(*t, scope); } }
             Expr::If { then_branch, else_branch, .. } => { self.extend(*then_branch, scope); if let Some(b) = else_branch { self.extend(*b, scope); } }
             Expr::Match { arms, .. } => for a in arms.iter() { self.extend(a.expr, scope) },
             _ => {}
@@ -1104,7 +1142,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::BinaryOp { op: Some(BinaryOp::LogicOp(LogicOp::And)), lhs, rhs } => { self.cond(*lhs, depth, no)?; self.cond(*rhs, depth, no) }
             Expr::Let { pat, expr } => {
                 let old = self.temp_scope;
-                if self.edition >= Edition::Edition2024 { self.temp_scope = depth; }
+                if self.since_2024(e) { self.temp_scope = depth; }
                 let v = self.place(*expr)?;
                 self.temp_scope = old;
                 let alts = self.alternatives(*pat)?;

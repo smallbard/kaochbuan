@@ -213,6 +213,8 @@ fn watch(o: &Options, db: *mut RootDatabase, vfs: &mut vfs::Vfs, vm: *const Mach
                 Err(Fault::Exit(c)) => eprintln!("[kaochbuan] code de sortie {c}"),
             })?.join().expect("programme");
             base::note_profile();
+            // Le programme a géré lui-même Ctrl-C : c'est aussi la fin de la surveillance.
+            if let Some(s) = kaochbuan::signal::finish() { std::process::exit(128 + s); }
             if !o.quiet { eprintln!("[kaochbuan] exécution {} terminée en {:.1?} ; en attente d'une modification", turn + 1, start.elapsed()); }
             let mut st = state.0.lock().unwrap();
             st.1 = false;

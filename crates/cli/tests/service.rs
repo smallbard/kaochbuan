@@ -219,3 +219,30 @@ fn futures_follow_their_worktree() {
     run("a", "fin 14 4\n");
     assert_eq!(r.bases(), 1);
 }
+
+/// La base prépare du code sans les bibliothèques C du projet : ce qu'elle ne trouve pas, la session doit le trouver.
+/// Un worktree peut aussi avoir perdu un module que la base connaît.
+#[test]
+fn prepared_code_leaves_c_to_the_session() {
+    let r = Repo::new("c");
+    let a = r.tree("a");
+    std::fs::write(a.join("build.rs"), "use std::process::Command;\nfn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    assert!(Command::new(\"cc\").args([\"-c\", \"-fPIC\", \"-o\"]).arg(format!(\"{out}/triple.o\")).arg(\"triple.c\").status().unwrap().success());\n    assert!(Command::new(\"ar\").arg(\"crs\").args([format!(\"{out}/libtriple.a\"), format!(\"{out}/triple.o\")]).status().unwrap().success());\n    println!(\"cargo::rustc-link-search=native={out}\");\n    println!(\"cargo::rustc-link-lib=static=triple\");\n}\n").unwrap();
+    std::fs::write(a.join("triple.c"), "int kao_triple(int x) { return x * 3; }\n").unwrap();
+    std::fs::write(a.join("src/main.rs"), "mod aide;\nfn main() { println!(\"{}\", aide::calcule(5)); }\n").unwrap();
+    std::fs::write(a.join("src/aide.rs"), "mod plus;\npub fn calcule(x: i32) -> i32 { (plus::OPS.f)(x) }\n").unwrap();
+    std::fs::create_dir_all(a.join("src/aide")).unwrap();
+    std::fs::write(a.join("src/aide/plus.rs"), "pub struct Ops { pub f: fn(i32) -> i32 }\nunsafe extern \"C\" { fn kao_triple(x: i32) -> i32; }\nconst F: unsafe extern \"C\" fn(i32) -> i32 = kao_triple;\nfn appelle(x: i32) -> i32 { unsafe { F(x) } }\npub static OPS: Ops = Ops { f: appelle };\n").unwrap();
+    r.git(&["add", "."]);
+    r.git(&["-c", "user.name=essai", "-c", "user.email=essai@example.invalid", "commit", "-q", "-m", "c"]);
+    r.git(&["worktree", "add", "-q", "--detach", "../b"]);
+    std::fs::remove_dir_all(r.tree("b/src/aide")).unwrap();
+    std::fs::write(r.tree("b/src/aide.rs"), "pub struct Autre(pub i32);\npub fn calcule(x: i32) -> i32 { Autre(x + 1).0 }\n").unwrap();
+    std::fs::write(r.tree("b/Cargo.toml"), std::fs::read_to_string(a.join("Cargo.toml")).unwrap() + "[features]\ndefault = [\"x\"]\nx = []\n").unwrap();
+    let run = |t: &str, want: &str| {
+        let o = r.command(&["run", "--quiet", "--service", "."], &r.tree(t)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    // Le premier programme dit à la base ce qu'elle doit préparer ; elle le fait quand on ne lui demande rien.
+    for _ in 0..3 { run("a", "15\n"); std::thread::sleep(Duration::from_millis(1500)); run("b", "6\n"); }
+    assert_eq!(r.bases(), 1);
+}

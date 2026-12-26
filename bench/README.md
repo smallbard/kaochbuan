@@ -24,7 +24,7 @@ The programs are in `conformance/src/speed.rs`. "jit" = functions compiled to ma
 
 ## Correctness test
 
-    $X exact conformance                 # the whole corpus (223 cases) on the kaochbuan VM
+    $X exact conformance                 # the whole corpus (230 cases) on the kaochbuan VM
     $X exact conformance drops:: --il    # filter by name, with our IL
     $X exact conformance drops:: --ra    # rust-analyzer's MIR interpreter; --mir prints its MIR
     KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # call trace on stderr
@@ -36,12 +36,15 @@ natively, then by the VM. "DIVERGENT" = wrong result without an error;
 Each case also goes through a machine that optimizes and compiles everything from the second call on.
 
     $X scan conformance                  # macros that rust-analyzer does not resolve, in the whole crate graph
+    $X types <project> [crate]           # expressions of local code whose type rust-analyzer does not find
 
 Useful variables, also for `kaochbuan`:
 
 | Variable | Effect |
 |---|---|
 | `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Without the optimizer (hence without the JIT), or without the JIT |
+| `KAO_TRACE=fin` | Keeps the last 40 calls and each thread's stack, printed on a memory fault (5 to 30 times slower) |
+| `KAO_PILE=n` | Prints `n` functions of the stack with each error, and the stack of each panic |
 | `KAO_THREADS=n` | Number of threads used to resolve names (at most 8 by default); 1: everything in sequence |
 | `KAO_OPT_MAX=n` | Optimizes only n functions, to isolate a defect |
 | `KAO_CODE=name` | Prints the code of a function, before and after optimization |

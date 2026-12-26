@@ -44,12 +44,18 @@ impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
                 let ty = ty.super_fold_with(self);
                 // Sous un `for<'a>`, le type dépend d'une variable liée : il sera normalisé une fois instancié.
                 if ty.has_escaping_bound_vars() { return ty; }
-                if let Some(t) = self.cx.implemented_opaque(ty) { return t.fold_with(self); }
+                if let Some((f, t)) = self.cx.trait_opaque(ty) {
+                    // Pas encore d'implémentation à regarder : le type reste caché, il sera résolu à l'exécution.
+                    if !matches!(self.cx.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return ty; }
+                    if let Some(t) = self.cx.implemented_opaque(ty, f, t) { return t.fold_with(self); }
+                }
                 let mut ocx = ObligationCtxt::new(&self.cx.infcx);
                 match ocx.structurally_normalize_ty(&ObligationCause::dummy(), self.cx.env.param_env, ty) {
                     Ok(n) => {
                         let n = self.cx.infcx.resolve_vars_if_possible(n);
-                        if n == ty || matches!(n.kind(), TyKind::Alias(..) | TyKind::Infer(_)) { self.cx.inherited_ty(ty).unwrap_or(ty) } else { n.fold_with(self) }
+                        // Un type opaque différent est un vrai résultat : le futur d'`x.await` est `x` lui-même.
+                        let stuck = match n.kind() { TyKind::Alias(a) => !matches!(a.kind, rustc_type_ir::AliasTyKind::Opaque { .. }), TyKind::Infer(_) => true, _ => false };
+                        if n == ty || stuck { self.cx.inherited_ty(ty).unwrap_or(ty) } else { n.fold_with(self) }
                     }
                     Err(_) => self.cx.inherited_ty(ty).unwrap_or(ty),
                 }
@@ -276,15 +282,21 @@ impl<'db> Cx<'db> {
         }
     }
 
-    /// `impl Trait` ou `async fn` d'une méthode de trait : le type vient de l'implémentation, alors que
-    /// rust-analyzer regarde le corps par défaut, qui peut ne pas exister.
-    fn implemented_opaque(&self, ty: Ty<'db>) -> Option<Ty<'db>> {
-        use hir_def::{CallableDefId, ItemContainerId, Lookup};
-        if !matches!(self.mode, TypingMode::PostAnalysis) || ty.has_type_flags(TypeFlags::HAS_PARAM | TypeFlags::HAS_INFER) { return None; }
+    /// Méthode de trait dont ce type est l'`impl Trait`, ou le futur si elle est `async`.
+    fn trait_opaque(&self, ty: Ty<'db>) -> Option<(hir_def::FunctionId, hir_def::TraitId)> {
+        use hir_def::{ItemContainerId, Lookup};
         let TyKind::Alias(a) = ty.kind() else { return None };
         let rustc_type_ir::AliasTyKind::Opaque { def_id } = a.kind else { return None };
         let hir_ty::ImplTraitId::ReturnTypeImplTrait(f, _) = def_id.0.loc(self.db) else { return None };
         let ItemContainerId::TraitId(t) = f.lookup(self.db).container else { return None };
+        Some((f, t))
+    }
+    /// Son type concret vient de l'implémentation, alors que rust-analyzer regarde le corps par défaut, qui peut ne
+    /// pas exister.
+    fn implemented_opaque(&self, ty: Ty<'db>, f: hir_def::FunctionId, t: hir_def::TraitId) -> Option<Ty<'db>> {
+        use hir_def::CallableDefId;
+        let TyKind::Alias(a) = ty.kind() else { return None };
+        let rustc_type_ir::AliasTyKind::Opaque { def_id } = a.kind else { return None };
         let (either::Either::Left(g), args) = self.db.lookup_impl_method(self.env, f, a.args) else { return None };
         let (g, args) = if g == f { self.parent_impl(t, f, a.args)? } else { (g, args) };
         if g == f { return None; }
