@@ -11,6 +11,14 @@ const CHECK: Duration = Duration::from_millis(500);
 /// Folder of the root not to watch: too large, and without sources.
 pub fn skipped(d: &Path) -> bool { d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.') || matches!(n, "target" | "node_modules")) }
 
+/// Rust files of a folder and its subfolders.
+pub fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        match e.file_type() { Ok(t) if t.is_dir() => if !skipped(&p) { rust_files(&p, f) }, Ok(_) if p.extension().is_some_and(|e| e == "rs") => f(p), _ => {} }
+    }
+}
+
 pub struct Sources { project: PathBuf, events: Receiver<PathBuf>, watcher: notify::RecommendedWatcher, check: Option<Check> }
 
 /// `cargo check`, started again after each pause; a new modification cancels the pass in progress.

@@ -1,10 +1,10 @@
 //! The service: a small process that receives the requests and hands them to the base of the project, starting it if
 //! needed. It analyzes nothing itself.
-use std::{collections::BTreeMap, io, os::{fd::{AsFd, AsRawFd, OwnedFd}, unix::{ffi::OsStringExt, fs::{MetadataExt, OpenOptionsExt}, net::{UnixListener, UnixStream}, process::CommandExt}}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::Duration};
+use std::{collections::BTreeMap, io, os::{fd::{AsFd, AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, OpenOptionsExt}, net::{UnixListener, UnixStream}, process::CommandExt}}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::Duration};
 
 use kaochbuan::project::{cache, digest};
 
-use crate::wire::{receive, say, send, wait};
+use crate::wire::{Program, Request, receive, say, send, wait};
 
 /// A base or a service that nobody uses any more stops after this delay.
 pub fn idle() -> Duration { Duration::from_secs(std::env::var("KAO_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(1800)) }
@@ -64,27 +64,26 @@ pub fn main() -> anyhow::Result<()> {
         let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
         let Ok(Some((fields, fds))) = receive(&conn) else { continue };
         let _ = conn.set_read_timeout(None);
-        let text = |i: usize| fields.get(i).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
-        if text(1) != mine { say(&conn, "stale"); break; }
-        match text(0).as_str() {
-            "stop" => { say(&conn, "exit 0"); break; }
-            "list" => { for (k, b) in &bases { list(&conn, k, b); } say(&conn, "exit 0"); }
-            "run" if fields.len() >= 4 && fds.len() == 3 => {
-                let project = PathBuf::from(std::ffi::OsString::from_vec(fields[2].clone()));
-                let key = key(&project);
+        let r = Request::of(fields);
+        if r.stamp != mine { say(&conn, "stale"); break; }
+        match (r.verb.as_str(), &r.program) {
+            ("stop", _) => { say(&conn, "exit 0"); break; }
+            ("list", _) => { for (k, b) in &bases { list(&conn, k, b); } say(&conn, "exit 0"); }
+            ("run", Some(p)) if fds.len() == 3 => {
+                let key = key(&p.project);
                 let all: Vec<_> = std::iter::once(conn.as_raw_fd()).chain(fds.iter().map(AsRawFd::as_raw_fd)).collect();
                 // A base that stopped without warning is started again once.
                 let mut left = 2;
-                let r = loop {
+                let done = loop {
                     left -= 1;
-                    let r = (|| {
-                        if !bases.contains_key(&key) { bases.insert(key.clone(), start(&fields)?); }
-                        send(&bases[&key].control, &fields, &all)
+                    let sent = (|| {
+                        if !bases.contains_key(&key) { bases.insert(key.clone(), start(p)?); }
+                        send(&bases[&key].control, &r.fields(), &all)
                     })();
-                    if r.is_ok() || left == 0 { break r; }
+                    if sent.is_ok() || left == 0 { break sent; }
                     if let Some(b) = bases.remove(&key) { reap(b); }
                 };
-                if let Err(e) = r { say(&conn, &format!("error project base: {e}")); }
+                if let Err(e) = done { say(&conn, &format!("error project base: {e}")); }
             }
             _ => say(&conn, "error unknown request"),
         }
@@ -103,20 +102,14 @@ fn same_user(s: &UnixStream) -> bool {
 fn reap(mut b: Base) { drop(b.control); std::thread::spawn(move || b.child.wait()); }
 
 /// Starts a base with the environment of the first request.
-fn start(fields: &[Vec<u8>]) -> io::Result<Base> {
+fn start(p: &Program) -> io::Result<Base> {
     let (control, theirs) = UnixStream::pair()?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(cache().join("service.log"))?;
     let mut c = Command::new("/proc/self/exe");
-    c.arg0("kaochbuan").arg("base").env_clear().envs(env_of(fields)).current_dir("/").process_group(0);
+    c.arg0("kaochbuan").arg("base").env_clear().envs(p.env.iter().map(|(k, v)| (k, v))).current_dir("/").process_group(0);
     let child = c.stdin(Stdio::from(OwnedFd::from(theirs))).stdout(log.as_fd().try_clone_to_owned()?).stderr(log).spawn()?;
     Ok(Base { child, control })
 }
-/// Fields of a `run`: verb, version, project, number of arguments, arguments, then the environment.
-pub fn env_of(fields: &[Vec<u8>]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let n: usize = std::str::from_utf8(&fields[3]).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-    fields.iter().skip(4 + n + 1).filter_map(|f| { let i = f.iter().position(|b| *b == b'=')?; Some((OsStringExt::from_vec(f[..i].to_vec()), OsStringExt::from_vec(f[i + 1..].to_vec()))) }).collect()
-}
-
 /// Private memory of a process, in MB.
 pub fn private(pid: u32) -> u64 {
     let t = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();

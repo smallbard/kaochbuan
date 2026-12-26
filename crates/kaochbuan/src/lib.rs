@@ -39,6 +39,9 @@ pub use interp::{Fault, Machine};
 pub use jit::settle;
 pub use libs::included;
 
+/// Thread able to go through rust-analyzer, which is recursive, or to run a program: large stack, reserved but not used.
+pub fn deep_thread(name: &str) -> std::thread::Builder { std::thread::Builder::new().name(name.into()).stack_size(1 << 30) }
+
 /// Error message: construct outside the current scope, or internal inconsistency.
 pub type Res<T> = Result<T, String>;
 

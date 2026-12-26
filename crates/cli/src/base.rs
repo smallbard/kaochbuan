@@ -3,14 +3,14 @@
 //! It has a single thread at the time of the `fork`, the only one that will exist in the session, and never runs the
 //! program.
 //! A request from its own folder updates it; for another worktree, the session is the one that adapts.
-use std::{collections::{BTreeMap, HashMap, HashSet}, hash::{DefaultHasher, Hash, Hasher}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::{ffi::OsStringExt, net::UnixStream}}, panic::AssertUnwindSafe, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap, HashSet}, hash::{DefaultHasher, Hash, Hasher}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::net::UnixStream}, panic::AssertUnwindSafe, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, Instant}};
 
 use anyhow::{Context, bail};
 use hir_def::FunctionId;
 use ide_db::RootDatabase;
 use kaochbuan::{Machine, project::{Front, cache, alias, stale_included, digest, fix, logical, moved, real}};
 
-use crate::{argv, edits, main_of, options, service::{env_of, idle, key, tree}, watch, wire::{receive, say, wait}};
+use crate::{argv, edits, main_of, options, service::{idle, key, tree}, watch, wire::{Program, Request, receive, say, wait}};
 
 /// The client, in a session.
 static CLIENT: OnceLock<UnixStream> = OnceLock::new();
@@ -130,7 +130,7 @@ impl World {
                 Err(_) => out.push((Some(*id), real(p), None)),
             }
         }
-        for d in &dirs { rust_files(&real(d), &mut |p| if !known.contains_key(&logical(&p)) && let Ok(t) = std::fs::read_to_string(&p) { out.push((None, p, Some(t))); }); }
+        for d in &dirs { watch::rust_files(&real(d), &mut |p| if !known.contains_key(&logical(&p)) && let Ok(t) = std::fs::read_to_string(&p) { out.push((None, p, Some(t))); }); }
         out
     }
     /// Follows the state of the disk, where `alias` leads, without rereading the crate graph.
@@ -181,12 +181,6 @@ impl World {
     fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect()) }
     fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool { unsafe { (*self.vm).prepare(self.main, budget, &self.profile().unwrap_or_default(), tried) } }
 }
-fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        match e.file_type() { Ok(t) if t.is_dir() => if !watch::skipped(&p) { rust_files(&p, f) }, Ok(_) if p.extension().is_some_and(|e| e == "rs") => f(p), _ => {} }
-    }
-}
 
 /// Functions noted at most for a program.
 const PROFILE_MAX: usize = 1 << 20;
@@ -236,9 +230,9 @@ pub fn main() -> anyhow::Result<()> {
         sessions.retain(|s| if ready.contains(&s.end.as_raw_fd()) { finish(s); false } else { true });
         let Some(c) = control.as_ref().filter(|c| ready.contains(&c.as_raw_fd())) else { continue };
         let Ok(Some((fields, mut fds))) = receive(c) else { control = None; todo = None; continue };
-        if fds.len() != 4 { continue; }
+        let Some(program) = Request::of(fields).program.filter(|_| fds.len() == 4) else { continue };
         let client = UnixStream::from(fds.remove(0));
-        match request(&mut world, &fields) {
+        match request(&mut world, &program) {
             Ok(fresh) => {
                 if fresh { todo = Some(HashSet::new()); }
                 // When what will be used is known, better do it here: the session would need it right away.
@@ -255,7 +249,7 @@ pub fn main() -> anyhow::Result<()> {
                     // Without this, the end of the other programs would never be seen.
                     drop((control, sessions));
                     let w = world.as_mut().expect("project loaded");
-                    let code = std::panic::catch_unwind(AssertUnwindSafe(|| session(w, &fields, fds, client)));
+                    let code = std::panic::catch_unwind(AssertUnwindSafe(|| session(w, &program, fds, client)));
                     match code { Ok(Ok(c)) => std::process::exit(c), Ok(Err(e)) => eprintln!("Error: {e:?}"), Err(_) => {} }
                     std::process::exit(1);
                 }
@@ -280,22 +274,17 @@ fn alone() {
     while names().len() > 2 { if Instant::now() > end { eprintln!("[base] extra threads at the time of the fork: {:?}", names()); return; } std::thread::sleep(Duration::from_millis(1)); }
 }
 
-fn args_of(fields: &[Vec<u8>]) -> Vec<String> { let n: usize = String::from_utf8_lossy(&fields[3]).parse().unwrap_or(0); fields[4..].iter().take(n).map(|a| String::from_utf8_lossy(a).into_owned()).collect() }
-
 /// Brings the base to a state where it can serve this request. True if it changed: it has to be prepared again.
-fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<bool> {
-    let project = PathBuf::from(std::ffi::OsString::from_vec(fields[2].clone()));
-    let env = env_of(fields);
+fn request(world: &mut Option<World>, p: &Program) -> anyhow::Result<bool> {
     // The options carry a path relative to the client, but the base only reads the binary name from them.
-    let args = args_of(fields);
-    let bin = args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str);
-    let Some(w) = world else { *world = Some(World::load(&project, bin, &env)?); return Ok(true) };
-    if w.project != project { return Ok(false); }
-    let shape = w.look(None, &env);
+    let (project, env, bin) = (&p.project, &p.env, p.bin());
+    let Some(w) = world else { *world = Some(World::load(project, bin, env)?); return Ok(true) };
+    if w.project != *project { return Ok(false); }
+    let shape = w.look(None, env);
     let fresh = if shape.cargo != w.shape.cargo || shape.env != w.shape.env {
-        set_env(&env);
-        w.open(&project, bin, &shape, false)?;
-        w.shape = w.look(None, &env);
+        set_env(env);
+        w.open(project, bin, &shape, false)?;
+        w.shape = w.look(None, env);
         true
     } else {
         let any = w.update(&shape, false);
@@ -313,18 +302,15 @@ fn set_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) {
 }
 
 /// The process of the program.
-fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStream) -> anyhow::Result<i32> {
+fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) -> anyhow::Result<i32> {
     let start = Instant::now();
-    let env = env_of(fields);
-    set_env(&env);
+    set_env(&p.env);
     unsafe {
         libc::setsid();
         for (i, f) in fds.iter().enumerate() { libc::dup2(f.as_raw_fd(), i as i32); }
     }
     drop(fds);
-    let args = args_of(fields);
-    let cwd = PathBuf::from(std::ffi::OsString::from_vec(fields[4 + args.len()].clone()));
-    std::env::set_current_dir(&cwd).with_context(|| cwd.display().to_string())?;
+    std::env::set_current_dir(&p.cwd).with_context(|| p.cwd.display().to_string())?;
     say(&client, &format!("pid {}", std::process::id()));
     let c = client.try_clone()?;
     // A client that disappears takes its program with it, like a terminal being closed.
@@ -336,12 +322,12 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
     })?;
     let _ = CLIENT.set(client);
 
-    let o = options(&args)?;
+    let o = options(&p.args)?;
     let mut how = "";
     if w.project != o.project {
         let top = tree(&o.project).0;
         alias(Some((w.top.clone(), top.clone())));
-        let shape = w.look(Some(&top), &env);
+        let shape = w.look(Some(&top), &p.env);
         if shape.cargo != w.shape.cargo || shape.env != w.shape.env { how = ", by changing the graph"; w.open(&o.project, o.bin.as_deref(), &shape, true)?; }
         else { how = ", as a modification"; w.update(&shape, true); }
     }
@@ -353,15 +339,15 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
     if !how.is_empty() { crate::memory::trim(); }
     let _ = PROFILE.set(Profile { vm, path: w.profile_path() });
     // For a program that does not stop by itself.
-    std::thread::Builder::new().name("profile".into()).stack_size(1 << 30).spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
+    kaochbuan::deep_thread("profile").spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
     if !o.quiet { eprintln!("[kaochbuan] project ready in {:.1?}{how}", start.elapsed()); }
     let argv = argv(name, &o)?;
     if o.watch { return crate::watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv); }
     // A fresh `main`, without the stack of the base.
-    struct P(*const Machine<'static>);
-    unsafe impl Send for P {}
-    let p = P(w.vm);
-    let r = std::thread::Builder::new().name("main".into()).stack_size(1 << 30).spawn(move || { let p = p; unsafe { &*p.0 }.main(main, &argv).map_err(|e| format!("{e:?}")) })?.join();
+    struct Vm(*const Machine<'static>);
+    unsafe impl Send for Vm {}
+    let vm = Vm(w.vm);
+    let r = kaochbuan::deep_thread("main").spawn(move || { let vm = vm; unsafe { &*vm.0 }.main(main, &argv).map_err(|e| format!("{e:?}")) })?.join();
     note_profile();
     match r { Ok(Ok(code)) => Ok(code), Ok(Err(e)) => bail!(e), Err(_) => Ok(1) }
 }

@@ -16,7 +16,7 @@ pub fn each<T: Sync, R: Send>(db: &RootDatabase, all: &[T], f: impl Fn(&RootData
     std::thread::scope(|s| {
         let work: Vec<_> = (0..threads().min(all.len())).map(|_| {
             let (db, next, f) = (db.clone(), &next, &f);
-            std::thread::Builder::new().name("reading".into()).stack_size(1 << 30).spawn_scoped(s, move || {
+            crate::deep_thread("reading").spawn_scoped(s, move || {
                 let mut out = vec![];
                 while let Some(x) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) { out.extend(f(&db, x)); }
                 out
@@ -63,7 +63,7 @@ pub fn resolve(db: &RootDatabase, bin: Option<&str>) {
     let more = Condvar::new();
     std::thread::scope(|s| for _ in 0..n {
         let (db, all, users, rank, state, more) = (db.clone(), &all, &users, &rank, &state, &more);
-        std::thread::Builder::new().name("names".into()).stack_size(1 << 30).spawn_scoped(s, move || hir_ty::attach_db(&db, || {
+        crate::deep_thread("names").spawn_scoped(s, move || hir_ty::attach_db(&db, || {
             let _stop = Stop(state, more);
             loop {
                 let i = {

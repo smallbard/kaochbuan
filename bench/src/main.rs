@@ -88,9 +88,8 @@ fn main() -> anyhow::Result<()> {
     if let [_, cmd, project] = &args[..] && cmd == "scan" { return scan::run(&std::fs::canonicalize(project)?); }
     if let [_, cmd, project, rest @ ..] = &args[..] && cmd == "types" { return types::run(&std::fs::canonicalize(project)?, rest.first().map_or("", |s| s)); }
     if let [_, cmd, project, rest @ ..] = &args[..] && (cmd == "exact" || cmd == "speed") {
-        // The interpreter is recursive: large stack.
         let (project, rest, exact) = (std::fs::canonicalize(project)?, rest.to_vec(), cmd == "exact");
-        return std::thread::Builder::new().stack_size(1 << 30)
+        return kaochbuan::deep_thread("main")
             .spawn(move || if exact { exact::run(&project, &rest) } else { speed::run(&project, &rest) })?.join().expect("thread");
     }
     let [_, cmd, project, scenarios, rest @ ..] = &args[..] else {

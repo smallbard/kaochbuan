@@ -1,6 +1,48 @@
 //! Exchanges between clients, service and bases, over Unix sockets: a request is a sequence of fields, along with the
 //! descriptors that the session must take over. The answers are lines of text.
-use std::{io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::net::UnixStream}, time::{Duration, Instant}};
+use std::{ffi::OsString, io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::{ffi::{OsStrExt, OsStringExt}, net::UnixStream}}, path::PathBuf, time::{Duration, Instant}};
+
+/// What a client asks. The version comes before everything that could change from one version to the next.
+pub struct Request { pub verb: String, /// See `service::stamp`.
+    pub stamp: String, /// For `run`.
+    pub program: Option<Program> }
+/// A program to run, as its client sees it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Program { pub project: PathBuf, /// Those of the client, options included.
+    pub args: Vec<String>, pub cwd: PathBuf, pub env: Vec<(OsString, OsString)> }
+impl Request {
+    /// Fields: verb, version, then for `run` the project, the number of arguments, the arguments, the current folder and the
+    /// environment.
+    pub fn fields(&self) -> Vec<Vec<u8>> {
+        let mut f = vec![self.verb.clone().into_bytes(), self.stamp.clone().into_bytes()];
+        if let Some(p) = &self.program {
+            f.extend([p.project.as_os_str().as_bytes().to_vec(), p.args.len().to_string().into_bytes()]);
+            f.extend(p.args.iter().map(|a| a.clone().into_bytes()));
+            f.push(p.cwd.as_os_str().as_bytes().to_vec());
+            f.extend(p.env.iter().map(|(k, v)| [k.as_bytes(), b"=", v.as_bytes()].concat()));
+        }
+        f
+    }
+    /// A request that makes no sense has no program, or an unknown verb.
+    pub fn of(fields: Vec<Vec<u8>>) -> Request {
+        let mut f = fields.into_iter();
+        let mut text = || f.next().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+        Request { verb: text(), stamp: text(), program: Program::of(f) }
+    }
+}
+impl Program {
+    fn of(mut f: impl Iterator<Item = Vec<u8>>) -> Option<Program> {
+        let project = OsString::from_vec(f.next()?).into();
+        let n: usize = String::from_utf8(f.next()?).ok()?.parse().ok()?;
+        let args: Vec<_> = f.by_ref().take(n).map(|a| String::from_utf8_lossy(&a).into_owned()).collect();
+        if args.len() < n { return None; }
+        let cwd = OsString::from_vec(f.next()?).into();
+        let env = f.filter_map(|v| { let i = v.iter().position(|b| *b == b'=')?; Some((OsString::from_vec(v[..i].to_vec()), OsString::from_vec(v[i + 1..].to_vec()))) }).collect();
+        Some(Program { project, args, cwd, env })
+    }
+    /// Name given by `--bin`.
+    pub fn bin(&self) -> Option<&str> { self.args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str) }
+}
 
 /// More than any real environment; protects from a client that would speak another language.
 const MAX: usize = 64 << 20;
@@ -105,6 +147,18 @@ mod tests {
         let _a = t.join().unwrap();
         (&b).read_exact(&mut [0; 6]).unwrap();
         assert!(wait(&[b.as_raw_fd()], Some(Duration::from_millis(20))).unwrap().is_empty());
+    }
+    #[test]
+    fn requests() {
+        let env = vec![("A".into(), "x=y".into()), ("EMPTY".into(), "".into()), ("RAW".into(), OsString::from_vec(vec![0xFF, 1]))];
+        let p = Program { project: "/some where".into(), args: ["run", "--bin", "two", "--", "--bin", "three"].map(str::to_owned).into(), cwd: "/tmp".into(), env };
+        let r = Request { verb: "run".into(), stamp: "1 2".into(), program: Some(p.clone()) };
+        let got = Request::of(r.fields());
+        assert_eq!((got.verb.as_str(), got.stamp.as_str(), got.program.as_ref()), ("run", "1 2", Some(&p)));
+        assert_eq!(p.bin(), Some("two"));
+        assert_eq!(Program { args: ["run", "--", "--bin", "three"].map(str::to_owned).into(), ..p }.bin(), None);
+        // Cut anywhere, a request has no program, but keeps its version: that is what tells the client to start again.
+        for n in 0..11 { let got = Request::of(r.fields()[..n].to_vec()); assert!(got.program.is_none() && (n < 2 || got.stamp == "1 2"), "{n}"); }
     }
     #[test]
     fn fields_and_descriptors() {

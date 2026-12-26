@@ -1,10 +1,10 @@
 //! The client: forwards the request, the terminal and the signals, then returns the exit code of the program.
-use std::{io::Read, os::{fd::AsRawFd, unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt}}, process::{Command, Stdio}, time::{Duration, Instant}};
+use std::{io::Read, os::{fd::AsRawFd, unix::{net::UnixStream, process::CommandExt}}, process::{Command, Stdio}, time::{Duration, Instant}};
 
 use anyhow::{Context, bail};
 use kaochbuan::project::cache;
 
-use crate::{Options, service::{socket, stamp}, wire::{send, wait}};
+use crate::{Options, service::{socket, stamp}, wire::{Program, Request, send, wait}};
 
 fn connect() -> anyhow::Result<UnixStream> {
     let path = socket();
@@ -29,23 +29,21 @@ fn connect() -> anyhow::Result<UnixStream> {
 }
 
 pub fn run(o: &Options, args: &[String]) -> anyhow::Result<i32> {
-    use std::os::unix::ffi::OsStringExt;
-    let mut f = vec![b"run".to_vec(), stamp().into(), o.project.as_os_str().as_bytes().to_vec(), args.len().to_string().into()];
-    f.extend(args.iter().map(|a| a.clone().into_bytes()));
-    f.push(std::env::current_dir()?.into_os_string().into_vec());
-    f.extend(std::env::vars_os().map(|(k, v)| [k.as_bytes(), b"=", v.as_bytes()].concat()));
-    loop { if let Some(code) = talk(&f, &[0, 1, 2])? { return Ok(code); } }
+    let program = Program { project: o.project.clone(), args: args.to_vec(), cwd: std::env::current_dir()?, env: std::env::vars_os().collect() };
+    let r = Request { verb: "run".into(), stamp: stamp(), program: Some(program) };
+    loop { if let Some(code) = talk(&r, &[0, 1, 2])? { return Ok(code); } }
 }
 /// `list` and `stop`. Without a service, there is nothing to say.
 pub fn ask(verb: &str) -> anyhow::Result<i32> {
     if UnixStream::connect(socket()).is_err() { eprintln!("[kaochbuan] no service"); return Ok(0); }
-    loop { if let Some(code) = talk(&[verb.into(), stamp().into()], &[])? { return Ok(code); } }
+    let r = Request { verb: verb.into(), stamp: stamp(), program: None };
+    loop { if let Some(code) = talk(&r, &[])? { return Ok(code); } }
 }
 
 /// `None`: ask again.
-fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
+fn talk(r: &Request, fds: &[i32]) -> anyhow::Result<Option<i32>> {
     let mut conn = connect()?;
-    if send(&conn, fields, fds).is_err() { std::thread::sleep(Duration::from_millis(20)); return Ok(None); }
+    if send(&conn, &r.fields(), fds).is_err() { std::thread::sleep(Duration::from_millis(20)); return Ok(None); }
     // Received as data, the signals meant for the program are forwarded to it.
     let signals = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
