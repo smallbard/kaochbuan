@@ -17,7 +17,7 @@ pub fn socket() -> PathBuf {
     dir.join(name)
 }
 /// Identity of the executable: a service left from a previous version must give way.
-pub fn stamp() -> String { std::fs::metadata("/proc/self/exe").map(|m| format!("{} {} {} {}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec())).unwrap_or_default() }
+pub fn stamp() -> String { std::fs::metadata("/proc/self/exe").map_or_default(|m| format!("{} {} {} {}", m.dev(), m.ino(), m.mtime(), m.mtime_nsec())) }
 
 /// Root of the repository, or of the project if there is none, and Git folder shared by all its worktrees.
 pub fn tree(project: &Path) -> (PathBuf, PathBuf) {

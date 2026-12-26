@@ -319,7 +319,7 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
     // Functions created by `syscall!`, or that use `dlsym!`: rust-analyzer loses nested macros.
     if is_core() && (matches!(fname.as_str(), "min_stack_size" | "__cpuid" | "__cpuid_count" | "_xgetbv") || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
     // System calls in assembly, without going through the libc.
-    if crate::intrinsics::raw_syscall(&fname) && f.krate(cx.db).extra_data(cx.db).display_name.as_ref().is_some_and(|n| n.canonical_name().as_str() == "rustix") { return Ok(To::Native(f, ga)); }
+    if intrinsics::raw_syscall(&fname) && f.krate(cx.db).extra_data(cx.db).display_name.as_ref().is_some_and(|n| n.canonical_name().as_str() == "rustix") { return Ok(To::Native(f, ga)); }
     Ok(To::Inst(Inst::Fn(f, ga)))
 }
 
@@ -458,7 +458,7 @@ impl<'db> Gen<'_, 'db> {
                     Const::Promoted(o, e) => Val::C(self.m.constant(Inst::Inline(*o, *e, true, self.ga))? as u128),
                     Const::Offset(t, names) => {
                         let (mut t, mut off) = (self.cx.subst(*t, self.ga), 0);
-                        for n in names.iter() {
+                        for n in names {
                             let (i, next) = match t.kind() {
                                 TyKind::Tuple(ts) => { let i = n.parse::<usize>().map_err(|e| e.to_string())?; (i as u32, ts.as_slice()[i]) }
                                 TyKind::Adt(a, args) => {

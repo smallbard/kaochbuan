@@ -41,7 +41,7 @@ pub enum Const<'db> {
     Static(StaticId),
     Param(ns::Const<'db>),
     /// `offset_of!(type, fields)`.
-    Offset(ns::Ty<'db>, Box<[String]>),
+    Offset(Ty<'db>, Box<[String]>),
     /// Expression evaluated only once: `const { … }`.
     Inline(InferBodyId<'db>, ExprId),
     /// Address of an expression promoted to a static: `&5`.

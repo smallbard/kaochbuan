@@ -139,7 +139,7 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
 }
 
 fn shift(op: &mut Op<'_>, off: u32, blocks: u32) {
-    let lp = |p: &mut Lp| { p.base += off; for s in p.steps.iter_mut() { if let Step::Index { local, .. } = s { *local += off; } } };
+    let lp = |p: &mut Lp| { p.base += off; for s in &mut p.steps { if let Step::Index { local, .. } = s { *local += off; } } };
     for a in accesses(op) {
         match a { A::Read(Val::P(p), _) | A::ReadAt(p, ..) | A::Escape(p) | A::Meta(p) | A::Write(p, _) => lp(p), A::Read(..) => {} }
     }
@@ -590,7 +590,6 @@ impl<'db> Ir<'db> {
         changed
     }
     /// Instruction of this block that computes `s`, if it can write to `d` instead.
-    #[allow(clippy::too_many_arguments)]
     fn definition(&self, ops: &mut [Op<'db>], keep: &[bool], j: usize, s: u32, d: u32, n: u32, live: &[Vec<u64>], tr: &Tracked) -> Option<usize> {
         let hits = |at: u32, m: u32, x: u32| at < x + n && x < at + m;
         for i in (0..j).rev().filter(|i| keep[*i]) {

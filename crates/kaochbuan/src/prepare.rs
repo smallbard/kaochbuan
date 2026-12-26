@@ -77,7 +77,7 @@ impl<'a, 'db> Prints<'a, 'db> {
             TyKind::Closure(c, _) => { let l = c.0.loc(db); (self.body(l.owner), format!("{:?}", l.expr)).hash(&mut h); }
             TyKind::CoroutineClosure(c, _) => { let l = c.0.loc(db); (self.body(l.owner), format!("{:?}", l.expr)).hash(&mut h); }
             TyKind::Coroutine(c, _) => { let l = c.0.loc(db); (self.body(l.owner), format!("{:?}", l.expr)).hash(&mut h); }
-            TyKind::Dynamic(ps, _) => for p in ps.iter() { if let ExistentialPredicate::Trait(t) = p.skip_binder() { let l = t.def_id.0.lookup(db); self.node((l.id.file_id, l.id.value.erase())).hash(&mut h); } },
+            TyKind::Dynamic(ps, _) => for p in ps { if let ExistentialPredicate::Trait(t) = p.skip_binder() { let l = t.def_id.0.lookup(db); self.node((l.id.file_id, l.id.value.erase())).hash(&mut h); } },
             _ => {}
         }
         let _ = t.super_visit_with(&mut Parts(self, &mut h));

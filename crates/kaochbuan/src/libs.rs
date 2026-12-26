@@ -66,7 +66,7 @@ impl Libs {
 }
 
 /// Gathered libraries, named by their content: two projects that link the same ones share the file.
-fn dir() -> std::path::PathBuf { crate::project::cache().join("c") }
+fn dir() -> PathBuf { crate::project::cache().join("c") }
 
 /// Loads everything that the build scripts of the project asked to link.
 fn load_all(project: &Path, s: &mut State) -> Res<()> {

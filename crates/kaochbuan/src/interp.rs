@@ -104,7 +104,7 @@ pub struct Machine<'db> {
     pub economy: Option<crate::memory::Economy>,
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
-pub enum Key<'db> { Item(hir_ty::InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(hir_ty::InferBodyId<'db>, hir_def::hir::ExprId, bool) }
+pub enum Key<'db> { Item(InferBodyId<'db>), Closure(hir_ty::db::InternedClosureId<'db>), Inline(InferBodyId<'db>, ExprId, bool) }
 
 struct Frame<'db> { code: &'db Code<'db>, base: *mut u8, sp: usize, ret: *mut u8, next: u32, unwind: u32, catch: Option<(*const u8, usize)> }
 
@@ -612,7 +612,7 @@ impl<'db> Machine<'db> {
                         if seen.get().is_none() { seen.set(Some(e)); }
                         enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
                             fill!(args, nb, nc);
-                        })
+                        });
                     }
                     Op::CallDyn(y) => {
                         let mut c = 0;
@@ -620,7 +620,7 @@ impl<'db> Machine<'db> {
                         let e = match y.seen.find(vt) { Some(e) => e, None => self.virtual_target(y, vt).map_err(|m| self.trace(m, code, &frames))? };
                         enter!(e, lp(&y.d, base).0, y.next, y.unwind, None, |nb, nc| {
                             fill!(y.args, nb, nc);
-                        })
+                        });
                     }
                     Op::DropAt { e, p, next, unwind } => {
                         let (a, m) = lp(p, base);
@@ -632,7 +632,7 @@ impl<'db> Machine<'db> {
                                 *s = a as usize;
                                 if n == 16 { *s.add(1) = m; }
                             }
-                        })
+                        });
                     }
                     Op::Native { f, args, d, .. } => {
                         if let Err(m) = native(f, args, d, base) { return Err(match t.exiting.take() { Some(c) => Fault::Exit(c), None => self.trace(m, code, &frames) }); }
@@ -644,7 +644,7 @@ impl<'db> Machine<'db> {
                         let Some(e) = crate::ffi::entry_of(f as usize) else { return Err(Fault::Error("catch_unwind on a native function".into())) };
                         enter!(e, lp(d, base).0, *next, NONE, Some((data as usize as *const u8, catch as usize)), |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut u64) = data as u64;
-                        })
+                        });
                     }
                     Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; if std::env::var_os("KAO_STACK").is_some() { eprintln!("panic: {:?}", self.trace(String::new(), code, &frames)); } raise!(*unwind) }
                     Op::Return => leave!(),
@@ -677,7 +677,7 @@ impl<'db> Machine<'db> {
                         enter!(e, base, NONE, NONE, None, |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut [usize; 2]) = text;
                             for (o, _) in nc.args.iter().skip(1) { *(nb.add(*o as usize) as *mut usize) = 0; }
-                        })
+                        });
                     }
                     op => pure(op, base),
                 }
@@ -810,7 +810,7 @@ pub unsafe fn native(f: &crate::intrinsics::NativeFn, args: &[Val], d: &Lp, base
 unsafe fn lp(p: &Lp, base: *mut u8) -> (*mut u8, usize) {
     unsafe {
         let (mut a, mut m) = (base.add(p.base as usize), 0usize);
-        for s in p.steps.iter() {
+        for s in &p.steps {
             match *s {
                 Step::Off(o) => a = a.wrapping_add(o),
                 Step::Deref => a = (a as *const *mut u8).read_unaligned(),

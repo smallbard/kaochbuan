@@ -505,7 +505,7 @@ impl<'db> Machine<'db> {
         for (f, used) in moved {
             if used || self.is_module(f) { r.wide = true; r.idle = false; }
             else if files.iter().any(|e| e.file == f && e.text.is_some()) {
-                let path = files.iter().find_map(|e| if e.file == f { e.new.as_ref() } else { None }).map(|n| n.0.to_string()).unwrap_or_default();
+                let path = files.iter().find_map(|e| if e.file == f { e.new.as_ref() } else { None }).map_or_default(|n| n.0.to_string());
                 r.warnings.push(format!("no `mod` leads to {path}"));
             }
         }
@@ -745,12 +745,12 @@ impl<'db> Machine<'db> {
         (self.entries.borrow().values().filter(|e| e.code.get().is_some()).count(), had)
     }
     /// Changes project for the C libraries.
-    pub fn set_libs(&mut self, project: Option<&std::path::Path>) { self.libs = project.map(crate::libs::Libs::of).unwrap_or_default(); }
+    pub fn set_libs(&mut self, project: Option<&std::path::Path>) { self.libs = project.map_or_default(crate::libs::Libs::of); }
     /// Adds or removes a file from the root of its package, without touching the other roots.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {
         let shared = self.cx.db;
         let id = shared.file_source_root(new.map_or(f, |n| n.1)).source_root_id(shared);
-        let root = shared.source_root(id).source_root(shared).clone();
+        let root = shared.source_root(id).source_root(shared);
         let mut set = vfs::file_set::FileSet::default();
         for g in root.iter().filter(|g| *g != f) { if let Some(p) = root.path_for_file(&g) { set.insert(g, p.clone()); } }
         if let Some((path, _)) = new { set.insert(f, path.clone()); }

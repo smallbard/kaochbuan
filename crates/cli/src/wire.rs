@@ -26,7 +26,7 @@ impl Request {
     /// A request that makes no sense has no program, or an unknown verb.
     pub fn of(fields: Vec<Vec<u8>>) -> Request {
         let mut f = fields.into_iter();
-        let mut text = || f.next().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+        let mut text = || f.next().map_or_default(|t| String::from_utf8_lossy(&t).into_owned());
         Request { verb: text(), stamp: text(), program: Program::of(f) }
     }
 }

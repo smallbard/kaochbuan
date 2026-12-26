@@ -505,7 +505,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let Some((f, ga)) = self.infer.method_resolution(e) else {
                     bail!("unresolved method {} on {:?}", method_name.as_str(), self.ty(*receiver)) };
                 let mut ops = vec![self.operand(*receiver)?];
-                for a in args.iter() { ops.push(self.operand(*a)?); }
+                for a in args { ops.push(self.operand(*a)?); }
                 self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
             }
             Expr::RecordLit { fields, spread, .. } => self.record(dest, e, fields, spread)?,
@@ -588,7 +588,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn match_expr(&mut self, dest: &Pl<'db>, expr: ExprId, arms: &[hir_def::hir::MatchArm]) -> Res<()> {
         let scrut = self.place(expr)?;
         let end = self.block();
-        for arm in arms.iter() {
+        for arm in arms {
             let depth = self.push();
             let next_arm = self.block();
             let body = self.block();
@@ -623,7 +623,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             // `f(x, y)` on a closure: `Fn::call(&f, (x, y))`.
             let this = self.operand(callee)?;
             let (mut ops, mut tys) = (vec![], vec![]);
-            for a in args.iter() { ops.push(self.operand(*a)?); tys.push(self.ty_adj(*a)); }
+            for a in args { ops.push(self.operand(*a)?); tys.push(self.ty_adj(*a)); }
             let tuple = self.temp(self.cx.mk_tuple(&tys));
             self.set(tuple.p.clone(), Rvalue::Aggregate(None, ops));
             return self.call(Callee::Fn(f, self.cx.norm(ga)), vec![this, Operand::Move(tuple.p)], dest);
@@ -655,7 +655,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         let Some(v) = self.infer.variant_resolution_for_expr(e) else { bail!("unresolved struct") };
         let vf = v.fields(self.cx.db);
         let mut ops: Vec<Option<Operand<'db>>> = vec![None; vf.fields().len()];
-        for f in fields.iter() {
+        for f in fields {
             let Some(i) = vf.field(&f.name) else { bail!("unknown field") };
             ops[u32::from(i.into_raw()) as usize] = Some(self.operand(f.expr)?);
         }
@@ -1137,13 +1137,13 @@ impl<'a, 'db> Lower<'a, 'db> {
         let store = self.store;
         match &store[e] {
             Expr::Ref { expr, .. } => { self.extend_operand(*expr, scope); self.extend(*expr, scope); }
-            Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => for x in exprs.iter() { self.extend(*x, scope) },
-            Expr::RecordLit { fields, .. } => for f in fields.iter() { self.extend(f.expr, scope) },
-            Expr::Call { callee, args } if matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_))) => for a in args.iter() { self.extend(*a, scope) },
+            Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => for x in exprs { self.extend(*x, scope) },
+            Expr::RecordLit { fields, .. } => for f in fields { self.extend(f.expr, scope) },
+            Expr::Call { callee, args } if matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_))) => for a in args { self.extend(*a, scope) },
             Expr::Cast { expr, .. } => self.extend(*expr, scope),
-            Expr::Block { tail: Some(t), statements, .. } => { for s in statements.iter() { if let Statement::Let { pat, .. } = s && self.is_super(*pat) { self.supers.insert(*pat, scope); } } self.extend(*t, scope); if matches!(store[*t], Expr::Ref { .. }) && self.since_2024(e) { self.extended.insert(*t, scope); } }
+            Expr::Block { tail: Some(t), statements, .. } => { for s in statements { if let Statement::Let { pat, .. } = s && self.is_super(*pat) { self.supers.insert(*pat, scope); } } self.extend(*t, scope); if matches!(store[*t], Expr::Ref { .. }) && self.since_2024(e) { self.extended.insert(*t, scope); } }
             Expr::If { then_branch, else_branch, .. } => { self.extend(*then_branch, scope); if let Some(b) = else_branch { self.extend(*b, scope); } }
-            Expr::Match { arms, .. } => for a in arms.iter() { self.extend(a.expr, scope) },
+            Expr::Match { arms, .. } => for a in arms { self.extend(a.expr, scope) },
             _ => {}
         }
     }
@@ -1234,7 +1234,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         if let Pat::Or(alts) = &self.store[p] {
             if self.bindings_of(p).is_empty() { return Ok(out); }
             out = vec![];
-            for a in alts.iter() { for mut c in self.alternatives(*a)? { c.push((p, *a)); out.push(c); } }
+            for a in alts { for mut c in self.alternatives(*a)? { c.push((p, *a)); out.push(c); } }
             return Ok(out);
         }
         let mut kids = vec![];

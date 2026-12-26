@@ -54,7 +54,7 @@ fn main_of(db: &RootDatabase, bin: Option<&str>) -> anyhow::Result<(hir_def::Fun
     // Build scripts also have a `main`.
     found.retain(|f| !f.2.starts_with("build_script"));
     match found.len() {
-        0 => bail!("no binary{}", bin.map(|b| format!(" named {b}")).unwrap_or_default()),
+        0 => bail!("no binary{}", bin.map_or_default(|b| format!(" named {b}"))),
         1 => Ok(found.remove(0)),
         _ => bail!("several binaries, choose one with --bin: {}", found.iter().map(|f| f.2.as_str()).collect::<Vec<_>>().join(", ")),
     }

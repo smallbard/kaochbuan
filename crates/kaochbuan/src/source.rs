@@ -95,8 +95,8 @@ impl Table {
             };
             let header: String = match kind {
                 K::IMPL => c.children_with_tokens().filter(|x| !matches!(x.kind(), K::ASSOC_ITEM_LIST | K::ATTR) && !x.kind().is_trivia()).map(|x| x.to_string().split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" "),
-                K::MACRO_CALL => ast::MacroCall::cast(c.clone()).and_then(|m| m.path()).map(|p| p.syntax().text().to_string()).unwrap_or_default(),
-                _ => c.children().find_map(ast::Name::cast).map(|n| n.text().to_string()).unwrap_or_default(),
+                K::MACRO_CALL => ast::MacroCall::cast(c.clone()).and_then(|m| m.path()).map_or_default(|p| p.syntax().text().to_string()),
+                _ => c.children().find_map(ast::Name::cast).map_or_default(|n| n.text().to_string()),
             };
             let all = digest(&c, &|_| false);
             let mut sig = digest(&c, &hidden);
@@ -144,13 +144,13 @@ impl Table {
         }
     }
     fn uses(&mut self, t: &ast::UseTree, prefix: &str, public: bool) {
-        let own = t.path().map(|p| p.syntax().text().to_string().replace(' ', "")).unwrap_or_default();
+        let own = t.path().map_or_default(|p| p.syntax().text().to_string().replace(' ', ""));
         let path = format!("{prefix}::{own}");
         if let Some(l) = t.use_tree_list() { for t in l.use_trees() { self.uses(&t, &path, public); } return; }
         let glob = t.star_token().is_some();
         self.glob |= glob;
         let last = path.trim_end_matches("::self").rsplit("::").next().unwrap_or_default();
-        let leaf = match t.rename() { Some(r) => r.name().map(|n| n.text().to_string()).unwrap_or("_".into()), None => last.to_owned() };
+        let leaf = match t.rename() { Some(r) => r.name().map_or("_".into(), |n| n.text().to_string()), None => last.to_owned() };
         let mut h = DefaultHasher::new();
         (&path, &leaf, public, glob).hash(&mut h);
         self.uses.push(Use { leaf: name(&leaf), path: h.finish(), public, glob });

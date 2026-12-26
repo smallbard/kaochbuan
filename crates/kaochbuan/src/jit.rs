@@ -152,7 +152,7 @@ impl<'db> Gen<'_, 'db> {
     fn addr(&mut self, p: &Lp) -> (Value, Value) {
         let mut m = None;
         let mut a = None;
-        for s in p.steps.iter() {
+        for s in &p.steps {
             let here = a;
             let plain = |g: &mut Self| here.unwrap_or_else(|| { let b = g.base; g.addi(b, p.base as usize) });
             a = Some(match *s {
@@ -500,7 +500,6 @@ impl<'db> Gen<'_, 'db> {
         self.b.switch_to_block(go);
     }
     /// Direct call of a compiled function. `slow`: leave everything to the interpreter, `pc` being the call.
-    #[allow(clippy::too_many_arguments)]
     fn direct(&mut self, who: Who<'db>, args: &[(u32, usize)], ret: usize, fill: &dyn Fn(&mut Self, Value), d: Option<&Lp>, next: ir::Block, live: &[u32], pc: usize, slow: ir::Block) {
         use std::mem::offset_of;
         let e = match who { Who::Known(e) => self.c(e as *const Entry<'db> as i64), Who::Read(e) => e };

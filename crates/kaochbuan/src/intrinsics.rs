@@ -7,7 +7,7 @@ use rustc_type_ir::inherent::IntoKind;
 use crate::{Res, code::{Kind, Lp, Op, Step, Val, discriminants, num, tag_of}, il::Bin, interp::{Machine, VTable, arith, get_variant, load, sext, wr}};
 
 /// Receives the address of each argument and that of the result.
-pub type NativeFn = std::rc::Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
+pub type NativeFn = Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
 
 /// What the machine code does itself, without going through the closure. None of this fails.
 #[derive(Clone, Copy)]
@@ -267,7 +267,6 @@ pub unsafe fn atomic_store(p: *mut u8, s: *const u8, n: u8) {
 unsafe fn us_w(d: *mut u8, v: usize) { unsafe { (d as *mut usize).write_unaligned(v) } }
 
 /// Intrinsics that are simple instructions: the optimizer can then understand them. Asked before `native`.
-#[allow(clippy::too_many_arguments)]
 pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[Val], tys: &[Ty<'db>], d: &Lp, ret: Ty<'db>) -> Res<Option<Vec<Op<'db>>>> {
     let cx = &m.cx;
     let deref = |v: &Val| match v {

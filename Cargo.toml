@@ -31,7 +31,23 @@ hir-def = { path = "vendor/hir-def" }
 hir-expand = { path = "vendor/hir-expand" }
 hir-ty = { path = "vendor/hir-ty" }
 
+[workspace.lints.rust]
+unused_qualifications = "warn"
+
+# Warnings, so as not to get in the way while writing; the CI refuses them.
 [workspace.lints.clippy]
+# Needless work.
+redundant_clone = "warn"
+# A single way to write the same thing.
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+# An exception says why.
+allow_attributes_without_reason = "warn"
+# Leftovers.
+dbg_macro = "warn"
+todo = "warn"
 # Matters of taste: here, `into_*` and `to_*` say where a value goes, and a type is named only if it is used twice.
 wrong_self_convention = "allow"
 type_complexity = "allow"

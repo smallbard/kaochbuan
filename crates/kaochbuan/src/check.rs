@@ -63,7 +63,7 @@ impl<'a, 'db> Names<'a, 'db> {
     fn new(m: &'a Machine<'db>) -> Self {
         let mut n = Names { pr: Prints::new(m), at: BTreeMap::new() };
         for (i, p) in m.constants.borrow().iter() { let len = m.entries.borrow().get(i).and_then(|e| e.code.get()).map_or(1, |c| c.ret); let id = n.pr.inst(i); n.at.insert(*p as usize, (len, 'c', id)); }
-        for (t, p) in m.vtables.borrow().iter() { let id = n.pr.ty(*t); n.at.insert(*p as usize, (std::mem::size_of::<VTable>(), 'v', id)); }
+        for (t, p) in m.vtables.borrow().iter() { let id = n.pr.ty(*t); n.at.insert(*p as usize, (size_of::<VTable>(), 'v', id)); }
         for (t, p) in m.type_ids.borrow().iter() { let id = n.pr.ty(*t); n.at.insert(*p, (1, 't', id)); }
         for (b, p) in m.bytes.borrow().iter() { if !b.is_empty() { n.at.insert(*p as usize, (b.len(), 'b', crate::project::digest(b))); } }
         for ((o, e), p) in m.locations.borrow().iter() { let mut h = DefaultHasher::new(); (n.pr.body(*o), format!("{e:?}")).hash(&mut h); n.at.insert(*p as usize, (32, 'l', h.finish())); }

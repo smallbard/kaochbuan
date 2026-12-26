@@ -196,7 +196,7 @@ impl World {
     }
     /// Where the sessions of all worktrees note the functions this program uses.
     fn profile_path(&self) -> PathBuf {
-        let bin = self.krate.display_name(self.db()).map(|n| n.to_string()).unwrap_or_default();
+        let bin = self.krate.display_name(self.db()).map_or_default(|n| n.to_string());
         cache().join("profiles").join(format!("{:016x}", digest(key(&self.project).join(bin).as_os_str().as_encoded_bytes())))
     }
     fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect()) }
@@ -364,9 +364,9 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
     let _ = PROFILE.set(Profile { vm, path: w.profile_path() });
     // For a program that does not stop by itself.
     kaochbuan::deep_thread("profile").spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
-    if !o.quiet { let kept = w.reused.map(|(n, all)| format!(", {n} functions kept of {all}")).unwrap_or_default(); eprintln!("[kaochbuan] project ready in {:.1?}{how}{kept}", start.elapsed()); }
+    if !o.quiet { let kept = w.reused.map_or_default(|(n, all)| format!(", {n} functions kept of {all}")); eprintln!("[kaochbuan] project ready in {:.1?}{how}{kept}", start.elapsed()); }
     let argv = argv(name, &o)?;
-    if o.watch { return crate::watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv); }
+    if o.watch { return watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv); }
     // A fresh `main`, without the stack of the base.
     struct Vm(*const Machine<'static>);
     unsafe impl Send for Vm {}

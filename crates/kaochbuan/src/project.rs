@@ -212,7 +212,7 @@ impl Front {
             db.set_file_text_with_durability(file, &text, if library { Durability::HIGH } else { Durability::LOW });
         }
         let server = match ws.find_sysroot_proc_macro_srv() {
-            Some(Ok(p)) => Ok(std::sync::Arc::new(Server { path: p, env: config.extra_env.clone(), version: ws.toolchain.clone() })),
+            Some(Ok(p)) => Ok(std::sync::Arc::new(Server { path: p, env: config.extra_env, version: ws.toolchain.clone() })),
             Some(Err(e)) => Err(e.to_string()),
             None => Err("no macro server".into()),
         }.map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.into()));
@@ -280,7 +280,7 @@ impl Front {
         if moved {
             for (f, _) in self.vfs.iter() {
                 if !self.vfs.exists(f) || self.rooted.get(&f).is_none_or(|r| db.source_root(*r).source_root(db).is_library) || !db.file_text(f).text(db).contains("CARGO_MANIFEST_") { continue; }
-                for k in relevant_crates(db, f).iter() { if !old.contains(k) { old.push(*k); } }
+                for k in relevant_crates(db, f) { if !old.contains(k) { old.push(*k); } }
             }
         }
         for k in &old {
@@ -309,7 +309,7 @@ impl Front {
     /// Sorts the files by root. An unchanged root keeps its number and is not rewritten.
     fn set_roots(&mut self, config: &SourceRootConfig) {
         let mut names: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
-        for (path, id) in config.fsc.roots() { names.entry(id as usize).or_default().push(path.clone()); }
+        for (path, id) in config.fsc.roots() { names.entry(id as usize).or_default().push(path); }
         let mut kinds = [vec![], vec![]];
         for (i, root) in config.partition(&self.vfs).into_iter().enumerate() {
             let Some(mut name) = names.remove(&i) else {

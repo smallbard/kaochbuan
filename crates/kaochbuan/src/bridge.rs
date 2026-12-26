@@ -62,10 +62,10 @@ fn dependencies(project: &Path, bin: &str) -> Res<(String, u64)> {
     for d in list(&node(&root["id"]).ok_or("missing resolution")?["deps"]) {
         if !list(&d["dep_kinds"]).iter().any(|k| k["kind"].is_null()) { continue; }
         let Some(p) = packages.iter().find(|p| p["id"] == d["pkg"]) else { continue };
-        let features = node(&p["id"]).map(|n| n["features"].to_string()).unwrap_or("[]".into());
+        let features = node(&p["id"]).map_or("[]".into(), |n| n["features"].to_string());
         let dir = Path::new(p["manifest_path"].as_str().unwrap_or_default()).parent().unwrap_or(Path::new("/"));
         // A local dependency can change: its date is part of the identity of the bridge.
-        let source = if p["source"].is_null() { newest = newest.max(newest_in(dir)); format!("path = {:?}", dir) } else { format!("version = \"={}\"", p["version"].as_str().unwrap_or("*")) };
+        let source = if p["source"].is_null() { newest = newest.max(newest_in(dir)); format!("path = {dir:?}") } else { format!("version = \"={}\"", p["version"].as_str().unwrap_or("*")) };
         let _ = writeln!(text, "{} = {{ package = {}, {source}, default-features = false, features = {features} }}", d["name"].as_str().unwrap_or_default(), p["name"]);
     }
     Ok((text, newest))
@@ -195,7 +195,7 @@ impl<'db> Names<'_, 'db> {
     }
     fn args(&self, a: GenericArgs<'db>, lifetimes: usize) -> Option<String> {
         let mut v: Vec<String> = vec![self.life.trim().to_owned(); lifetimes];
-        for a in a.iter() {
+        for a in a {
             if let Some(t) = a.ty() {
                 if let TyKind::Adt(d, _) = t.kind() && let AdtId::StructId(s) = d.def_id() && StructSignature::of(self.m.cx.db, s).name.as_str() == "Global" { continue; }
                 v.push(self.ty(t)?);
@@ -225,7 +225,7 @@ impl<'db> Names<'_, 'db> {
 fn principal(t: Ty<'_>) -> Option<TraitId> {
     let TyKind::Dynamic(p, _) = t.kind() else { return None };
     let mut found = None;
-    for p in p.iter() { match p.skip_binder() { ExistentialPredicate::Trait(t) if t.args.is_empty() => found = Some(t.def_id.0), ExistentialPredicate::AutoTrait(_) => {} _ => return None } }
+    for p in p { match p.skip_binder() { ExistentialPredicate::Trait(t) if t.args.is_empty() => found = Some(t.def_id.0), ExistentialPredicate::AutoTrait(_) => {} _ => return None } }
     found
 }
 
@@ -242,7 +242,7 @@ impl<'db> Bridge<'db> {
             if n.ends_with('!') { forced.insert(k); }
         }
         let (deps, newest) = dependencies(project, bin)?;
-        let rustc = Command::new("rustc").arg("-vV").output().map(|o| o.stdout).unwrap_or_default();
+        let rustc = Command::new("rustc").arg("-vV").output().map_or_default(|o| o.stdout);
         let mut h = std::hash::DefaultHasher::new();
         (HEAD, &deps, newest, rustc).hash(&mut h);
         let dir = project.join("target/kaochbuan/bridges");

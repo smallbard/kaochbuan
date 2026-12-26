@@ -114,7 +114,7 @@ pub fn sse(name: &str) -> Option<NativeFn> {
     macro_rules! doubles { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_pd(d as *mut _, $f(_mm_loadu_pd(a[0] as *const _), _mm_loadu_pd(a[1] as *const _))); Ok(()) }) } }
     macro_rules! single { ($f:ident as $t:ty) => { Rc::new(|a, d| unsafe { (d as *mut $t).write_unaligned($f(_mm_loadu_ps(a[0] as *const _))); Ok(()) }) } }
     macro_rules! double { ($f:ident as $t:ty) => { Rc::new(|a, d| unsafe { (d as *mut $t).write_unaligned($f(_mm_loadu_pd(a[0] as *const _))); Ok(()) }) } }
-    macro_rules! plain { ($f:ident) => { Rc::new(|_, _| { #[allow(unused_unsafe)] unsafe { $f() }; Ok(()) }) } }
+    macro_rules! plain { ($f:ident) => { Rc::new(|_, _| { #[allow(unused_unsafe, reason = "some of these intrinsics are safe")] unsafe { $f() }; Ok(()) }) } }
     let (set, op) = name.strip_prefix("llvm.x86.")?.split_once('.')?;
     Some(match (set, op) {
         ("sse", "sfence") => plain!(_mm_sfence), ("sse2", "lfence") => plain!(_mm_lfence), ("sse2", "mfence") => plain!(_mm_mfence), ("sse2", "pause") => plain!(_mm_pause),

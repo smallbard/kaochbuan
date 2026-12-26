@@ -167,7 +167,7 @@ extern "C" fn start(s: *mut Start) -> *mut u8 {
     let r = (s.f)(s.arg);
     report(!m.live);
     m.finish_thread();
-    m.threads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    m.threads.fetch_sub(1, SeqCst);
     r
 }
 /// `pthread_create`, followed by the thread destructors of the program.
@@ -176,9 +176,9 @@ pub unsafe fn create(m: crate::interp::Handle, a: &[*mut u8]) -> i32 {
         let s = Box::into_raw(Box::new(Start { machine: m, f: *(a[2] as *const _), arg: *(a[3] as *const _) }));
         let f: extern "C" fn(*mut Start) -> *mut u8 = start;
         let threads = &(*s).machine.get().threads as *const AtomicUsize;
-        (*threads).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (*threads).fetch_add(1, SeqCst);
         let r = libc::pthread_create(*(a[0] as *const _), *(a[1] as *const _), std::mem::transmute::<extern "C" fn(*mut Start) -> *mut u8, extern "C" fn(*mut libc::c_void) -> *mut libc::c_void>(f), s as *mut _);
-        if r != 0 { (*threads).fetch_sub(1, std::sync::atomic::Ordering::SeqCst); drop(Box::from_raw(s)); }
+        if r != 0 { (*threads).fetch_sub(1, SeqCst); drop(Box::from_raw(s)); }
         r
     }
 }
