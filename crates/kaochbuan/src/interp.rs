@@ -1,12 +1,12 @@
 //! The machine: function table, constants, and execution loop on native memory.
-use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use base_db::Crate;
 use hir_def::{DefWithBodyId, FunctionId, HasModule, Lookup, signatures::FunctionSignature};
 use hir_def::hir::ExprId;
 use hir_ty::{InferBodyId, db::HirDatabase, next_solver::{GenericArgs, Ty}};
 
-use crate::{Res, sync::Thread, code::*, il::*, lower::{self, Root}, opt, shims, ty::Cx};
+use crate::{Res, sync::{Table, Thread}, code::*, il::*, lower::{self, Root}, opt, shims, ty::Cx};
 
 /// Why the execution stopped.
 #[derive(Debug, Clone)]
@@ -34,21 +34,21 @@ const HOT_JIT: u32 = 1000;
 
 pub struct Machine<'db> {
     pub cx: Cx<'db>,
-    pub entries: RefCell<HashMap<Inst<'db>, &'db Entry<'db>>>,
-    pub bodies: RefCell<HashMap<Key<'db>, Rc<Res<Body<'db>>>>>,
-    pub constants: RefCell<HashMap<Inst<'db>, *mut u8>>,
-    pub vtables: RefCell<HashMap<Ty<'db>, *const VTable<'db>>>,
-    bytes: RefCell<HashMap<Box<[u8]>, *const u8>>,
+    pub entries: Table<HashMap<Inst<'db>, &'db Entry<'db>>>,
+    pub bodies: Table<HashMap<Key<'db>, Rc<Res<Body<'db>>>>>,
+    pub constants: Table<HashMap<Inst<'db>, *mut u8>>,
+    pub vtables: Table<HashMap<Ty<'db>, *const VTable<'db>>>,
+    bytes: Table<HashMap<Box<[u8]>, *const u8>>,
     /// `TypeId` of each type, without its lifetimes: an address that nothing else has. Kept across reloads, because the
     /// program holds some of them.
-    pub type_ids: RefCell<HashMap<Ty<'db>, usize>>,
+    pub type_ids: Table<HashMap<Ty<'db>, usize>>,
     /// Threads, general stop and translation lock (see `sync`), which protects the tables above.
     pub world: std::sync::Arc<crate::sync::World>,
     /// A single reload at a time.
     pub stopping: std::sync::Mutex<()>,
     /// `pthread` keys of the program and their destructor.
     pub keys: std::sync::Mutex<Vec<(libc::pthread_key_t, usize)>>,
-    pointers: RefCell<crate::ffi::Pointers>,
+    pointers: Table<crate::ffi::Pointers>,
     /// False with `KAO_NO_OPT=1`, or for a complete trace.
     optimize: bool,
     /// Calls and loop turns before optimizing.
@@ -62,11 +62,11 @@ pub struct Machine<'db> {
     lacking: Cell<u32>,
     /// See `prepare`: what the code does with `dyn`, noted from the first preparation on.
     pub(crate) noting: Cell<bool>,
-    pub(crate) virtuals: RefCell<crate::prepare::Virtuals<'db>>,
+    pub(crate) virtuals: Table<crate::prepare::Virtuals<'db>>,
     /// Number of reloads and cleanups: each thread then clears its solver cache.
     pub version: Cell<u32>,
     /// Initial state of the statics, to run `main` again.
-    initial: RefCell<Vec<(*mut u8, Box<[u8]>)>>,
+    initial: Table<Vec<(*mut u8, Box<[u8]>)>>,
     /// C libraries of the project.
     pub libs: crate::libs::Libs,
     /// Dependencies run natively.
@@ -81,9 +81,9 @@ pub struct Machine<'db> {
     /// Waits for each compilation: for the tests.
     jit_wait: bool,
     pub compiled: Cell<u32>,
-    busy: RefCell<Vec<&'db Entry<'db>>>,
+    busy: Table<Vec<&'db Entry<'db>>>,
     /// Constants being evaluated.
-    evaluating: RefCell<Vec<Inst<'db>>>,
+    evaluating: Table<Vec<Inst<'db>>>,
     /// `KAO_TRACE=1`: writes each function entry to the standard error.
     trace: bool,
     /// Instructions executed by `count`.
@@ -91,10 +91,10 @@ pub struct Machine<'db> {
     /// Changes when a virtual method may have a new target.
     pub epoch: Cell<u64>,
     /// See `reload`.
-    pub known: RefCell<crate::reload::Known<'db>>,
+    pub known: Table<crate::reload::Known<'db>>,
     /// Locations given to `#[track_caller]` calls, filled in at the first read.
-    pub locations: RefCell<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
-    pub tracked: RefCell<HashMap<FunctionId, bool>>,
+    pub locations: Table<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
+    pub tracked: Table<HashMap<FunctionId, bool>>,
     /// Functions translated at their first call.
     pub translated: std::sync::atomic::AtomicUsize,
     /// See `memory`.
@@ -161,7 +161,7 @@ impl<'db> Machine<'db> {
     /// program are still running: the statics belong to them.
     pub fn rewind(&self) -> bool {
         if self.threads.load(std::sync::atomic::Ordering::SeqCst) != 0 { return false; }
-        self.inside(|| for (p, b) in self.initial.borrow().iter() { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *p, b.len()); } });
+        self.locked(|| for (p, b) in self.initial.borrow().iter() { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *p, b.len()); } });
         for (k, _) in self.keys.lock().unwrap().drain(..) { unsafe { libc::pthread_key_delete(k); } }
         true
     }
@@ -345,7 +345,8 @@ impl<'db> Machine<'db> {
         Ok(())
     }
     /// Gives the locations already read the real name of their file. No program must be running.
-    pub fn relocate(&self) {
+    pub fn relocate(&self) { self.locked(|| self.relocate_alone()) }
+    fn relocate_alone(&self) {
         for p in self.locations.borrow().values() {
             let p = *p as *mut Location<'db>;
             unsafe {
@@ -896,9 +897,17 @@ fn payload_text(m: &Machine<'_>, p: [usize; 2]) -> String {
 }
 
 /// Machine as seen from native functions, which cannot carry its lifetime.
+///
+/// Several threads use the same `Machine` through copies of it, although `Machine` is not `Sync`. What makes that right:
+/// - the `Table`s, `cx` and rust-analyzer's database are only touched under the translation lock (`Machine::locked`), or when
+///   every thread is stopped (`Machine::alone`): debug builds check it at each access to a `Table`;
+/// - what the running code reads without the lock is a `Shared`, an atomic or a `Mutex`;
+/// - the `Cell`s are only written under the lock too, and those that the running code reads without it (`epoch`, `VTable::old`)
+///   when every thread is stopped; `ops` belongs to `count`, which runs alone;
+/// - `Thread` belongs to its thread, `active` excepted, which is atomic.
 #[derive(Clone, Copy)]
 pub struct Handle(*const ());
-// The accesses are protected as described in `sync`.
+// See above.
 unsafe impl Send for Handle {}
 impl Handle {
     pub fn new(m: &Machine<'_>) -> Self { Handle(m as *const Machine<'_> as *const ()) }

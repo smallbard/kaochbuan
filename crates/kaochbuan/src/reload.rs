@@ -600,6 +600,10 @@ impl<'db> Machine<'db> {
         (self.cx.layouts, self.cx.coroutines, self.cx.futures) = (layouts, coroutines, futures);
         self.version.set(self.version.get() + 1);
         self.epoch.set(self.epoch.get() + 1);
+        self.locked(|| self.keep_only(kept));
+    }
+    /// Forgets what belongs to crates that are not `kept`.
+    fn keep_only(&self, kept: &HashSet<base_db::Crate>) {
         // The crate comes from the source file. Asking its module would not do: that of a block belongs to a body that
         // rust-analyzer may be about to compute again, and it refuses to replace what has just been read.
         let files: RefCell<HashMap<HirFileId, bool>> = Default::default();

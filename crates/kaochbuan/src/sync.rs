@@ -34,6 +34,23 @@ impl Shared<u32> {
     pub fn tick(&self) -> u32 { let n = self.0.load(Relaxed) as u32 + 1; self.0.store(n as usize, Relaxed); n }
 }
 
+/// Table of the machine that the translation lock protects: a `RefCell`, whose debug builds check that this thread holds the
+/// lock.
+pub struct Table<T>(RefCell<T>);
+impl<T: Default> Default for Table<T> { fn default() -> Self { Table(Default::default()) } }
+impl<T> Table<T> {
+    #[track_caller]
+    fn held(&self) -> &RefCell<T> {
+        // Without `CURRENT`, no code has run in this thread: the machine is being built.
+        debug_assert!(unsafe { CURRENT.get().as_ref() }.is_none_or(|t| t.busy.get() != 0), "table used without the translation lock");
+        &self.0
+    }
+    #[track_caller]
+    pub fn borrow(&self) -> std::cell::Ref<'_, T> { self.held().borrow() }
+    #[track_caller]
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> { self.held().borrow_mut() }
+}
+
 /// General stop and list of the threads.
 #[derive(Default)]
 pub struct World { stop: AtomicUsize, threads: Mutex<Vec<Ref>>, gate: Mutex<()>, resumed: Condvar, compiler: Mutex<()> }

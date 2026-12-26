@@ -482,7 +482,8 @@ fn has_cell<'db>(m: &Machine<'db>, t: Ty<'db>, seen: &mut HashSet<Ty<'db>>) -> b
 
 impl<'db> Machine<'db> {
     /// Panic payload that carries this text, as `panic!` would create it in the program.
-    fn text_payload(&self, s: &str, owned: bool) -> Res<[usize; 2]> {
+    fn text_payload(&self, s: &str, owned: bool) -> Res<[usize; 2]> { self.locked(|| self.text_payload_alone(s, owned)) }
+    fn text_payload_alone(&self, s: &str, owned: bool) -> Res<[usize; 2]> {
         let cx = &self.cx;
         Ok(if owned {
             let Some(a) = crate::find::string(cx.db) else { bail!("String not found") };
