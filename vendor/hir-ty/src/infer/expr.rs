@@ -999,6 +999,9 @@ impl<'db> InferenceContext<'db> {
             return;
         };
         let adt_id = adt.def_id();
+        // kaochbuan: like rustc, before the fields. A closure among them takes the types of its parameters from the bounds of
+        // the type: `Guard { f: |a, b| … }` with `struct Guard<F: FnMut(&u8, &mut u8)>`.
+        self.add_required_obligations_for_value_path(expr.into(), adt_id.into(), args);
 
         let variant_fields = variant.fields(self.db);
         let variant_field_tys = self.db.field_types(variant);

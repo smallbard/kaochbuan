@@ -671,6 +671,16 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
             },
             g => (g, gargs),
         };
+        // `Drop::drop` has an empty body in the library. If the type has its own, not to find it means that rust-analyzer did
+        // not understand the arguments of the type.
+        if Some(t) == li.Drop
+            && g == Either::Left(f)
+            && let TyKind::Adt(a, _) = self_ty.kind()
+            && let Some(i) = cx.db.destructor(a.def_id())
+            && i.impl_items(cx.db).items.iter().any(|(n, _)| n.as_str() == "drop")
+        {
+            bail!("`Drop` not found for {self_ty:?}");
+        }
         let gargs = cx.norm(gargs);
         let method = FunctionSignature::of(cx.db, f).name.as_str().to_owned();
         let derived = |k| Ok(To::Inst(Inst::Derive(k, f, self_ty, ga)));

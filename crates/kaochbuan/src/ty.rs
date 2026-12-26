@@ -200,6 +200,8 @@ impl<'db> Cx<'db> {
             }
             TyKind::Tuple(ts) => ts.iter().any(|t| self.needs_drop(t)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop(e),
+            // Even if rust-analyzer did not understand its arguments: skipping it would make the program wrong in silence.
+            TyKind::Adt(a, _) if self.db.destructor(a.def_id()).is_some() => true,
             _ => {
                 let env = TypingEnv { typing_mode: self.mode, krate: self.env.krate, param_env: self.env.param_env };
                 self.db.has_drop_glue(t, env) != DropGlue::None || self.hides_future(t)
