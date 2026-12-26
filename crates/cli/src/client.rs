@@ -56,7 +56,7 @@ fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
     };
     let (mut text, mut pid) = (Vec::new(), None::<i32>);
     loop {
-        let ready = wait(&[conn.as_raw_fd(), signals.as_raw_fd()], None);
+        let ready = wait(&[conn.as_raw_fd(), signals.as_raw_fd()], None)?;
         if !fds.is_empty() && ready.contains(&signals.as_raw_fd()) {
             let mut i: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
             unsafe { libc::read(signals.as_raw_fd(), &raw mut i as *mut _, size_of_val(&i)); }

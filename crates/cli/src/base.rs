@@ -225,7 +225,7 @@ pub fn main() -> anyhow::Result<()> {
         let fds: Vec<_> = control.iter().map(AsRawFd::as_raw_fd).chain(sessions.iter().map(|s| s.end.as_raw_fd())).collect();
         if fds.is_empty() { return Ok(()); }
         let delay = if todo.is_some() { Some(if world.as_ref().is_some_and(|w| w.profile().is_some()) { Duration::ZERO } else { Duration::from_millis(300) }) } else { sessions.is_empty().then(idle) };
-        let ready = wait(&fds, delay);
+        let ready = wait(&fds, delay)?;
         if ready.is_empty() {
             let (Some(tried), Some(w)) = (&mut todo, &world) else { return Ok(()) };
             // Nothing to prepare as long as no program has told what it uses.

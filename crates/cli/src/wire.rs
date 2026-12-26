@@ -1,6 +1,6 @@
 //! Exchanges between clients, service and bases, over Unix sockets: a request is a sequence of fields, along with the
 //! descriptors that the session must take over. The answers are lines of text.
-use std::{io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::net::UnixStream}};
+use std::{io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::net::UnixStream}, time::{Duration, Instant}};
 
 /// More than any real environment; protects from a client that would speak another language.
 const MAX: usize = 64 << 20;
@@ -73,17 +73,39 @@ pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)
 /// One line of answer. The client may be gone.
 pub fn say(s: &UnixStream, line: &str) { let mut s = s; let _ = s.write_all(format!("{}\n", line.replace('\n', "\u{1f}")).as_bytes()); }
 
-/// Waits for one of these descriptors to be readable or closed. Empty: the delay ran out.
-pub fn wait(fds: &[RawFd], delay: Option<std::time::Duration>) -> Vec<RawFd> {
+/// Waits for one of these descriptors to be readable or closed. Empty: the delay ran out, and nothing else.
+pub fn wait(fds: &[RawFd], delay: Option<Duration>) -> io::Result<Vec<RawFd>> {
+    let end = delay.map(|d| Instant::now() + d);
     let mut p: Vec<libc::pollfd> = fds.iter().map(|f| libc::pollfd { fd: *f, events: libc::POLLIN, revents: 0 }).collect();
-    let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, delay.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32)) };
-    if n <= 0 { return vec![]; }
-    p.iter().filter(|p| p.revents != 0).map(|p| p.fd).collect()
+    loop {
+        // Rounded up: a delay of less than a millisecond must not become a busy loop.
+        let left = end.map_or(-1, |e| e.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
+        if unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, left) } >= 0 { return Ok(p.iter().filter(|p| p.revents != 0).map(|p| p.fd).collect()); }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted { return Err(e); }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A signal is not the end of the delay: a base would believe that nobody uses it any more.
+    #[test]
+    fn a_signal_does_not_end_the_wait() {
+        extern "C" fn nothing(_: i32) {}
+        unsafe { let mut a: libc::sigaction = std::mem::zeroed(); a.sa_sigaction = nothing as *const () as usize; assert_eq!(libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut()), 0); }
+        let (a, b) = UnixStream::pair().unwrap();
+        let waiting = unsafe { libc::pthread_self() } as usize;
+        let t = std::thread::spawn(move || {
+            for _ in 0..5 { std::thread::sleep(Duration::from_millis(10)); unsafe { libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR1); } }
+            say(&a, "ready");
+            a
+        });
+        assert_eq!(wait(&[b.as_raw_fd()], Some(Duration::from_secs(30))).unwrap(), [b.as_raw_fd()]);
+        let _a = t.join().unwrap();
+        (&b).read_exact(&mut [0; 6]).unwrap();
+        assert!(wait(&[b.as_raw_fd()], Some(Duration::from_millis(20))).unwrap().is_empty());
+    }
     #[test]
     fn fields_and_descriptors() {
         let (a, b) = UnixStream::pair().unwrap();

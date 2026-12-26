@@ -53,7 +53,7 @@ pub fn main() -> anyhow::Result<()> {
     let mut bases: BTreeMap<PathBuf, Base> = BTreeMap::new();
     loop {
         let fds: Vec<_> = std::iter::once(listener.as_raw_fd()).chain(bases.values().map(|b| b.control.as_raw_fd())).collect();
-        let ready = wait(&fds, bases.is_empty().then(idle));
+        let ready = wait(&fds, bases.is_empty().then(idle))?;
         if ready.is_empty() && bases.is_empty() { break; }
         // A base only speaks to withdraw: stopped, or outdated and kept by its own sessions only.
         let gone: Vec<_> = bases.iter().filter(|(_, b)| ready.contains(&b.control.as_raw_fd())).map(|(k, _)| k.clone()).collect();
