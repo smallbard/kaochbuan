@@ -9,7 +9,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-use base_db::{Crate, relevant_crates};
+use base_db::{Crate, SourceDatabase, relevant_crates};
 use cfg::CfgOptions;
 use hir_def::{
     AdtId, ConstId, DefWithBodyId, ExpressionStoreOwnerId, FunctionId, GenericDefId, HasModule, ItemContainerId,
@@ -327,9 +327,24 @@ fn digest_of(m: &Machine<'_>, c: MacroCallId) -> Option<u64> {
     r.err.is_some().hash(&mut h);
     Some(h.finish())
 }
-/// Its result can depend on something else than its text: a procedural macro, or a file or a variable that is read.
+/// Its result can depend on something else than its text: a procedural macro, its position, or a file or a variable that is
+/// read.
 fn reads(m: &Machine<'_>, c: MacroCallId) -> bool {
     matches!(c.loc(m.cx.db).def.kind, MacroDefKind::ProcMacro(..) | MacroDefKind::BuiltInEager(..))
+        || placed(m.cx.db, c)
+}
+/// Its result depends on its position, which moves with what precedes it.
+fn placed(db: &dyn SourceDatabase, c: MacroCallId) -> bool {
+    use hir_expand::builtin::BuiltinFnLikeExpander as B;
+    let l = c.loc(db);
+    match l.def.kind {
+        MacroDefKind::BuiltIn(_, b) => matches!(b, B::Line | B::Column | B::File | B::ModulePath | B::Stringify),
+        MacroDefKind::BuiltInEager(..) => {
+            let text = l.to_node(db).value.text().to_string();
+            ["line!", "column!", "file!", "module_path!", "stringify!"].iter().any(|n| text.contains(n))
+        }
+        _ => false,
+    }
 }
 
 impl<'db> Deps<'db> {
@@ -712,7 +727,7 @@ impl<'db> Deps<'db> {
                             && !holds(|| {
                                 same = match c.loc(db).def.kind {
                                     MacroDefKind::ProcMacro(..) => !moved.contains(&c.loc(db).def.krate),
-                                    _ => true,
+                                    _ => !placed(db, *c),
                                 }
                             })
                         {

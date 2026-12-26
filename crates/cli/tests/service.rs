@@ -513,7 +513,7 @@ fn later() -> String { let f = std::pin::pin!(hidden::wait()); format!("{:?}", F
 fn shadow() -> &'static str { extra() }
 fn boxed() -> String { format!("{} {}", Of(1u8).go8(), Of(1u16).go16()) }
 #[track_caller] fn here() -> u32 { std::panic::Location::caller().line() }
-fn place() -> u32 { here() }
+fn place() -> String { format!("{} {} {}", here(), line!(), concat!("l", line!())) }
 fn beside() -> String { format!("{} {} {:?}", side::volume(), [0u8; side::SIDE].len(), side::twice(side::Unit(1))) }
 fn outside() -> String { use outer::Named; format!("{} {} {} {}", outer::volume(), outer::Tone.name(), upper::name(), upper::size()) }
 fn joined() -> &'static str { concat!("v", env!("CARGO_PKG_VERSION"), "-", include_str!("../note.txt")) }
@@ -573,7 +573,7 @@ fn parts(r: &Repo) -> (usize, String) {
     r.git(&["add", "."]);
     r.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "parts"]);
     let line = USERS.lines().position(|l| l.contains("fn place()")).unwrap() + 1;
-    let first = FIRST.replace("LINE", &line.to_string());
+    let first = FIRST.replace("LINE", &format!("{line} {line} l{line}"));
     // The first run says what the program uses, the second prepares it.
     for _ in 0..2 {
         let o = r.command(&["run", "--no-check", "--service", "."], &a).output().unwrap();
@@ -594,7 +594,7 @@ fn only_what_depends_on_a_change_is_translated_again() {
     };
     // Each worktree: its changes, and the elements of the result that move.
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)], &'a [(usize, &'a str)]);
-    let moved = (line + 2).to_string();
+    let moved = format!("{0} {0} l{0}", line + 2);
     let cases: &[Case] = &[
         ("nothing", &[], &[]),
         ("body", &[("src/parts.rs", "\"one\"", "\"uno\"")], &[(9, "uno")]),

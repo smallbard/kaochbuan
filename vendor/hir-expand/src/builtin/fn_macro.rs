@@ -102,7 +102,7 @@ pub fn find_builtin_macro(
 
 register_builtin! {
     BuiltinFnLikeExpander:
-    (column, Column) => line_expand,
+    (column, Column) => column_expand,
     (file, File) => file_expand,
     (line, Line) => line_expand,
     (module_path, ModulePath) => module_path_expand,
@@ -141,31 +141,125 @@ fn mk_forced_kw(span: Span, sym: Symbol) -> tt::Leaf {
     crate::tt::Leaf::Ident(tt::Ident { sym, span, kind: tt::IdentKind::ForcedKeyword })
 }
 
-fn module_path_expand(
-    _db: &dyn SourceDatabase,
-    _id: MacroCallId,
-    _tt: &tt::TopSubtree,
-    span: Span,
-) -> ExpandResult<tt::TopSubtree> {
-    // Just return a dummy result.
-    ExpandResult::ok(quote! {span =>
-         "module::path"
-    })
+/// kaochbuan: path of the module that contains a call. Only `hir-def` knows the modules, and it depends on this crate.
+pub static MODULE_PATH: std::sync::OnceLock<fn(&dyn SourceDatabase, MacroCallId) -> Option<String>> =
+    std::sync::OnceLock::new();
+
+/// kaochbuan: file and offset that rustc gives to `line!` and the others: where the outermost macro is called. A call among
+/// the arguments of another macro is not inside it.
+pub fn call_place(db: &dyn SourceDatabase, id: MacroCallId) -> (EditionedFileId, usize) {
+    let mut loc = id.loc(db);
+    while let Some(outer) = loc.ctxt.outer_expn(db) {
+        loc = MacroCallId::from(outer).loc(db);
+    }
+    let call = loc.to_node(db);
+    let path = call.value.children().find(|n| n.kind() == syntax::SyntaxKind::PATH);
+    let range = path.as_ref().unwrap_or(&call.value).text_range();
+    let at = crate::InFile::new(call.file_id, range).original_node_file_range_rooted(db);
+    (at.file_id, at.range.start().into())
 }
 
-fn line_expand(
-    _db: &dyn SourceDatabase,
-    _id: MacroCallId,
+/// kaochbuan: the tokens with the spaces of their source, without the parentheses that rust-analyzer adds around the
+/// expressions given to a macro. `tt::pretty` writes `(f (x))` for `f(x)`.
+fn source_text(db: &dyn SourceDatabase, tt: tt::TokenTreesView<'_>) -> String {
+    struct Text<'a> {
+        db: &'a dyn SourceDatabase,
+        out: String,
+        /// Where the last token ends, and whether it opens a group.
+        last: Option<(EditionedFileId, usize, bool)>,
+        /// The last token is the quote of a lifetime.
+        quote: bool,
+    }
+    impl Text<'_> {
+        fn token(&mut self, text: &str, span: Span, opens: bool, closes: bool) {
+            let at = crate::resolve_span(self.db, span);
+            let (start, end) = (usize::from(at.range.start()), usize::from(at.range.end()));
+            let near = match self.last {
+                None => true,
+                Some((file, before, opened)) if file == at.file_id && before <= start => {
+                    let gap = self.db.file_text(file.file_id(self.db)).text(self.db).get(before..start);
+                    gap.is_some_and(|g| g.is_empty() || (opened || closes) && g.contains('\n'))
+                }
+                Some(_) => false,
+            };
+            // The quote of a lifetime is a token, with the position of the whole.
+            if !near && !matches!(text, "," | ";") && !self.quote {
+                self.out.push(' ');
+            }
+            self.out.push_str(text);
+            self.quote = text == "'";
+            self.last = Some((at.file_id, end, opens));
+        }
+        fn is_written(&self, span: Span, delimiter: &str) -> bool {
+            let at = crate::resolve_span(self.db, span);
+            let text = self.db.file_text(at.file_id.file_id(self.db)).text(self.db);
+            text.get(at.range.start().into()..).is_some_and(|t| t.starts_with(delimiter))
+        }
+        fn all(&mut self, tokens: TtIter<'_>) {
+            for t in tokens {
+                match t {
+                    TtElement::Leaf(l) => self.token(&l.to_string(), *l.span(), false, false),
+                    TtElement::Subtree(s, inside) => {
+                        let d = s.delimiter;
+                        let (open, close) = d.kind.display_open_close();
+                        let written = !open.is_empty() && self.is_written(d.open, open);
+                        if written {
+                            self.token(open, d.open, true, false);
+                        }
+                        self.all(inside);
+                        if written {
+                            self.token(close, d.close, false, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut t = Text { db, out: String::new(), last: None, quote: false };
+    t.all(tt.iter());
+    t.out
+}
+
+fn module_path_expand(
+    db: &dyn SourceDatabase,
+    id: MacroCallId,
     _tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    // dummy implementation for type-checking purposes
-    // Note that `line!` and `column!` will never be implemented properly, as they are by definition
-    // not incremental
+    // kaochbuan: the real path instead of a dummy one.
+    let path = MODULE_PATH.get().and_then(|f| f(db, id)).unwrap_or_else(|| "module::path".to_owned());
+    ExpandResult::ok(quote! {span => #path })
+}
+
+fn number(n: usize, span: Span) -> ExpandResult<tt::TopSubtree> {
     ExpandResult::ok(tt::TopSubtree::invisible_from_leaves(
         span,
-        [tt::Leaf::Literal(tt::Literal::new("0", span, tt::LitKind::Integer, "u32"))],
+        [tt::Leaf::Literal(tt::Literal::new(&n.to_string(), span, tt::LitKind::Integer, "u32"))],
     ))
+}
+
+// kaochbuan: rust-analyzer always gives 0, so that an edit above does not have the function analyzed again. Here, the
+// program must be right, and the function is only analyzed again if the number does change.
+fn line_expand(
+    db: &dyn SourceDatabase,
+    id: MacroCallId,
+    _tt: &tt::TopSubtree,
+    span: Span,
+) -> ExpandResult<tt::TopSubtree> {
+    let (file, at) = call_place(db, id);
+    let text = db.file_text(file.file_id(db)).text(db);
+    number(text[..at].bytes().filter(|b| *b == b'\n').count() + 1, span)
+}
+
+fn column_expand(
+    db: &dyn SourceDatabase,
+    id: MacroCallId,
+    _tt: &tt::TopSubtree,
+    span: Span,
+) -> ExpandResult<tt::TopSubtree> {
+    let (file, at) = call_place(db, id);
+    let text = db.file_text(file.file_id(db)).text(db);
+    number(text[..at].rsplit('\n').next().unwrap_or_default().chars().count() + 1, span)
 }
 
 fn log_syntax_expand(
@@ -187,12 +281,13 @@ fn trace_macros_expand(
 }
 
 fn stringify_expand(
-    _db: &dyn SourceDatabase,
+    db: &dyn SourceDatabase,
     _id: MacroCallId,
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let pretty = ::tt::pretty(tt.token_trees());
+    let pretty = source_text(db, tt.token_trees());
+    let pretty = &*pretty;
 
     let expanded = quote! {span =>
         #pretty
@@ -222,7 +317,12 @@ fn assert_expand(
 
     let dollar_crate = dollar_crate(span);
     let panic_args = rest.iter();
-    let mac = if use_panic_2021(db, span) {
+    let mac = if rest.iter().next().is_none() {
+        // kaochbuan: rust-analyzer gave the message of `panic!()`.
+        let message = format!("assertion failed: {}", source_text(db, cond.value));
+        let message = &*message;
+        quote! {call_site_span => #dollar_crate::panicking::panic(#message) }
+    } else if use_panic_2021(db, span) {
         quote! {call_site_span => #dollar_crate::panic::panic_2021!(# #panic_args) }
     } else {
         quote! {call_site_span => #dollar_crate::panic!(# #panic_args) }
@@ -241,20 +341,22 @@ fn assert_expand(
 }
 
 fn file_expand(
-    _db: &dyn SourceDatabase,
-    _id: MacroCallId,
+    db: &dyn SourceDatabase,
+    id: MacroCallId,
     _tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    // FIXME: RA purposefully lacks knowledge of absolute file names
-    // so just return "".
-    let file_name = "file";
-
-    let expanded = quote! {span =>
-        #file_name
-    };
-
-    ExpandResult::ok(expanded)
+    // kaochbuan: like cargo, relative to the workspace for its members, absolute for the dependencies.
+    let file = call_place(db, id).0.file_id(db);
+    let root = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db);
+    let path = root.path_for_file(&file).map(|p| p.to_string()).unwrap_or_default();
+    let krate = id.loc(db).krate.data(db);
+    let member = krate.origin.is_local().then(|| krate.proc_macro_cwd.to_string());
+    let near = member.and_then(|d| Some(std::path::Path::new(&path).strip_prefix(d).ok()?.to_owned()));
+    let path = near.unwrap_or_else(|| crate::real(path.as_ref()));
+    let path = path.to_string_lossy();
+    let path = &*path;
+    ExpandResult::ok(quote! {span => #path })
 }
 
 fn format_args_expand(

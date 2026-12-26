@@ -440,3 +440,16 @@ fn main() { loop { println!("{}", game::turn()); std::thread::sleep(std::time::D
     p.save(&game.replace("v1", "v4"));
     p.expect("v4 8");
 }
+
+/// `line!` and the others follow the code, even where only its position changes.
+#[test]
+fn positions_follow_the_code() {
+    let main = "mod game;\nfn main() { loop { println!(\"{}\", game::turn()); std::thread::sleep(std::time::Duration::from_millis(20)); } }\n";
+    let game = "pub fn turn() -> String { format!(\"{} {} {} {LINE}.\", line!(), concat!(file!(), \":\", line!()), module_path!()) }\nconst LINE: u32 = line!();\n";
+    let l = Live::start("positions", main, game);
+    l.expect("1 src/game.rs:1 sample::game 2.");
+    l.save(&format!("\n// Above\n{game}"));
+    l.expect("3 src/game.rs:3 sample::game 4.");
+    l.save(&game.replace("const", "\nconst"));
+    l.expect("1 src/game.rs:1 sample::game 3.");
+}

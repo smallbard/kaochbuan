@@ -608,6 +608,36 @@ cases! {
             fn of<T>(_: T) -> &'static str { type_name::<T>() }
             for n in [type_name::<u8>(), type_name::<Option<String>>(), type_name::<&mut [(char, [i32; 3])]>(), type_name::<std::collections::HashMap<&str, ()>>(), type_name::<*const (f32,)>(), type_name::<crate::T>(), type_name::<Box<dyn std::fmt::Debug + Send>>(), type_name::<dyn Fn(u8) -> bool>(), type_name::<dyn Iterator<Item = u8>>(), type_name::<fn(u8, char) -> u64>(), type_name::<unsafe fn()>(), type_name_of_val("x"), of(std::mem::size_of::<u8>), of(crate::speed::arith)] { t.p(fnv(n.as_bytes())); }
         }
+        // Only the bounds of the type give the types of the parameters.
+        closure_in_a_field => |t| {
+            struct Guard<T, D, F> where F: FnMut(&D, &mut T) { value: T, data: D, f: F }
+            impl<T, D, F> Drop for Guard<T, D, F> where F: FnMut(&D, &mut T) { fn drop(&mut self) { (self.f)(&self.data, &mut self.value) } }
+            let mut n = 1u32;
+            { let mut g = Guard { value: &mut n, data: 1usize, f: move |&d, n| { **n = d as u32; } }; for _ in 0..3 { g.data += 1; } }
+            t.p(n as u64);
+        }
+        positions => |t| {
+            macro_rules! here { () => { (line!(), column!(), file!(), module_path!()) }; ($e:expr) => { ($e, line!()) } }
+            macro_rules! name { () => {{ fn f() {} std::any::type_name_of_val(&f) }} }
+            struct Foo<T>(T); impl<T> Foo<T> { fn m(&self) -> &'static str { name!() } }
+            impl Tr for u8 { fn go(&self) -> &'static str { name!() } } trait Tr { fn go(&self) -> &'static str; fn all(&self) -> &'static str { name!() } }
+            const AT: &str = concat!(file!(), ":", line!(), " ", module_path!());
+            let nested = format!("{:?} {:?} {}", here!(), here!(
+                line!()
+            ), format!("{}", column!()));
+            for s in [nested.as_str(), AT, name!(), (|| name!())(), Foo(1u8).m(), 1u8.go(), 1u8.all()] { t.p(fnv(s.as_bytes())); }
+        }
+        source_texts => |t| {
+            macro_rules! show { ($($e:expr),*) => { [$(stringify!($e)),*] } }
+            for s in show!(f(1, 2), (1 + 2) * 3, a.b::<u8>()[0], |x| x + 1, vec![1, 2], &mut *y, "a\"b", -1, x as u8, 'a' as u8 + b'"', call(
+                one,
+                two
+            )) { t.p(fnv(s.as_bytes())); }
+            t.p(fnv(stringify!(struct A<'a> { x: &'a str } a+b ; c , #[x] 'l: loop {} 'q' x).as_bytes()));
+            let n = std::hint::black_box(1);
+            let e = std::panic::catch_unwind(|| assert!(n + 1 == 3)).unwrap_err();
+            t.p(fnv(e.downcast_ref::<&str>().unwrap().as_bytes()));
+        }
         fn_pointers => |t| {
             fn a() {} fn b(_: u8) -> u8 { 1 } unsafe fn c(_: *const ()) {}
             let (x, y): (fn(), fn(u8) -> u8) = (a, b); let z: unsafe fn(*const ()) = c;

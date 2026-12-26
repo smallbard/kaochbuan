@@ -248,6 +248,7 @@ impl Default for Front {
     fn default() -> Self {
         let mut db = RootDatabase::new(None);
         db.enable_proc_attr_macros();
+        hir_expand::builtin::MODULE_PATH.get_or_init(|| crate::type_name::module_path);
         Front {
             db,
             vfs: Default::default(),

@@ -672,10 +672,18 @@ impl<'db> Machine<'db> {
         let InferBodyId::DefWithBodyId(id) = owner else { return None };
         let (_, map) = hir_def::expr_store::Body::with_source_map(db, id);
         let src = map.expr_syntax(e).ok()?;
-        let at = src.map(|p| p.text_range()).original_node_file_range_rooted(db);
-        let file = at.file_id.file_id(db);
+        let range = src.map(|p| p.text_range());
+        let (file, start) = match range.original_node_file_range_rooted_opt(db) {
+            Some(at) => (at.file_id, at.range.start().into()),
+            None => {
+                let call = range.file_id.macro_file()?;
+                let inner = call.expansion_span_map(db).span_at(range.value.start()).ctx.outer_expn(db);
+                hir_expand::builtin::call_place(db, inner.map_or(call, Into::into))
+            }
+        };
+        let file = file.file_id(db);
         let text = db.file_text(file).text(db);
-        let before = &text[..usize::from(at.range.start())];
+        let before = &text[..start];
         let path = db
             .source_root(db.file_source_root(file).source_root_id(db))
             .source_root(db)

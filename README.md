@@ -142,7 +142,7 @@ The variables used to debug kaochbuan itself are in [`bench/README.md`](bench/RE
 of `cargo test`. It names what it leaves to cargo, such as documentation tests.
 
 With `--watch`, it stays there and runs them again after each modification, unless they do not use what changed. This is where
-time is saved, on large packages: a single run is slower than `cargo test`. Snapshot tests made with `insta` do not work yet.
+time is saved, on large packages: a single run is slower than `cargo test`.
 The command is on trial: see [ADR 0004](docs/adr/0004-running-tests.md) for the measurements and the limits.
 
 ### Errors of rustc
@@ -242,6 +242,8 @@ The decisions, with the alternatives that were rejected and the measurements, ar
 - Processors are seen as limited to SSE2.
 - All atomic operations use the strictest ordering: one that is too weak in your code may go unnoticed.
 - The size of a future differs from the one that rustc gives.
+- An `impl` written in a function for a type or a trait of another crate, such as `impl PartialEq<Local> for u8`, is not seen:
+  using it is an error.
 - The shared cache only grows: `kaochbuan clean` empties it.
 
 The ADRs give the complete lists.

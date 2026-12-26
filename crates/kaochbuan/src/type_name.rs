@@ -1,5 +1,10 @@
-//! `std::any::type_name`, in the form that rustc gives it.
-use hir_def::{AdtId, CallableDefId, GenericDefId, HasModule, ModuleId, TraitId, signatures::*};
+//! `std::any::type_name` and `module_path!`, in the form that rustc gives them.
+use base_db::{Crate, SourceDatabase};
+use hir_def::{
+    AdtId, CallableDefId, FunctionId, GenericDefId, HasModule, ImplId, ItemContainerId, ItemLoc, Lookup, ModuleId,
+    TraitId, signatures::*,
+};
+use hir_expand::{HirFileId, InFile, MacroCallId};
 use hir_ty::{
     InferBodyId,
     next_solver::{GenericArgs, Ty, TyKind},
@@ -9,9 +14,14 @@ use rustc_type_ir::{
     inherent::{IntoKind, Term as _},
 };
 
+use syntax::{
+    SyntaxKind, SyntaxNode,
+    ast::{self, AstNode, HasName},
+};
+
 use crate::ty::Cx;
 
-/// The library promises nothing of this text. Here, an item declared in a function does not name this function.
+/// The library promises nothing of this text, but `insta` names its snapshots after it.
 pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
     let db = cx.db;
     let list = |v: &mut dyn Iterator<Item = Ty<'db>>| v.map(|t| type_name(cx, t)).collect::<Vec<_>>().join(", ");
@@ -42,10 +52,7 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
             format!("{unsafety}fn({}){end}", list(&mut s.inputs().iter().copied()))
         }
         TyKind::FnDef(d, args) => match d.0 {
-            CallableDefId::FunctionId(f) => {
-                let name = FunctionSignature::of(db, f).name.as_str().to_owned();
-                format!("{}::{name}{}", path(cx, f.module(db)), generics(cx, args, None))
-            }
+            CallableDefId::FunctionId(f) => function(cx, f, args),
             _ => format!("{t:?}"),
         },
         TyKind::Closure(c, _) => inside(cx, c.0.loc(db).owner),
@@ -87,6 +94,7 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
             }
             format!("dyn {}", all.join(" + "))
         }
+        TyKind::Param(_) => "_".into(),
         _ => format!("{t:?}"),
     }
 }
@@ -96,9 +104,7 @@ fn named(cx: &Cx<'_>, t: TraitId) -> String {
 fn inside(cx: &Cx<'_>, o: InferBodyId<'_>) -> String {
     use hir_def::DefWithBodyId as D;
     let body = match o {
-        InferBodyId::DefWithBodyId(D::FunctionId(f)) => {
-            format!("{}::{}", path(cx, f.module(cx.db)), FunctionSignature::of(cx.db, f).name.as_str())
-        }
+        InferBodyId::DefWithBodyId(D::FunctionId(f)) => function(cx, f, GenericArgs::empty()),
         _ => "{{constant}}".into(),
     };
     body + "::{{closure}}"
@@ -130,15 +136,125 @@ fn generics<'db>(cx: &Cx<'db>, args: GenericArgs<'db>, of: Option<GenericDefId>)
         .collect();
     if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) }
 }
-fn path(cx: &Cx<'_>, m: ModuleId) -> String {
-    let mut names: Vec<String> = vec![];
-    let mut at = Some(m);
-    while let Some(m) = at {
-        names.extend(m.name(cx.db).map(|n| n.as_str().to_owned()));
-        at = m.containing_module(cx.db);
+/// `args`: empty if they are not known, then rustc writes `_`.
+fn function<'db>(cx: &Cx<'db>, f: FunctionId, args: GenericArgs<'db>) -> String {
+    let db = cx.db;
+    let (around, of) = match f.lookup(db).container {
+        ItemContainerId::ImplId(i) => (implementation(cx, i, args), Some(i.into())),
+        ItemContainerId::TraitId(t) => match args.iter().next().and_then(|a| a.ty()) {
+            Some(own) => (format!("<{} as {}>", type_name(cx, own), named(cx, t)), Some(t.into())),
+            None => (named(cx, t), Some(t.into())),
+        },
+        _ => (path(cx, f.module(db)), None),
+    };
+    let outer = of.map_or(0, |d: GenericDefId| {
+        <GenericArgs<'db> as rustc_type_ir::inherent::GenericArgs<_>>::identity_for_item(cx.it(), d.into()).len()
+    });
+    let own = GenericArgs::new_from_slice(args.as_slice().get(outer..).unwrap_or_default());
+    format!("{around}::{}{}", FunctionSignature::of(db, f).name.as_str(), generics(cx, own, None))
+}
+fn implementation<'db>(cx: &Cx<'db>, i: ImplId, args: GenericArgs<'db>) -> String {
+    let own = cx.db.impl_self_ty(i);
+    let own = if args.is_empty() { own.instantiate_identity() } else { own.instantiate(cx.it(), args) };
+    let t = type_name(cx, own.skip_norm_wip());
+    match cx.db.impl_trait(i) {
+        Some(r) => format!("<{t} as {}>", named(cx, r.skip_binder().def_id.0)),
+        None => t,
     }
-    let k = m.krate(cx.db).extra_data(cx.db).display_name.as_ref().map(|n| n.crate_name().to_string());
-    names.push(k.unwrap_or_default());
+}
+fn path(cx: &Cx<'_>, m: ModuleId) -> String {
+    let db = cx.db;
+    if let (Some(b), true) = (m.block(db), m.is_block_module(db)) {
+        let outer = unsafe { b.module(db).to_static() };
+        return around(cx, b.ast_id(db).to_node(db).syntax().clone(), b.ast_id(db).file_id, outer);
+    }
+    match m.containing_module(db) {
+        Some(up) => format!(
+            "{}::{}",
+            path(cx, unsafe { up.to_static() }),
+            m.name(db).map_or(String::new(), |n| n.display(db, m.krate(db).data(db).edition).to_string())
+        ),
+        None => crate_name(db, m.krate(db)),
+    }
+}
+/// Path of what a block declares: it names the functions, the constants and the closures that contain the block, up to the
+/// module `m`, which can itself be another block.
+fn around(cx: &Cx<'_>, block: SyntaxNode, file: HirFileId, m: ModuleId) -> String {
+    let db = cx.db;
+    let outer = m
+        .block(db)
+        .filter(|_| m.is_block_module(db))
+        .map(|b| (b.ast_id(db).file_id, b.ast_id(db).to_ptr(db).text_range()));
+    let closure = || "{{closure}}".to_owned();
+    let mut names = vec![];
+    let mut at = Some(InFile::new(file, block));
+    let base = loop {
+        let Some(InFile { file_id: file, value: n }) = at else { break path(cx, m) };
+        if Some((file, n.text_range())) != outer {
+            if let Some(f) = ast::Fn::cast(n.clone()) {
+                if f.async_token().is_some() {
+                    names.push(closure());
+                }
+                let owner = n.parent().and_then(|p| p.parent());
+                names.extend(f.name().map(|n| n.text().to_string()));
+                if let Some(i) = owner.clone().and_then(ast::Impl::cast) {
+                    let id = InFile::new(file, file.ast_id_map(db).ast_id(&i));
+                    break implementation(cx, ImplId::new(db, ItemLoc { container: m, id }), GenericArgs::empty());
+                }
+                if let Some(t) = owner.and_then(ast::Trait::cast) {
+                    let id = InFile::new(file, file.ast_id_map(db).ast_id(&t));
+                    break named(cx, TraitId::new(db, ItemLoc { container: m, id }));
+                }
+            } else if ast::ClosureExpr::can_cast(n.kind())
+                || ast::BlockExpr::cast(n.clone()).is_some_and(|b| b.async_token().is_some())
+            {
+                names.push(closure());
+            } else if let Some(name) =
+                ast::Const::cast(n.clone()).map(|c| c.name()).or_else(|| ast::Static::cast(n.clone()).map(|s| s.name()))
+            {
+                names.push(name.map_or("_".into(), |n| n.text().to_string()));
+            } else if ast::Module::can_cast(n.kind()) {
+                break path(cx, m);
+            }
+        } else {
+            break path(cx, m);
+        }
+        at = n.parent().map(|p| InFile::new(file, p)).or_else(|| file.call_node(db));
+    };
+    names.push(base);
     names.reverse();
     names.join("::")
+}
+fn crate_name(db: &dyn SourceDatabase, k: Crate) -> String {
+    k.extra_data(db).display_name.as_ref().map_or_default(|n| n.crate_name().to_string())
+}
+
+/// `None` where rust-analyzer could still be looking for the modules: outside any body.
+pub fn module_path(db: &dyn SourceDatabase, call: MacroCallId) -> Option<String> {
+    let loc = call.loc(db);
+    let (mut names, mut in_body) = (vec![], false);
+    let mut at = loc.to_node(db);
+    let file = loop {
+        in_body |= matches!(at.value.kind(), SyntaxKind::BLOCK_EXPR | SyntaxKind::CONST | SyntaxKind::STATIC);
+        if let Some(m) = ast::Module::cast(at.value.clone()) {
+            names.push(m.name()?.text().to_string());
+        }
+        let file = at.file_id;
+        at = match (at.value.parent(), file) {
+            (Some(p), _) => InFile::new(file, p),
+            (None, HirFileId::MacroFile(_)) => file.call_node(db)?,
+            (None, HirFileId::FileId(f)) => break f,
+        };
+    };
+    if !in_body {
+        return None;
+    }
+    let mut m = hir_def::nameres::crate_def_map(db, loc.krate).modules_for_file(db, file.file_id(db)).next();
+    while let Some(x) = m {
+        names.extend(x.name(db).map(|n| n.display(db, loc.krate.data(db).edition).to_string()));
+        m = x.containing_module(db).map(|m| unsafe { m.to_static() });
+    }
+    names.push(crate_name(db, loc.krate));
+    names.reverse();
+    Some(names.join("::"))
 }

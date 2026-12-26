@@ -34,8 +34,8 @@ measurements, except where a single one is given as such.
 
 | | `cargo test` | `--watch` |
 |---|---|---|
-| ruff_linter, one test | 4.0 s | 0.63 s |
-| ruff_linter, the 93 tests of `pyflakes` | 4.0 s | 2.9 s, but half of them fail: see the limits |
+| ruff_linter, one test | 3.9 s | 0.65 s |
+| ruff_linter, the 93 tests of `pyflakes` | 3.9 s | 2.9 s, after 4 changes that take 7.9 to 2.9 s |
 | indexmap, 140 tests (single measurement) | 0.5 s with the integration tests | 0.50 s |
 | ignore, 141 tests (single measurement) | 0.4 s with the integration tests | 1.2 s |
 
@@ -48,8 +48,9 @@ to find that the test does not use the change. The start takes 15 s, and the pro
 
 ## Known limits
 
-- Tests with `insta`, or that rely on `line!()`, `file!()` or `module_path!()`: rust-analyzer gives these macros a dummy
-  value. `insta` then looks for its snapshots in the wrong place, fails, and writes new files next to the sources.
+- `line!()`, `file!()`, `module_path!()`, `stringify!()` and `type_name` give the same text as rustc, on which `insta` and
+  `expect-test` rely, but not in a pattern, nor `module_path!()` outside a body. A log line that contains `line!()` makes its
+  function change when the code above it grows.
 - Code registered before `main` (`inventory`, `ctor`) is not run: most tests of rust-analyzer fail for this reason.
 - A C library with a lot of thread-local memory, such as jemalloc, can be refused by the libc. ruff_linter was measured with
   `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
