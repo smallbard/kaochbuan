@@ -674,7 +674,7 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
     note_profile();
     match r {
         Ok(Ok(code)) => {
-            if code != 0 && kaochbuan::trapped() {
+            if code != 0 && !kaochbuan::traps().is_empty() {
                 crate::check::explain(&o);
             }
             Ok(code)

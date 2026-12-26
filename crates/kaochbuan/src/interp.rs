@@ -1237,7 +1237,11 @@ impl<'db> Machine<'db> {
         if !self.live {
             return None;
         }
-        TRAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut traps = TRAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if !traps.iter().any(|t| t == m) {
+            traps.push(m.to_owned());
+        }
+        drop(traps);
         self.locked(|| {
             let f = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"])?;
             let text = format!("code that cannot run: {m}");
@@ -1253,10 +1257,10 @@ impl<'db> Machine<'db> {
     }
 }
 
-static TRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Did a reloadable program panic because of code that cannot run?
-pub fn trapped() -> bool {
-    TRAPPED.load(std::sync::atomic::Ordering::Relaxed)
+static TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+/// Code that could not run, and made a reloadable program panic.
+pub fn traps() -> Vec<String> {
+    TRAPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Instruction without jump or call.

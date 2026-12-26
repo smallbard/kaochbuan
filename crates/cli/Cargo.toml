@@ -17,9 +17,11 @@ anyhow = { workspace = true }
 base-db = { workspace = true }
 hir = { workspace = true }
 hir-def = { workspace = true }
+hir-expand = { workspace = true }
 ide-db = { workspace = true }
 kaochbuan = { path = "../kaochbuan" }
 libc = "0.2"
 notify = "8"
 serde_json = "1"
+syntax = { workspace = true }
 vfs = { workspace = true }

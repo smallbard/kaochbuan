@@ -6,6 +6,7 @@ mod clean;
 mod client;
 mod memory;
 mod service;
+mod test;
 mod watch;
 mod wire;
 
@@ -40,28 +41,37 @@ pub struct Options {
     eco: bool,
     service: bool,
     natives: Vec<String>,
+    /// Also checks the code of the tests.
+    tests: bool,
+}
+impl Options {
+    fn new(watch: bool) -> Options {
+        Options {
+            project: ".".into(),
+            bin: None,
+            args: vec![],
+            quiet: false,
+            watch,
+            check: true,
+            full_errors: false,
+            eco: false,
+            service: false,
+            natives: vec![],
+            tests: false,
+        }
+    }
 }
 
 fn options(a: &[String]) -> anyhow::Result<Options> {
-    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan list|stop|clean";
+    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan test [<filter>] [-- <options of libtest>]\n       kaochbuan list|stop|clean";
     let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() {
         Some("run") => false,
         Some("watch") => true,
         _ => bail!(usage),
     };
-    let mut o = Options {
-        project: ".".into(),
-        bin: None,
-        args: vec![],
-        quiet: false,
-        watch,
-        check: true,
-        full_errors: false,
-        eco: false,
-        service: std::env::var_os("KAO_SERVICE").is_some_and(|v| v == "1"),
-        natives: vec![],
-    };
+    let mut o = Options::new(watch);
+    o.service = std::env::var_os("KAO_SERVICE").is_some_and(|v| v == "1");
     while let Some(x) = a.next() {
         match x.as_str() {
             "--" => {
@@ -138,6 +148,11 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("service") => return service::main(),
         Some("list" | "stop") => std::process::exit(client::ask(&args[0])?),
+        Some("test") => {
+            let code =
+                kaochbuan::deep_thread("main").spawn(move || test::main(&args[1..]))?.join().expect("main thread")?;
+            std::process::exit(code)
+        }
         Some("clean") => return clean::main(),
         Some("checker") => return check::main(&args[1..]),
         // Started by the service.

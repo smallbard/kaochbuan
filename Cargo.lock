@@ -832,11 +832,13 @@ dependencies = [
  "base-db",
  "hir",
  "hir-def",
+ "hir-expand",
  "ide-db",
  "kaochbuan",
  "libc",
  "notify",
  "serde_json",
+ "syntax",
  "vfs",
 ]
 

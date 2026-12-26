@@ -109,6 +109,7 @@ functions that it awaits directly.
 
     kaochbuan run   [options] [<project>] [-- <arguments>]
     kaochbuan watch [options] [<project>] [-- <arguments>]
+    kaochbuan test  [<filter>] [-- <options of libtest>]
     kaochbuan list | stop | clean
 
 `<project>` is the current directory by default. `list` shows what the service keeps in memory, and `stop` stops it.
@@ -134,6 +135,12 @@ project then builds its macros and build scripts again.
 | `KAO_BRIDGE_LOG=1` | Says which functions `--native` runs as optimized code, and why the others stay interpreted |
 
 The variables used to debug kaochbuan itself are in [`bench/README.md`](bench/README.md).
+
+### Tests
+
+`kaochbuan test` runs the unit and integration tests of the package in the current directory, with the options and the output
+of `cargo test`. It names what it leaves to cargo, such as documentation tests. It is on trial, and slower than `cargo test`
+for now: see [ADR 0004](docs/adr/0004-running-tests.md).
 
 ### Errors of rustc
 
@@ -222,11 +229,11 @@ The decisions, with the alternatives that were rejected and the measurements, ar
 - [ADR 0001](docs/adr/0001-dedicated-il-from-rust-analyzer.md): a dedicated IL, produced from rust-analyzer
 - [ADR 0002](docs/adr/0002-central-service-and-fork-sessions.md): a central service and sessions created by `fork`
 - [ADR 0003](docs/adr/0003-async-as-a-state-machine-in-the-il.md): `async` becomes a state machine in the IL
+- [ADR 0004](docs/adr/0004-running-tests.md): `kaochbuan test` hands the tests to `libtest`
 
 ## Limits
 
 - Linux x86-64 only.
-- `kaochbuan` runs binaries: there is no equivalent of `cargo test`.
 - `asm!` is accepted only without instructions, and unstable generators are rejected.
 - `#[global_allocator]` and the link options of build scripts (`rustc-link-arg`) are ignored.
 - Processors are seen as limited to SSE2.

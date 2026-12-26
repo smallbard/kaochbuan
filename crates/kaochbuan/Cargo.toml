@@ -17,6 +17,7 @@ hir-def = { workspace = true }
 hir-expand = { workspace = true }
 hir-ty = { workspace = true }
 ide-db = { workspace = true }
+intern = { workspace = true }
 la-arena = "0.3"
 cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = "0.137"
@@ -37,6 +38,3 @@ span = { workspace = true }
 syntax = { workspace = true }
 triomphe = "0.1"
 vfs = { workspace = true }
-
-[dev-dependencies]
-intern = { workspace = true }

@@ -50,6 +50,9 @@ mod macro_expansion_tests;
 #[cfg(test)]
 mod test_db;
 
+/// kaochbuan: name of the module that `kaochbuan test` adds to a crate.
+pub const TEST_HARNESS: &str = "__kaochbuan_tests";
+
 use std::{
     fmt,
     hash::{Hash, Hasher},

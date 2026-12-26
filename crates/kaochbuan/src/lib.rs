@@ -12,6 +12,7 @@ mod elaborate;
 mod fast;
 mod ffi;
 mod find;
+pub mod harness;
 pub mod il;
 mod interp;
 mod intrinsics;
@@ -38,7 +39,7 @@ mod source;
 mod sync;
 mod ty;
 
-pub use interp::{Fault, Machine, trapped};
+pub use interp::{Fault, Machine, traps};
 pub use jit::settle;
 pub use libs::included;
 

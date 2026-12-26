@@ -15,6 +15,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -29,6 +30,9 @@ const PAUSE: Duration = Duration::from_millis(500);
 /// Requests: check now, or after a pause because a source changed.
 const NOW: u8 = b'n';
 const CHANGED: u8 = b'c';
+/// Verdicts.
+const ACCEPTED: u8 = 1;
+const REJECTED: u8 = 2;
 
 /// The process that opened it, and the socket to the checker.
 static LINK: OnceLock<(u32, UnixStream)> = OnceLock::new();
@@ -56,7 +60,7 @@ fn open(o: &Options) -> std::io::Result<UnixStream> {
     let (link, theirs) = UnixStream::pair()?;
     let mut c = Command::new("/proc/self/exe");
     c.arg0("kaochbuan").arg("checker").arg(&o.project);
-    for (on, option) in [(!o.watch, "once"), (o.quiet, "quiet"), (o.full_errors, "full")] {
+    for (on, option) in [(!o.watch, "once"), (o.quiet, "quiet"), (o.full_errors, "full"), (o.tests, "tests")] {
         if on {
             c.arg(option);
         }
@@ -85,11 +89,22 @@ pub fn explain(o: &Options) {
             eprintln!("[kaochbuan] this code cannot run; waiting for cargo check");
         }
         let _ = (&*link).read_exact(&mut [0]);
+        KNOWN.store(true, Relaxed);
     }
 }
+/// Waits for the verdict of a single check: does rustc accept the code? `None` with `--no-check`.
+pub fn verdict() -> Option<bool> {
+    let (_, link) = LINK.get()?;
+    let mut b = [0];
+    (&*link).read_exact(&mut b).ok()?;
+    KNOWN.store(true, Relaxed);
+    Some(b[0] == ACCEPTED)
+}
+/// The verdict was read: nothing is missing at the end of the program.
+static KNOWN: AtomicBool = AtomicBool::new(false);
 /// Without this, the end of the program could be taken for a favorable verdict.
 extern "C" fn unfinished() {
-    let Some((pid, link)) = LINK.get() else { return };
+    let Some((pid, link)) = LINK.get().filter(|_| !KNOWN.load(Relaxed)) else { return };
     let mut b = 0u8;
     let n = unsafe { libc::recv(link.as_raw_fd(), (&raw mut b).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
     // Not in a child made by `fork`.
@@ -143,10 +158,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             }
             Some(Event::Done(n, out, err)) if n == number => {
                 let Some(mut c) = running.take() else { continue };
-                let text = report(c.wait()?.success(), &out, &err, has("quiet"));
+                let ok = c.wait()?.success();
+                let text = report(ok, &out, &err, has("quiet"));
                 // All at once: the program writes there too.
                 let _ = std::io::stderr().write_all(text.as_bytes());
-                let _ = (&link).write_all(&[1]);
+                let _ = (&link).write_all(&[if ok { ACCEPTED } else { REJECTED }]);
                 if has("once") {
                     return Ok(());
                 }
@@ -156,11 +172,11 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             None => {
                 due = None;
                 number += 1;
-                match cargo(project.as_ref(), has("full"), number, &tx) {
+                match cargo(project.as_ref(), has("full"), has("tests"), number, &tx) {
                     Ok(c) => running = Some(c),
                     Err(e) => {
                         eprintln!("[kaochbuan] cargo check: cannot start: {e}");
-                        let _ = (&link).write_all(&[1]);
+                        let _ = (&link).write_all(&[REJECTED]);
                     }
                 }
             }
@@ -182,7 +198,7 @@ fn stop(running: &mut Option<Child>) {
         let _ = c.wait();
     }
 }
-fn cargo(project: &Path, full: bool, number: u64, tx: &Sender<Event>) -> std::io::Result<Child> {
+fn cargo(project: &Path, full: bool, tests: bool, number: u64, tx: &Sender<Event>) -> std::io::Result<Child> {
     let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let format = match (full, color) {
         (true, false) => "json",
@@ -192,6 +208,7 @@ fn cargo(project: &Path, full: bool, number: u64, tx: &Sender<Event>) -> std::io
     };
     let mut c = Command::new("cargo")
         .args(["check", "--quiet", "--message-format", format])
+        .args(tests.then_some("--tests"))
         .current_dir(project)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

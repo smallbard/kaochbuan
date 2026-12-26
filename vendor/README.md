@@ -11,6 +11,7 @@ be redone at each version change; `grep -rn "kaochbuan:" vendor` shows the fixes
 | `hir-expand` | `println!`, `eprintln!` and `writeln!` lost the newline when their format was a raw string or a macro (`println!(concat!(…))`) |
 | `hir-expand` | Additions for the service (ADR 0002): real path of a file seen under another name, and macro table rewritten only if it changes |
 | `hir-def`, `hir-expand` | Also for the service: an absolute path in `#[path]` or `include!` refers to the file in the session's worktree |
+| `hir-def` | Addition for `kaochbuan test`: the module that calls the tests also sees the private ones |
 | `hir-ty` | A variant written through a type alias (`type A = Cow<str>; A::Borrowed("")`) made the closure lose its captures |
 | `hir-ty` | An associated type inherited from the specialized implementation (`Fuse<I>` for `I: FusedIterator`) remained unknown |
 | `hir-ty` | A const generic parameter passed as an argument (`_mm_slli_si128(a, 2)`) had no value |

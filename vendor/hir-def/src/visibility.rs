@@ -126,6 +126,14 @@ impl Visibility {
         // from_module needs to be a descendant of to_module
         let mut def_map = def_map;
         let mut parent_arc;
+        // kaochbuan: the module that calls the tests sees all of them, like the harness of rustc.
+        if let Some(parent) = def_map[from_module].parent
+            && def_map[parent].children.iter().any(|(name, module)| {
+                *module == from_module && name.as_str() == crate::TEST_HARNESS
+            })
+        {
+            return true;
+        }
         loop {
             if from_module == to_module {
                 return true;
