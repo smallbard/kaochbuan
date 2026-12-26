@@ -968,7 +968,8 @@ impl<'db> Machine<'db> {
                         let mut c = 0;
                         std::ptr::copy(src(v, base, &mut c), $nb.add(*o as usize), *n);
                     }
-                    // Location of the caller unknown through a pointer or a virtual table.
+                    // Location of the caller unknown through a pointer or a virtual table: nothing else can be missing.
+                    debug_assert!($nc.args.len() <= args_len + 1);
                     for (o, _) in $nc.args.iter().skip(args_len) {
                         *($nb.add(*o as usize) as *mut usize) = 0;
                     }

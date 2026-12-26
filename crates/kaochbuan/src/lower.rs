@@ -290,6 +290,7 @@ fn build<'db, T>(
                 )
                 .inputs()[1];
             lw.context = Some(lw.local(context));
+            lw.end_params();
             lw.schedule(this, 0);
             lw.function(*body)?;
             // A closure that is used only once already gives everything to its body.
@@ -327,7 +328,6 @@ fn build<'db, T>(
             lw.function(root_expr)?;
         }
     }
-    // The parameters are the only registers created before the body.
     let mut body = lw.body;
     body.verify("translation", false);
     crate::elaborate::run(&lw.cx, &mut body)?;
@@ -486,8 +486,13 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 
     // ----- functions and parameters -----
+    /// The registers created so far, except the result, are the parameters. To be called before those of the patterns.
+    fn end_params(&mut self) {
+        self.body.args = self.body.locals.len() - 1;
+    }
     fn params(&mut self, ps: &[(PatId, Ty<'db>)]) -> Res<()> {
         let locals: Vec<_> = ps.iter().map(|(_, t)| self.local(*t)).collect();
+        self.end_params();
         for (&(p, _), l) in ps.iter().zip(locals) {
             self.schedule(l, 0);
             match self.simple_binding(p) {
@@ -507,7 +512,6 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.function_with(e, self.adj(e))
     }
     fn function_with(&mut self, e: ExprId, adj: &[Adjustment]) -> Res<()> {
-        self.body.args = self.body.locals.len() - 1;
         let ret = self.pl(RET);
         self.temps(|s| s.into_adj(&ret, e, adj))?;
         self.pop();

@@ -521,6 +521,23 @@ cases! {
         overflow => |t| { caught(|| { let d = D(t, 1); let x = same(i32::MIN); t.p((x / same(-1)) as u64); }); caught(|| { t.p(-same(i8::MIN) as u64); }); caught(|| { t.p((same(1i64) >> same(-1i32)) as u64); }); caught(|| { let mut x = same(200u8); x += 100; t.p(x as u64); }); t.p(9); }
     }
     calls {
+        location_beside_patterns => |t| {
+            #[track_caller] fn one((a, b): (u8, u8)) -> [u64; 3] { [a as u64, b as u64, std::panic::Location::caller().line() as u64] }
+            #[track_caller] fn two(&[a, ref s @ ..]: &[u64; 3], (n, u): (String, u16)) -> [u64; 4] { [a, s.len() as u64, n.len() as u64 + u as u64, std::panic::Location::caller().line() as u64] }
+            #[track_caller] fn three(x: u8, y: u8) -> [u64; 3] { one((x, y)) }
+            for x in one((1, 2)).into_iter().chain(two(&[3, 4, 5], ("abc".into(), 6))).chain(three(7, 8)) { t.p(x); }
+        }
+        patterns_in_closures => |t| {
+            let f = |(a, b): (u8, u8)| a as u64 * 10 + b as u64;
+            let mut n = 0; let mut g = |&[a, b, c]: &[u8; 3], (d, e): (bool, u16)| { n += 1; a as u64 + b as u64 + c as u64 + d as u64 + e as u64 + n };
+            t.p(f((1, 2))); t.p(g(&[1, 2, 3], (true, 4))); t.p(g(&[5, 6, 7], (false, 8)));
+            t.p([(1u8, 2u8), (3, 4)].iter().map(|&(a, b)| f((b, a))).sum());
+            let d = D(t, 30); let h = move |(a, _): (D, D)| { let _d = d; t.p(a.1); }; h((D(t, 31), D(t, 32))); t.p(33);
+        }
+        unwind_with_patterns => |t| {
+            fn f<'a>((a, _): (D<'a>, D<'a>), Pair { b, .. }: Pair<'a>, stop: bool) { let c = a; if stop { std::panic::resume_unwind(Box::new(1u8)); } b.0.p(9); }
+            for stop in [false, true] { let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f((D(t, 1), D(t, 2)), Pair { a: D(t, 3), b: D(t, 4) }, stop))); t.p(r.is_err() as u64 + 50); }
+        }
         deep => |t| { fn r(n: u64, a: u8, k: [u64; 3]) -> (u8, u64) { if n == 0 { return (a, k[1]); } let x = r(n - 1, a.wrapping_add(3), [k[1], k[2], k[0] ^ n]); (x.0 ^ 1, x.1.wrapping_mul(31).wrapping_add(n)) } for n in [10, 5_000, 15_000] { let x = r(n, 7, [1, 2, 3]); t.p(x.0 as u64); t.p(x.1); } }
         unwind_deep => |t| { fn r<'a>(t: &'a T, n: u64) -> D<'a> { let d = D(t, n); if n == 0 { boom(t); } let x = r(t, n - 1); D(t, x.1 + d.1) } for k in 0..3 { t.p(caught(|| { r(t, 5 + k); }) as u64); } }
         unwind_middle => |t| { fn r(t: &T, n: u64) -> u64 { let _d = D(t, n); if n == 0 { return 1; } if n % 3 == 0 { let mut v = 0; let c = caught(|| { v = r(t, n - 1); if n == 6 { boom(t); } }); return v * 2 + c as u64; } r(t, n - 1) + 1 } for _ in 0..2 { t.p(r(t, 10)); } }
