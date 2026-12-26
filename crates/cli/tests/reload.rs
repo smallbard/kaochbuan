@@ -278,3 +278,37 @@ fn async_bodies() {
     p.expect("v3 40! | suite");
     p.expect("tâche t3 0");
 }
+
+/// Des threads lancent des programmes sans arrêt, avec du code de la VM dans le fils, pendant les rechargements.
+const FILS: &str = r#"
+mod jeu;
+use std::{thread, time::Duration};
+fn main() {
+    // Des threads lancent des programmes sans arrêt pendant les rechargements.
+    for k in 0..4 { thread::spawn(move || loop { println!("fond{k} {}", jeu::fils(k)); }); }
+    thread::spawn(|| loop { println!("long {}", jeu::long()); });
+    for n in 0.. { println!("{} {}", jeu::etape(), if n > 20 { "suite" } else { "debut" }); thread::sleep(Duration::from_millis(20)); }
+}
+"#;
+const LANCE: &str = r#"
+use std::{io::Write, os::unix::process::CommandExt, process::Command};
+fn texte(c: &mut Command) -> String { String::from_utf8(c.output().unwrap().stdout).unwrap().trim().replace('\n', "+") }
+pub fn etape() -> String { texte(Command::new("sh").args(["-c", "echo $A"]).env("A", "v1")) }
+fn dans_le_fils() -> String { format!("fils-{}", "v1") }
+// Sans passer par `stdout()` : un autre thread peut en tenir le verrou au moment du `fork`, et le fils se bloquerait, comme en natif.
+pub fn fils(k: u32) -> String { unsafe { texte(Command::new("echo").arg(k.to_string()).pre_exec(|| { std::mem::ManuallyDrop::new(<std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(1)).write_all((dans_le_fils() + "\n").as_bytes()) })) } }
+pub fn long() -> String { texte(Command::new("sh").args(["-c", "sleep 1; echo fini-v1"])) }
+"#;
+
+#[test]
+fn commands_keep_running_across_reloads() {
+    let p = Live::start("commandes", FILS, LANCE);
+    p.expect("v1 suite");
+    for n in 2..8 {
+        p.save(&LANCE.replace("v1", &format!("v{n}")));
+        p.expect(&format!("v{n} suite"));
+        // Aucun thread n'est resté bloqué, et chacun prend le nouveau code.
+        for k in 0..4 { p.expect(&format!("fond{k} fils-v{n}+{k}")); }
+    }
+    p.expect("long fini-v7");
+}

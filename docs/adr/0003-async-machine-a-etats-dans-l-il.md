@@ -1,6 +1,6 @@
 # ADR 0003 : `async` devient une machine à états dans l'IL
 
-- **Statut :** proposé
+- **Statut :** accepté
 - **Date :** 2026-12-24
 - **Complète :** [ADR 0001](0001-il-dedie-a-partir-de-rust-analyzer.md)
 
