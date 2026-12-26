@@ -6,8 +6,11 @@ use std::{borrow::Cow, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, pr
 pub struct Sample { pub dir: PathBuf }
 impl Drop for Sample { fn drop(&mut self) { if !std::thread::panicking() { let _ = std::fs::remove_dir_all(&self.dir); } } }
 impl Sample {
+    /// `name`: unique among all the tests, and the same at each run: the cache keeps something for each path.
     pub fn new(name: &str, files: &[(&str, &str)]) -> Sample {
-        let s = Sample { dir: PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id())) };
+        let s = Sample { dir: Path::new(env!("CARGO_TARGET_TMPDIR")).join(name) };
+        // Left by a failure.
+        let _ = std::fs::remove_dir_all(&s.dir);
         std::fs::create_dir_all(&s.dir).unwrap();
         for (f, t) in files { s.write(f, t); }
         s
@@ -22,7 +25,8 @@ impl Sample {
 pub fn write(file: &Path, text: &str) { std::fs::create_dir_all(file.parent().unwrap()).unwrap(); std::fs::write(file, text).unwrap(); }
 pub fn append(file: &Path, text: &str) { let old = std::fs::read_to_string(file).unwrap(); std::fs::write(file, old + text).unwrap(); }
 
-pub fn kaochbuan() -> Command { Command::new(env!("CARGO_BIN_EXE_kaochbuan")) }
+/// With its own cache: that of the user stays as it is.
+pub fn kaochbuan() -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")); c.env("KAO_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache")); c }
 
 /// Manifest of a package, followed by `more`.
 pub fn package(name: &str, more: &str) -> String { format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{more}") }

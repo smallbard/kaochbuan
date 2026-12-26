@@ -33,6 +33,8 @@ pub struct Bridge<'db> {
     methods: RefCell<HashMap<usize, FunctionId>>,
     queue: Sender<Want>,
     pub installed: Cell<u32>,
+    /// A refused function was already mentioned.
+    refused: Cell<bool>,
 }
 
 const HEAD: &str = r#"#![allow(warnings)]
@@ -142,7 +144,7 @@ impl Builder {
             });
             match done {
                 Ok(v) => { let m = self.machine.get(); m.locked(|| if let Some(b) = &m.bridge { for (w, (f, sizes)) in wants.iter().zip(v) { b.install(m, w.id, f, &sizes); } }); }
-                Err(e) => if std::env::var_os("KAO_BRIDGE_LOG").is_some() { eprintln!("[kaochbuan] {e}") },
+                Err(e) => eprintln!("[kaochbuan] --native: {} function(s) remain interpreted: {e}", wants.len()),
             }
         }
     }
@@ -256,7 +258,7 @@ impl<'db> Bridge<'db> {
         }
         let (queue, rx) = channel();
         std::thread::Builder::new().name("bridges".into()).spawn(move || b.run(rx)).map_err(|e| e.to_string())?;
-        Ok(Box::new(Bridge { crates, from, forced, asked: Default::default(), targets: Default::default(), known, methods: Default::default(), queue, installed: Cell::new(0) }))
+        Ok(Box::new(Bridge { crates, from, forced, asked: Default::default(), targets: Default::default(), known, methods: Default::default(), queue, installed: Cell::new(0), refused: Cell::new(false) }))
     }
     pub fn runs(&self, k: Crate) -> bool { self.crates.contains(&k) }
     fn listed(&self, m: &Machine<'db>, e: &Entry<'db>) -> Option<FunctionId> { match e.inst { Inst::Fn(f, _) if self.crates.contains(&f.krate(m.cx.db)) => Some(f), _ => None } }
@@ -275,7 +277,10 @@ impl<'db> Bridge<'db> {
         if self.listed(m, e).is_none() || !self.asked.borrow_mut().insert(e as *const _ as usize) { return; }
         match self.describe(m, e) {
             Ok((want, sizes)) => { self.targets.borrow_mut().push(Target { e, sizes }); let _ = self.queue.send(want); }
-            Err(why) => if std::env::var_os("KAO_BRIDGE_LOG").is_some() { eprintln!("[kaochbuan] {} remains interpreted: {why}", m.name(&e.inst)); },
+            Err(why) => {
+                let all = std::env::var_os("KAO_BRIDGE_LOG").is_some();
+                if all || !self.refused.replace(true) { eprintln!("[kaochbuan] --native: {} remains interpreted: {why}{}", m.name(&e.inst), if all { "" } else { " (KAO_BRIDGE_LOG=1 shows the others)" }); }
+            }
         }
     }
 

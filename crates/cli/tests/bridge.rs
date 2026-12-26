@@ -89,3 +89,23 @@ fn call_callback_and_panics() {
         assert!(turn == 0 || !log.contains("remains interpreted") || log.contains("mutable static N"), "{log}");
     }
 }
+
+/// Without `KAO_BRIDGE_LOG`, the user learns that the option has no effect.
+#[test]
+fn failure_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Sample::new("bridge-failure", &[
+        ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")),
+        ("app/src/main.rs", "fn main() { let t = std::time::Instant::now(); let mut n = 0u64; while t.elapsed().as_secs() < 3 { n = fastlib::mix(n); } println!(\"{}\", n != 1); }\n"),
+        ("fastlib/Cargo.toml", &alone("fastlib", "")), ("fastlib/src/lib.rs", "pub fn mix(n: u64) -> u64 { (0..50).fold(n, |a, b| a.rotate_left(5) ^ b) }\n"),
+        // The bridges are the only ones compiled with this option.
+        ("bin/cargo", &format!("#!/bin/sh\ncase \"$*\" in *message-format=short*) echo 'error: no bridge today' >&2; exit 1;; esac\nexec '{}' \"$@\"\n", env!("CARGO"))),
+    ]);
+    let bin = p.dir.join("bin");
+    std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let vm = kaochbuan().args(["run", "--no-check", "--native", "fastlib"]).arg(p.dir.join("app")).env("PATH", path).env_remove("KAO_BRIDGE_LOG").output().unwrap();
+    let log = text(&vm.stderr);
+    assert_eq!(text(&vm.stdout), "true\n", "{log}");
+    assert!(log.contains("remain interpreted: compiling the bridge: error: no bridge today"), "{log}");
+}
