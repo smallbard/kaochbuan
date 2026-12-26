@@ -537,6 +537,13 @@ impl<'db> Machine<'db> {
                 t.sp.set(sp);
                 code = f.code; base = f.base; sp = f.sp; out = f.ret; pc = f.next as usize;
             }} }
+            // Arguments of an ordinary call.
+            macro_rules! fill { ($args:expr, $nb:ident, $nc:ident) => {{
+                let args_len = $args.len();
+                for (v, (o, n)) in $args.iter().zip(&$nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), $nb.add(*o as usize), *n); }
+                // Location of the caller unknown through a pointer or a virtual table.
+                for (o, _) in $nc.args.iter().skip(args_len) { *($nb.add(*o as usize) as *mut usize) = 0; }
+            }} }
             loop {
                 debug_assert!(pc < code.ops.len());
                 // Jumps always target the start of a block, and each block ends with a jump.
@@ -576,48 +583,26 @@ impl<'db> Machine<'db> {
                     Op::Switch { a, t, cases, other } => { let x = rd(a, base, t.size); pc = cases.iter().find(|c| trunc(c.0, t.size) == x).map_or(*other, |c| c.1) as usize; }
                     Op::Assert { a, expected, fail } => if (rd(a, base, 1) != 0) != *expected { pc = *fail as usize },
                     Op::Call { e, args, d, next, unwind, .. } => enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
-                        let args_len = args.len();
-                        for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Location of the caller unknown through a pointer or a virtual table.
-                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
+                        fill!(args, nb, nc);
                     }),
                     Op::CallPtr { f, args, d, next, unwind, sig, seen, .. } => {
                         let target = rd(f, base, 8) as usize;
                         let Some(e) = crate::ffi::entry_of(target) else {
-                            let (mut c, mut p) = ([0u128; 16], [std::ptr::null_mut::<u8>(); 16]);
-                            for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
-                            let s = (**sig).as_ref().map_err(|m| self.trace(format!("native pointer: {m}"), code, &frames))?;
-                            s.call(Handle::new(self), target, &p, lp(d, base).0).map_err(|m| self.trace(m, code, &frames))?;
+                            self.call_native(target, sig, args, d, base).map_err(|m| self.trace(m, code, &frames))?;
                             pc = *next as usize;
                             continue;
                         };
                         if seen.get().is_none() { seen.set(Some(e)); }
                         enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
-                            let args_len = args.len();
-                            for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Location of the caller unknown through a pointer or a virtual table.
-                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
+                            fill!(args, nb, nc);
                         })
                     }
                     Op::CallDyn(y) => {
                         let mut c = 0;
                         let vt = match (&y.args[0], y.by_value) { (Val::P(p), true) => lp(p, base).1, (v, _) => (src(v, base, &mut c) as *const usize).add(1).read_unaligned() };
-                        let known = y.seen.find(vt);
-                        let e = match known {
-                            Some(e) => e,
-                            None => self.locked(|| {
-                                let ty = (*(vt as *const VTable<'db>)).ty;
-                                let ga = GenericArgs::new_from_iter(y.ga.iter().enumerate().map(|(i, a)| if i == 0 { ty.into() } else { a }));
-                                let e = match resolve(&self.cx, y.f, ga)? { To::Inst(i) => match (*(vt as *const VTable<'db>)).old.get() { Some(o) => self.old_method(o, i), None => self.entry(i) }, _ => return Err("native virtual target".to_owned()) };
-                                y.seen.push(vt, e);
-                                Ok(e)
-                            }).map_err(|m| self.trace(m, code, &frames))?,
-                        };
+                        let e = match y.seen.find(vt) { Some(e) => e, None => self.virtual_target(y, vt).map_err(|m| self.trace(m, code, &frames))? };
                         enter!(e, lp(&y.d, base).0, y.next, y.unwind, None, |nb, nc| {
-                            let args_len = y.args.len();
-                            for (v, (o, n)) in y.args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Location of the caller unknown through a pointer or a virtual table.
-                        for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
+                            fill!(y.args, nb, nc);
                         })
                     }
                     Op::DropAt { e, p, next, unwind } => {
@@ -671,10 +656,7 @@ impl<'db> Machine<'db> {
                         if code.hits.tick() > self.jit_after && let Some(n) = self.compile(code) && let Some((_, to)) = n.heads.iter().find(|h| h.0 == *b) { code = n; pc = *to as usize; }
                     }
                     Op::Trap(m) => {
-                        let panic = self.live.then(|| self.locked(|| crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"]).map(|f| self.entry(Inst::Fn(f, GenericArgs::empty()))))).flatten();
-                        let Some(e) = panic else { return Err(self.trace(m.clone(), code, &frames)) };
-                        let text = format!("code that cannot run: {m}");
-                        let text = [self.locked(|| self.leak(text.as_bytes())) as usize, text.len()];
+                        let Some((e, text)) = self.trap_panic(m) else { return Err(self.trace(m.clone(), code, &frames)) };
                         enter!(e, base, NONE, NONE, None, |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut [usize; 2]) = text;
                             for (o, _) in nc.args.iter().skip(1) { *(nb.add(*o as usize) as *mut usize) = 0; }
@@ -684,6 +666,38 @@ impl<'db> Machine<'db> {
                 }
             }
         }
+    }
+    /// Calls a function pointer that does not come from the machine.
+    #[cold]
+    unsafe fn call_native(&self, target: usize, sig: &Res<crate::ffi::Sig>, args: &[Val], d: &Lp, base: *mut u8) -> Res<()> {
+        let (mut c, mut p) = ([0u128; 16], [std::ptr::null_mut::<u8>(); 16]);
+        let s = sig.as_ref().map_err(|m| format!("native pointer: {m}"))?;
+        unsafe {
+            for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
+            s.call(Handle::new(self), target, &p, lp(d, base).0)
+        }
+    }
+    /// Finds, and remembers, the method behind a virtual table met for the first time at this call site.
+    #[cold]
+    unsafe fn virtual_target(&self, y: &Dyn<'db>, vt: usize) -> Res<&'db Entry<'db>> {
+        let table = unsafe { &*(vt as *const VTable<'db>) };
+        self.locked(|| {
+            let ga = GenericArgs::new_from_iter(y.ga.iter().enumerate().map(|(i, a)| if i == 0 { table.ty.into() } else { a }));
+            let To::Inst(i) = resolve(&self.cx, y.f, ga)? else { return Err("native virtual target".into()) };
+            let e = match table.old.get() { Some(o) => self.old_method(o, i), None => self.entry(i) };
+            y.seen.push(vt, e);
+            Ok(e)
+        })
+    }
+    /// If the program can be reloaded, code that cannot run is a panic: `core::panicking::panic`, and its text.
+    #[cold]
+    fn trap_panic(&self, m: &str) -> Option<(&'db Entry<'db>, [usize; 2])> {
+        if !self.live { return None; }
+        self.locked(|| {
+            let f = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"])?;
+            let text = format!("code that cannot run: {m}");
+            Some((self.entry(Inst::Fn(f, GenericArgs::empty())), [self.leak(text.as_bytes()) as usize, text.len()]))
+        })
     }
     fn trace(&self, m: String, code: &Code<'db>, frames: &[Frame<'db>]) -> Fault {
         let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(std::env::var("KAO_STACK").ok().and_then(|n| n.parse().ok()).unwrap_or(6)).collect();
