@@ -10,6 +10,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      # The build and the tests take several GB, more than what the image leaves on some days.
+      - run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
       - uses: actions/checkout@v4
       # The version comes from `rust-toolchain.toml`.
       - run: rustup toolchain install
