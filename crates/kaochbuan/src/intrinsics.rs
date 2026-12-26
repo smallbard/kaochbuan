@@ -53,10 +53,6 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     let size = || cx.size(ty()?);
     fn konst(v: u128, n: usize) -> NativeFn { Rc::new(move |_, d| { unsafe { wr(d, v, n as u8) }; Ok(()) }) }
     fn nop() -> NativeFn { Rc::new(|_, _| Ok(())) }
-    let two = |op: Bin| -> Res<NativeFn> {
-        let (t, u) = (num(cx, tys[0])?, num(cx, tys[1])?);
-        Ok(Rc::new(move |a, d| unsafe { wr(d, arith(op, t, load(a[0], t.size), load(a[1], u.size), u).0, t.size); Ok(()) }))
-    };
     let bits = |f: fn(u128, u32) -> u128| -> Res<NativeFn> {
         let (n, r) = (cx.size(tys[0])? as u8, cx.size(ret)? as u8);
         Ok(Rc::new(move |a, d| unsafe { wr(d, f(load(a[0], n), n as u32 * 8), r); Ok(()) }))
@@ -71,7 +67,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     };
     // Read, modify, write: atomic also for the native code that shares the memory.
     let rmw = |f: fn(u128, u128, u8) -> u128| -> Res<NativeFn> {
-        let n = cx.size(tys[1])? as u8;
+        let n = atomic_size(cx, tys[1])?;
         Ok(Rc::new(move |a, d| unsafe {
             let (p, b) = (*(a[0] as *const *mut u8), load(a[1], n));
             loop { let old = load(p, n); if swap(p, old, f(old, b, n), n).is_ok() { wr(d, old, n); return Ok(()); } }
@@ -80,7 +76,6 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     macro_rules! ptr { ($a:expr) => { *($a as *const *mut u8) } }
     macro_rules! us { ($a:expr) => { *($a as *const usize) } }
     Ok(Some(match name {
-        "size_of" => konst(size()? as u128, 8),
         "align_of" | "min_align_of" | "pref_align_of" => konst(cx.layout(ty()?)?.align.bytes() as u128, 8),
         "needs_drop" => konst(cx.needs_drop(ty()?) as u128, 1),
         "size_of_val" | "align_of_val" => {
@@ -102,23 +97,15 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
                 }
             }
         }
-        "transmute" | "transmute_unchecked" | "black_box" | "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
-            let n = cx.size(ret)?;
-            let deref = !matches!(name, "transmute" | "transmute_unchecked" | "black_box");
-            Rc::new(move |a, d| unsafe { std::ptr::copy(if deref { ptr!(a[0]) } else { a[0] }, d, n); Ok(()) })
-        }
+        "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { std::ptr::copy(ptr!(a[0]), d, n); Ok(()) }) }
         "write_via_move" | "volatile_store" | "unaligned_volatile_store" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
         "write_box_via_move" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); us_w(d, us!(a[0])); Ok(()) }) }
         // Returns the payload put in a box by the unwinding.
         "__rust_panic_cleanup" => Rc::new(|a, d| unsafe { *(d as *mut [usize; 2]) = *Box::from_raw(ptr!(a[0]) as *mut [usize; 2]); Ok(()) }),
-        "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid"
-        | "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
+        "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
         // A native call already stops the compiler: only the processor remains to be ordered.
         "atomic_singlethreadfence" => nop(),
         "atomic_fence" => Rc::new(|_, _| { std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst); Ok(()) }),
-        "likely" | "unlikely" => Rc::new(|a, d| unsafe { *d = *a[0]; Ok(()) }),
-        "ub_checks" | "contract_checks" | "is_val_statically_known" => konst(0, 1),
-        "overflow_checks" => konst(1, 1),
         "abort" | "unreachable" => { let n = name.to_owned(); Rc::new(move |_, _| Err(format!("{n}() executed"))) }
         "select_unpredictable" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(if *a[0] != 0 { a[1] } else { a[2] }, d, n); Ok(()) }) }
         "copy" | "copy_nonoverlapping" | "volatile_copy_memory" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(ptr!(a[0]), ptr!(a[1]), us!(a[2]) * n); Ok(()) }) }
@@ -156,24 +143,6 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             Rc::new(move |_, d| unsafe { for i in 0..n / 8 { us_w(d.add(i * 8), id); } Ok(()) })
         }
         "type_id_eq" => { let n = cx.size(tys[0])?; Rc::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(a[0], n) == std::slice::from_raw_parts(a[1], n)) as u8; Ok(()) }) }
-        "wrapping_add" | "unchecked_add" => two(Bin::Add)?,
-        "wrapping_sub" | "unchecked_sub" => two(Bin::Sub)?,
-        "wrapping_mul" | "unchecked_mul" => two(Bin::Mul)?,
-        "unchecked_div" | "exact_div" => two(Bin::Div)?,
-        "unchecked_rem" => two(Bin::Rem)?,
-        "unchecked_shl" => two(Bin::Shl)?,
-        "unchecked_shr" => two(Bin::Shr)?,
-        "disjoint_bitor" => two(Bin::Or)?,
-        "fadd_algebraic" | "fadd_fast" => two(Bin::Add)?,
-        "fsub_algebraic" | "fsub_fast" => two(Bin::Sub)?,
-        "fmul_algebraic" | "fmul_fast" => two(Bin::Mul)?,
-        "fdiv_algebraic" | "fdiv_fast" => two(Bin::Div)?,
-        "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
-            let op = match name { "add_with_overflow" => Bin::Add, "sub_with_overflow" => Bin::Sub, _ => Bin::Mul };
-            let t = num(cx, tys[0])?;
-            let (o0, o1) = (crate::code::field_off(cx, ret, None, 0)?, crate::code::field_off(cx, ret, None, 1)?);
-            Rc::new(move |a, d| unsafe { let (v, o) = arith(op, t, load(a[0], t.size), load(a[1], t.size), t); wr(d.add(o0), v, t.size); *d.add(o1) = o as u8; Ok(()) })
-        }
         "saturating_add" | "saturating_sub" => {
             let op = if name == "saturating_add" { Bin::Add } else { Bin::Sub };
             let t = num(cx, tys[0])?;
@@ -227,8 +196,6 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "minimum_number_nsz_f64" | "minimum_number_nsz_f32" | "minnumf64" | "minnumf32" => float2(f64::min, f32::min)?,
         "fmaf64" | "fmuladdf64" => Rc::new(|a, d| unsafe { *(d as *mut f64) = (*(a[0] as *const f64)).mul_add(*(a[1] as *const f64), *(a[2] as *const f64)); Ok(()) }),
 
-        "atomic_load" => { let n = cx.size(ret)? as u8; Rc::new(move |a, d| unsafe { atomic_load(ptr!(a[0]), d, n); Ok(()) }) }
-        "atomic_store" => { let n = cx.size(tys[1])? as u8; Rc::new(move |a, _| unsafe { atomic_store(ptr!(a[0]), a[1], n); Ok(()) }) }
         "atomic_xchg" => rmw(|_, b, _| b)?,
         "atomic_xadd" => rmw(|a, b, _| a.wrapping_add(b))?, "atomic_xsub" => rmw(|a, b, _| a.wrapping_sub(b))?,
         "atomic_and" => rmw(|a, b, _| a & b)?, "atomic_nand" => rmw(|a, b, _| !(a & b))?,
@@ -236,7 +203,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "atomic_umax" => rmw(|a, b, _| a.max(b))?, "atomic_umin" => rmw(|a, b, _| a.min(b))?,
         "atomic_max" => rmw(|a, b, n| sext(a, n).max(sext(b, n)) as u128)?, "atomic_min" => rmw(|a, b, n| sext(a, n).min(sext(b, n)) as u128)?,
         "atomic_cxchg" | "atomic_cxchgweak" => {
-            let n = cx.size(tys[1])? as u8;
+            let n = atomic_size(cx, tys[1])?;
             let (o0, o1) = (crate::code::field_off(cx, ret, None, 0)?, crate::code::field_off(cx, ret, None, 1)?);
             Rc::new(move |a, d| unsafe { let r = swap(ptr!(a[0]), load(a[1], n), load(a[2], n), n); *d.add(o1) = r.is_ok() as u8; wr(d.add(o0), r.unwrap_or_else(|v| v), n); Ok(()) })
         }
@@ -278,11 +245,13 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     }))
 }
 
+/// Size of an atomic value: `core` offers nothing larger than 8 bytes on this processor, except through `core::intrinsics`.
+fn atomic_size<'db>(cx: &crate::ty::Cx<'db>, t: Ty<'db>) -> Res<u8> { match cx.size(t)? { n @ (1 | 2 | 4 | 8) => Ok(n as u8), n => Err(format!("atomic operation on {n} bytes")) } }
 /// Atomic exchange if the value is still `old`.
 unsafe fn swap(p: *mut u8, old: u128, new: u128, n: u8) -> Result<u128, u128> {
     use std::sync::atomic::{Ordering::SeqCst, *};
     macro_rules! go { ($a:ty, $t:ty) => { unsafe { (*(p as *const $a)).compare_exchange(old as $t, new as $t, SeqCst, SeqCst).map(|v| v as u128).map_err(|v| v as u128) } } }
-    match n { 1 => go!(AtomicU8, u8), 2 => go!(AtomicU16, u16), 4 => go!(AtomicU32, u32), 8 => go!(AtomicU64, u64), _ => unsafe { let v = load(p, n); if v == old { wr(p, new, n); Ok(v) } else { Err(v) } } }
+    match n { 1 => go!(AtomicU8, u8), 2 => go!(AtomicU16, u16), 4 => go!(AtomicU32, u32), 8 => go!(AtomicU64, u64), _ => unreachable!("checked by `atomic_size`") }
 }
 /// Aligned addresses, sizes 1, 2, 4 or 8: the only ones `core` offers on this processor.
 pub unsafe fn atomic_load(p: *const u8, d: *mut u8, n: u8) {
@@ -297,7 +266,7 @@ pub unsafe fn atomic_store(p: *mut u8, s: *const u8, n: u8) {
 }
 unsafe fn us_w(d: *mut u8, v: usize) { unsafe { (d as *mut usize).write_unaligned(v) } }
 
-/// Intrinsics that are simple instructions: the optimizer can then understand them.
+/// Intrinsics that are simple instructions: the optimizer can then understand them. Asked before `native`.
 #[allow(clippy::too_many_arguments)]
 pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[Val], tys: &[Ty<'db>], d: &Lp, ret: Ty<'db>) -> Res<Option<Vec<Op<'db>>>> {
     let cx = &m.cx;
@@ -343,8 +312,8 @@ pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[V
         "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => Ok(Some(vec![])),
         "likely" | "unlikely" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: 1 }])),
         "transmute" | "transmute_unchecked" | "black_box" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: cx.size(ret)? }])),
-        "atomic_load" => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: cx.size(ret)? as u8 }])),
-        "atomic_store" => Ok(Some(vec![Op::Store { p: args[0].clone(), s: args[1].clone(), n: cx.size(tys[1])? as u8 }])),
+        "atomic_load" => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: atomic_size(cx, ret)? }])),
+        "atomic_store" => Ok(Some(vec![Op::Store { p: args[0].clone(), s: args[1].clone(), n: atomic_size(cx, tys[1])? }])),
         // A volatile read of the size of a word must not be split: another thread may be writing.
         "volatile_load" if matches!(cx.size(ret)?, 1 | 2 | 4 | 8) => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: cx.size(ret)? as u8 }])),
         "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => { let n = cx.size(ret)?; Ok(deref(&args[0]).map(|p| vec![Op::Copy { d: d.clone(), s: Val::P(p), n }])) }

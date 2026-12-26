@@ -648,8 +648,10 @@ impl<'db> Gen<'_, 'db> {
                 let vals = args.iter().map(|a| self.val(a)).collect::<Res<Vec<_>>>()?;
                 let tys: Vec<Ty<'db>> = vals.iter().map(|v| v.1).collect();
                 let args: Box<[Val]> = vals.into_iter().map(|v| v.0).collect();
-                let sizes: Box<[u32]> = tys.iter().map(|t| self.cx.size(*t).unwrap_or(0) as u32).collect();
-                let ret = self.cx.size(dt).unwrap_or(0);
+                // A `dyn` passed by value has no size: its method receives its address.
+                let size = |t: Ty<'db>| if self.cx.tail(t).is_some() { Ok(0) } else { self.cx.size(t) };
+                let sizes = tys.iter().map(|t| Ok(size(*t)? as u32)).collect::<Res<Box<[u32]>>>()?;
+                let ret = size(dt)?;
                 let (next, unwind) = (*target, u(unwind));
                 let to = match func {
                     Callee::Ptr(f) => { let (f, t) = self.val(f)?; let sig = std::rc::Rc::new(crate::ffi::sig_of(self.cx, t)); self.ops.push(Op::CallPtr { f, seen: Default::default(), args, sizes, ret, d, next, unwind, sig }); return Ok(()); }
