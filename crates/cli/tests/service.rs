@@ -1,7 +1,14 @@
 //! Programs started by the service: same behavior as without it, and worktrees that share a base.
 mod common;
 
-use std::{io::{BufRead, BufReader, Read, Write}, os::unix::process::ExitStatusExt, path::{Path, PathBuf}, process::{Child, Command, Output, Stdio}, sync::mpsc::Receiver, time::{Duration, Instant}};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
 
 use common::{Sample, alone, append, follow, kaochbuan, package, text};
 
@@ -28,38 +35,79 @@ fn main() {
 const HELPER: &str = "pub fn text() -> &'static str { \"A\" }\npub fn place() -> String { std::panic::Location::caller().file().to_owned() }\n";
 
 /// A repository, its cache and therefore its service, all to itself.
-struct Repo { sample: Sample }
-impl Drop for Repo { fn drop(&mut self) { let _ = self.command(&["stop"], &self.sample.dir).output(); } }
+struct Repo {
+    sample: Sample,
+}
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = self.command(&["stop"], &self.sample.dir).output();
+    }
+}
 impl Repo {
     fn new(name: &str) -> Repo {
-        let r = Repo { sample: Sample::new(&format!("service-{name}"), &[
-            ("a/Cargo.toml", &alone("sample", "")), ("a/Cargo.lock", "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n"),
-            ("a/note.txt", "note A\n"), ("a/src/main.rs", MAIN), ("a/src/helper.rs", HELPER),
-        ]) };
+        let r = Repo {
+            sample: Sample::new(
+                &format!("service-{name}"),
+                &[
+                    ("a/Cargo.toml", &alone("sample", "")),
+                    ("a/Cargo.lock", "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n"),
+                    ("a/note.txt", "note A\n"),
+                    ("a/src/main.rs", MAIN),
+                    ("a/src/helper.rs", HELPER),
+                ],
+            ),
+        };
         r.git(&["init", "-q"]);
         r.commit();
         r
     }
     fn commit(&self) {
         self.git(&["add", "."]);
-        self.git(&["-c", "user.name=sample", "-c", "user.email=sample@example.invalid", "commit", "-q", "-m", "sample"]);
+        self.git(&[
+            "-c",
+            "user.name=sample",
+            "-c",
+            "user.email=sample@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "sample",
+        ]);
     }
-    fn worktree(&self, n: &str) { self.git(&["worktree", "add", "-q", "--detach", &format!("../{n}")]); }
-    fn write(&self, file: &str, text: impl AsRef<str>) { self.sample.write(file, text.as_ref()); }
+    fn worktree(&self, n: &str) {
+        self.git(&["worktree", "add", "-q", "--detach", &format!("../{n}")]);
+    }
+    fn write(&self, file: &str, text: impl AsRef<str>) {
+        self.sample.write(file, text.as_ref());
+    }
     /// Runs the program of a worktree, and checks what it prints.
     fn run(&self, tree: &str, options: &[&str], want: &str) {
         let o = self.command(&[&["run"], options, &["."]].concat(), &self.tree(tree)).output().unwrap();
         assert_eq!(text(&o.stdout), want, "{tree} {options:?}: {}", text(&o.stderr));
     }
-    fn tree(&self, n: &str) -> PathBuf { self.sample.dir.join(n) }
-    fn git(&self, a: &[&str]) { assert!(Command::new("git").args(a).current_dir(self.tree("a")).status().unwrap().success()); }
+    fn tree(&self, n: &str) -> PathBuf {
+        self.sample.dir.join(n)
+    }
+    fn git(&self, a: &[&str]) {
+        assert!(Command::new("git").args(a).current_dir(self.tree("a")).status().unwrap().success());
+    }
     fn command(&self, a: &[&str], cwd: &Path) -> Command {
         let mut c = kaochbuan();
-        c.args(a).current_dir(if cwd.is_dir() { cwd } else { Path::new("/") }).env("KAO_CACHE", self.sample.dir.join("cache")).env("KAO_IDLE", "60").env("KAO_TRIAL", "yes");
+        c.args(a)
+            .current_dir(if cwd.is_dir() { cwd } else { Path::new("/") })
+            .env("KAO_CACHE", self.sample.dir.join("cache"))
+            .env("KAO_IDLE", "60")
+            .env("KAO_TRIAL", "yes");
         c
     }
     fn say(&self, tree: &str) -> (Output, String) {
-        let mut c = self.command(&["run", "--quiet", "--service", ".", "--", "say"], &self.tree(tree)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut c = self
+            .command(&["run", "--quiet", "--service", ".", "--", "say"], &self.tree(tree))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         c.stdin.take().unwrap().write_all(b"input").unwrap();
         let o = c.wait_with_output().unwrap();
         let t = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -75,18 +123,34 @@ impl Repo {
         assert_eq!(t, self.expected(tree, text, note), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(o.status.code(), Some(7));
     }
-    fn bases(&self) -> usize { String::from_utf8_lossy(&self.command(&["list"], &self.sample.dir).output().unwrap().stdout).lines().filter(|l| l.contains(": base ")).count() }
+    fn bases(&self) -> usize {
+        String::from_utf8_lossy(&self.command(&["list"], &self.sample.dir).output().unwrap().stdout)
+            .lines()
+            .filter(|l| l.contains(": base "))
+            .count()
+    }
     fn watch(&self, tree: &str) -> (Kill, Receiver<String>) {
-        let (c, lines) = follow(&mut self.command(&["watch", "--no-check", "--service", ".", "--", "repeat"], &self.tree(tree)));
+        let (c, lines) =
+            follow(&mut self.command(&["watch", "--no-check", "--service", ".", "--", "repeat"], &self.tree(tree)));
         (Kill(c), lines)
     }
 }
 struct Kill(Child);
-impl Drop for Kill { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
+impl Drop for Kill {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 fn expect(r: &Receiver<String>, what: &str) {
     let end = Instant::now() + Duration::from_secs(60);
     let mut last = String::new();
-    while let Ok(l) = r.recv_timeout(end.saturating_duration_since(Instant::now())) { if l == what { return; } last = l; }
+    while let Ok(l) = r.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if l == what {
+            return;
+        }
+        last = l;
+    }
     panic!("`{what}` never appeared; last line: {last}");
 }
 
@@ -97,7 +161,10 @@ fn worktrees_share_one_base() {
     r.worktree("b");
     r.worktree("c");
     // One more source and one more file: the worktree is a modification of the other.
-    r.write("b/src/helper.rs", HELPER.replace("\"A\"", "more::B").replace("pub fn place", "#[path = \"more.rs\"] mod more;\npub fn place"));
+    r.write(
+        "b/src/helper.rs",
+        HELPER.replace("\"A\"", "more::B").replace("pub fn place", "#[path = \"more.rs\"] mod more;\npub fn place"),
+    );
     r.write("b/src/more.rs", "pub const B: &str = \"B\";\n");
     // A different included file: the whole project is reloaded.
     r.write("c/note.txt", "note C\n");
@@ -113,7 +180,12 @@ fn worktrees_share_one_base() {
     r.write("d/build.rs", "fn main() { let d = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap(); std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/generated.rs\", format!(\"#[path = \\\"{d}/src/generated.rs\\\"] mod generated;\")).unwrap(); }\n");
     r.write("d/src/generated.rs", "pub const G: u32 = 5;\n");
     r.write("d/src/other.rs", "const OTHER: u32 = 6;\n");
-    for _ in 0..2 { r.check("b", "B", "note A"); r.check("c", "C", "note C"); r.check("d", "Dsub", "note A"); r.check("a", "A", "note A"); }
+    for _ in 0..2 {
+        r.check("b", "B", "note A");
+        r.check("c", "C", "note C");
+        r.check("d", "Dsub", "note A");
+        r.check("a", "A", "note A");
+    }
     assert_eq!(r.bases(), 1);
     // The base follows its own worktree, including what it had included and the manifest.
     r.write("a/src/helper.rs", HELPER.replace("\"A\"", "\"A2\""));
@@ -132,7 +204,11 @@ fn ends_like_a_process() {
     r.check("a", "A", "note A");
     let o = r.command(&["run", "--service", ".", "--", "abort"], &r.tree("a")).output().unwrap();
     assert_eq!(o.status.signal(), Some(6));
-    let mut c = r.command(&["run", "--quiet", "--service", ".", "--", "signal"], &r.tree("a")).stdout(Stdio::piped()).spawn().unwrap();
+    let mut c = r
+        .command(&["run", "--quiet", "--service", ".", "--", "signal"], &r.tree("a"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     // Another program started in the meantime must not keep the output of the first one open.
     let (_w, lines) = r.watch("a");
     expect(&lines, "A");
@@ -140,7 +216,9 @@ fn ends_like_a_process() {
     let mut l = String::new();
     out.read_line(&mut l).unwrap();
     assert_eq!(l, "ready\n");
-    unsafe { libc::kill(c.id() as i32, libc::SIGTERM); }
+    unsafe {
+        libc::kill(c.id() as i32, libc::SIGTERM);
+    }
     assert_eq!(out.read_to_string(&mut l).unwrap(), 0);
     assert_eq!(c.wait().unwrap().signal(), Some(15));
 }
@@ -155,7 +233,9 @@ fn sessions_reload_on_their_own() {
     expect(&b, "A");
     r.write("b/src/helper.rs", HELPER.replace("\"A\"", "\"B\""));
     expect(&b, "B");
-    while let Ok(l) = a.try_recv() { assert_ne!(l, "B"); }
+    while let Ok(l) = a.try_recv() {
+        assert_ne!(l, "B");
+    }
     r.write("a/src/helper.rs", HELPER.replace("\"A\"", "\"A2\""));
     expect(&a, "A2");
     // A new file, then a change that needs a restart.
@@ -196,20 +276,37 @@ fn main() {
 #[test]
 fn futures_follow_their_worktree() {
     let r = Repo::new("futures");
-    let inner = |n: usize, t: &str| format!("pub async fn inside() -> String {{ let t = [7u64; {n}]; crate::pause().await; format!(\"{t} {{}}\", t.iter().sum::<u64>()) }}\n");
+    let inner = |n: usize, t: &str| {
+        format!(
+            "pub async fn inside() -> String {{ let t = [7u64; {n}]; crate::pause().await; format!(\"{t} {{}}\", t.iter().sum::<u64>()) }}\n"
+        )
+    };
     r.write("a/src/main.rs", FUTURES);
     r.write("a/src/helper.rs", inner(1, "A"));
     r.commit();
-    for t in ["b", "d"] { r.worktree(t); }
+    for t in ["b", "d"] {
+        r.worktree(t);
+    }
     r.write("b/src/helper.rs", inner(50, "B"));
     // Here, the graph changes too.
     append(&r.tree("d/Cargo.toml"), FEATURE);
     r.write("d/src/helper.rs", inner(30, "D"));
     let run = |t: &str, want: &str| r.run(t, &["--quiet", "--service"], want);
-    for _ in 0..2 { run("a", "A 7 4\n"); run("b", "B 350 4\n"); run("d", "D 210 4\n"); }
+    for _ in 0..2 {
+        run("a", "A 7 4\n");
+        run("b", "B 350 4\n");
+        run("d", "D 210 4\n");
+    }
     for t in ["a", "b", "d"] {
         let (_c, l) = r.watch(t);
-        expect(&l, match t { "a" => "A 7 4", "b" => "B 350 4", _ => "D 210 4" });
+        expect(
+            &l,
+            match t {
+                "a" => "A 7 4",
+                "b" => "B 350 4",
+                _ => "D 210 4",
+            },
+        );
         std::thread::sleep(Duration::from_millis(500));
         r.write(&format!("{t}/src/helper.rs"), inner(100, "new"));
         expect(&l, "new 700 4");
@@ -237,7 +334,11 @@ fn prepared_code_leaves_c_to_the_session() {
     append(&r.tree("b/Cargo.toml"), FEATURE);
     let run = |t: &str, want: &str| r.run(t, &["--quiet", "--service"], want);
     // The first program tells the base what it has to prepare; it does so when nothing is asked of it.
-    for _ in 0..3 { run("a", "15\n"); std::thread::sleep(Duration::from_millis(1500)); run("b", "6\n"); }
+    for _ in 0..3 {
+        run("a", "15\n");
+        std::thread::sleep(Duration::from_millis(1500));
+        run("b", "6\n");
+    }
     assert_eq!(r.bases(), 1);
 }
 
@@ -246,14 +347,24 @@ fn prepared_code_leaves_c_to_the_session() {
 fn each_worktree_keeps_its_generated_code() {
     let r = Repo::new("generated");
     r.write("a/build.rs", "fn main() {\n    println!(\"cargo::rerun-if-changed=source.txt\");\n    let n = std::fs::read_to_string(\"source.txt\").unwrap();\n    std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/made.rs\", format!(\"pub fn {}() -> &'static str {{ \\\"{0}\\\" }}\", n.trim())).unwrap();\n    std::fs::write(std::env::var(\"OUT_DIR\").unwrap() + \"/made.txt\", n).unwrap();\n}\n");
-    let main = |n: &str| format!("mod made {{ include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")); }}\nfn main() {{ println!(\"{{}} {{}}\", made::{n}(), include_str!(concat!(env!(\"OUT_DIR\"), \"/made.txt\")).trim()); }}\n");
-    let write = |t: &str, n: &str| { r.write(&format!("{t}/source.txt"), n); r.write(&format!("{t}/src/main.rs"), main(n)); };
+    let main = |n: &str| {
+        format!(
+            "mod made {{ include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")); }}\nfn main() {{ println!(\"{{}} {{}}\", made::{n}(), include_str!(concat!(env!(\"OUT_DIR\"), \"/made.txt\")).trim()); }}\n"
+        )
+    };
+    let write = |t: &str, n: &str| {
+        r.write(&format!("{t}/source.txt"), n);
+        r.write(&format!("{t}/src/main.rs"), main(n));
+    };
     write("a", "first");
     r.commit();
     r.worktree("b");
     write("b", "second");
     let run = |t: &str, want: &str| r.run(t, &["--quiet", "--service"], want);
-    for _ in 0..2 { run("a", "first first\n"); run("b", "second second\n"); }
+    for _ in 0..2 {
+        run("a", "first first\n");
+        run("b", "second second\n");
+    }
     assert_eq!(r.bases(), 1);
     // Nothing made the base think that it had changed.
     let log = std::fs::read_to_string(r.tree("cache/service.log")).unwrap_or_default();
@@ -267,9 +378,18 @@ fn each_worktree_keeps_its_generated_code() {
 #[test]
 fn an_included_file_is_a_modification() {
     let r = Repo::new("included");
-    r.write("a/src/main.rs", "mod helper;\nfn main() { println!(\"{} {}\", include_str!(\"../../a.txt\").trim().len(), helper::text()); }\n".replace("../../a.txt", "../note.txt"));
+    r.write(
+        "a/src/main.rs",
+        "mod helper;\nfn main() { println!(\"{} {}\", include_str!(\"../../a.txt\").trim().len(), helper::text()); }\n"
+            .replace("../../a.txt", "../note.txt"),
+    );
     // The items of this block belong to a body that differs: they must not be asked for before it is read again.
-    let helper = |n: u32| format!("pub fn text() -> u32 {{ {} trait Count {{ fn count(&self) -> u32; }} struct One(u32); impl Count for One {{ fn count(&self) -> u32 {{ self.0 + {n} }} }} let all: Vec<Box<dyn Count>> = vec![Box::new(One(1))]; all.iter().map(|c| c.count()).sum() }}\n", if n > 1 { "struct Before; let _ = Before;" } else { "" });
+    let helper = |n: u32| {
+        format!(
+            "pub fn text() -> u32 {{ {} trait Count {{ fn count(&self) -> u32; }} struct One(u32); impl Count for One {{ fn count(&self) -> u32 {{ self.0 + {n} }} }} let all: Vec<Box<dyn Count>> = vec![Box::new(One(1))]; all.iter().map(|c| c.count()).sum() }}\n",
+            if n > 1 { "struct Before; let _ = Before;" } else { "" }
+        )
+    };
     r.write("a/src/helper.rs", helper(1));
     r.commit();
     r.worktree("b");
@@ -277,7 +397,11 @@ fn an_included_file_is_a_modification() {
     r.write("b/src/helper.rs", helper(7));
     append(&r.tree("b/Cargo.toml"), FEATURE);
     let run = |t: &str, want: &str| r.run(t, &["--service", "--no-check"], want);
-    for _ in 0..2 { run("a", "6 2\n"); std::thread::sleep(Duration::from_millis(1200)); run("b", "13 8\n"); }
+    for _ in 0..2 {
+        run("a", "6 2\n");
+        std::thread::sleep(Duration::from_millis(1200));
+        run("b", "13 8\n");
+    }
     r.write("a/note.txt", "short");
     run("a", "5 2\n");
     run("b", "13 8\n");
@@ -296,7 +420,13 @@ fn virtual_calls_are_prepared() {
     let (have, wanted) = loop {
         let log = std::fs::read_to_string(r.tree("cache/service.log")).unwrap_or_default();
         if let Some(l) = log.lines().rfind(|l| l.contains(" functions already used")) {
-            let n: Vec<u32> = l.split(" ready: ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+            let n: Vec<u32> = l
+                .split(" ready: ")
+                .nth(1)
+                .unwrap()
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
             break (n[0], n[1]);
         }
         assert!(Instant::now() < end, "{log}");
@@ -311,7 +441,9 @@ fn virtual_calls_are_prepared() {
 fn each_worktree_keeps_its_macros() {
     let r = Repo::new("macros");
     let a = r.tree("a");
-    let kind = |t: &str, n: &str| r.write(&format!("{t}/kind/src/lib.rs"), format!("#[proc_macro] pub fn kind(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"\\\"{n}\\\"\".parse().unwrap() }}\n"));
+    let kind = |t: &str, n: &str| {
+        r.write(&format!("{t}/kind/src/lib.rs"), format!("#[proc_macro] pub fn kind(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"\\\"{n}\\\"\".parse().unwrap() }}\n"))
+    };
     r.write("a/kind/Cargo.toml", package("kind", "[lib]\nproc-macro = true\n"));
     kind("a", "first");
     append(&r.tree("a/Cargo.toml"), "members = [\"kind\"]\n[dependencies]\nkind = { path = \"kind\" }\n");
@@ -321,8 +453,14 @@ fn each_worktree_keeps_its_macros() {
     r.worktree("b");
     kind("b", "second");
     append(&r.tree("b/Cargo.toml"), FEATURE);
-    let run = |t: &str, want: &str| { r.run(t, &["--quiet"], want); r.run(t, &["--quiet", "--service"], want); };
-    for _ in 0..2 { run("a", "first\n"); run("b", "second\n"); }
+    let run = |t: &str, want: &str| {
+        r.run(t, &["--quiet"], want);
+        r.run(t, &["--quiet", "--service"], want);
+    };
+    for _ in 0..2 {
+        run("a", "first\n");
+        run("b", "second\n");
+    }
 }
 
 const PARTS: &str = r##"
@@ -392,7 +530,11 @@ fn parts(r: &Repo) -> (usize, String) {
     std::fs::write(a.join("src/parts.rs"), PARTS).unwrap();
     std::fs::write(a.join("src/users.rs"), USERS).unwrap();
     std::fs::create_dir_all(a.join("side/src")).unwrap();
-    std::fs::write(a.join("side/Cargo.toml"), "[package]\nname = \"side\"\nversion = \"0.3.0\"\nedition = \"2024\"\n[features]\ndefault = []\nloud = []\n").unwrap();
+    std::fs::write(
+        a.join("side/Cargo.toml"),
+        "[package]\nname = \"side\"\nversion = \"0.3.0\"\nedition = \"2024\"\n[features]\ndefault = []\nloud = []\n",
+    )
+    .unwrap();
     std::fs::write(a.join("side/src/lib.rs"), SIDE).unwrap();
     std::fs::write(a.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[dependencies]\nside = { path = \"side\" }\n").unwrap();
     std::fs::write(a.join("Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\ndependencies = [\n \"side\",\n]\n\n[[package]]\nname = \"side\"\nversion = \"0.3.0\"\n").unwrap();
@@ -414,7 +556,8 @@ fn only_what_depends_on_a_change_is_translated_again() {
     let r = Repo::new("depend");
     let (line, first) = parts(&r);
     let run = |tree: &str| {
-        let o = r.command(&["run", "--no-check", "--service", "."], &r.tree(tree)).env("KAO_CHECK", "1").output().unwrap();
+        let o =
+            r.command(&["run", "--no-check", "--service", "."], &r.tree(tree)).env("KAO_CHECK", "1").output().unwrap();
         (String::from_utf8_lossy(&o.stdout).trim().to_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
     };
     // Each worktree: its changes, and the elements of the result that move.
@@ -428,48 +571,100 @@ fn only_what_depends_on_a_change_is_translated_again() {
         ("length", &[("src/parts.rs", "usize { 3 }", "usize { 5 }")], &[(0, "8 8 5 19 6"), (11, "50")]),
         ("associated", &[("src/parts.rs", "LEN: usize = 4", "LEN: usize = 6")], &[(0, "6 8 3 15 4")]),
         ("type", &[("src/parts.rs", "type Out = u8;", "type Out = bool;")], &[(2, "default false")]),
-        ("default", &[("src/parts.rs", "type Out = u8;", "type Out = u8; fn say(&self) -> &'static str { \"mine\" }")], &[(2, "mine 0")]),
-        ("drop", &[("src/parts.rs", "pub struct Tool;", "pub struct Tool; impl Drop for Guard { fn drop(&mut self) {} }")], &[(3, "true")]),
+        (
+            "default",
+            &[("src/parts.rs", "type Out = u8;", "type Out = u8; fn say(&self) -> &'static str { \"mine\" }")],
+            &[(2, "mine 0")],
+        ),
+        (
+            "drop",
+            &[("src/parts.rs", "pub struct Tool;", "pub struct Tool; impl Drop for Guard { fn drop(&mut self) {} }")],
+            &[(3, "true")],
+        ),
         ("macro", &[("src/parts.rs", "=> { \"word\" }", "=> { \"verb\" }")], &[(10, "verb")]),
         ("fields", &[("src/parts.rs", "pub x: u8, pub y: u8", "pub y: u8, pub x: u8")], &[(4, "false")]),
         ("export", &[("src/parts.rs", "parts::one::which", "parts::two::which")], &[(9, "two")]),
         ("hidden", &[("src/parts.rs", "let a = 1u8;", "let a = 7u32;")], &[(5, "7 4")]),
         ("future", &[("src/parts.rs", "[1u8; 4]", "[1u8; 9]")], &[(6, "Ready(9)")]),
-        ("glob", &[("src/users.rs", "struct Holder", "fn extra() -> &'static str { \"near\" }\nstruct Holder"), ("src/users.rs", "use crate::parts::many::*;\n", "use crate::parts::many::*; ")], &[(7, "near")]),
-        ("method", &[("src/parts.rs", "pub struct Tool;", "pub struct Tool; impl Tool { pub fn say(&self) -> &'static str { \"own\" } }")], &[(2, "own 0")]),
+        (
+            "glob",
+            &[
+                ("src/users.rs", "struct Holder", "fn extra() -> &'static str { \"near\" }\nstruct Holder"),
+                ("src/users.rs", "use crate::parts::many::*;\n", "use crate::parts::many::*; "),
+            ],
+            &[(7, "near")],
+        ),
+        (
+            "method",
+            &[(
+                "src/parts.rs",
+                "pub struct Tool;",
+                "pub struct Tool; impl Tool { pub fn say(&self) -> &'static str { \"own\" } }",
+            )],
+            &[(2, "own 0")],
+        ),
         // rust-analyzer numbers these two implementations by their order.
-        ("rank", &[("src/parts.rs", "impl Of<u8>", "impl Of<u32> { pub fn go8(&self) -> &'static str { \"u32\" } }\n    impl Of<u8>")], &[]),
+        (
+            "rank",
+            &[(
+                "src/parts.rs",
+                "impl Of<u8>",
+                "impl Of<u32> { pub fn go8(&self) -> &'static str { \"u32\" } }\n    impl Of<u8>",
+            )],
+            &[],
+        ),
         ("lines", &[("src/users.rs", "struct Holder", "\n\nstruct Holder")], &[(12, &moved)]),
         ("file", &[("note.txt", "note A", "note B")], &[(13, "note B 0.1.0"), (15, "v0.1.0-note B")]),
         ("beside", &[("side/src/lib.rs", "SIDE: usize = 2", "SIDE: usize = 9")], &[(14, "quiet 9 (Unit(1), Unit(1))")]),
         ("unit", &[("side/src/lib.rs", "struct Unit(pub u8)", "struct Unit(pub u64)")], &[]),
-        ("feature", &[("side/Cargo.toml", "default = []", "default = [\"loud\"]")], &[(14, "loud 2 (Unit(1), Unit(1))")]),
-        ("version", &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")], &[(13, "note A 0.2.0"), (15, "v0.2.0-note A")]),
+        (
+            "feature",
+            &[("side/Cargo.toml", "default = []", "default = [\"loud\"]")],
+            &[(14, "loud 2 (Unit(1), Unit(1))")],
+        ),
+        (
+            "version",
+            &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")],
+            &[(13, "note A 0.2.0"), (15, "v0.2.0-note A")],
+        ),
     ];
-    for (name, _, _) in cases { r.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]); }
+    for (name, _, _) in cases {
+        r.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]);
+    }
     // A few at a time: each control translates everything again.
     let next = std::sync::atomic::AtomicUsize::new(0);
     let wrong: Vec<String> = std::thread::scope(|s| {
         let (next, run, first, r) = (&next, &run, &first, &r);
-        let all: Vec<_> = (0..4).map(|_| s.spawn(move || {
-            let mut wrong = vec![];
-            while let Some((name, changes, results)) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                for (file, from, to) in *changes {
-                    let p = r.tree(name).join(file);
-                    let t = std::fs::read_to_string(&p).unwrap();
-                    assert!(t.contains(from), "{name}: {from}");
-                    std::fs::write(&p, t.replacen(from, to, 1)).unwrap();
-                }
-                let mut wanted: Vec<&str> = first.split('|').collect();
-                for (i, v) in *results { wanted[*i] = v; }
-                let (t, e) = run(name);
-                let kept = e.lines().find_map(|l| l.strip_prefix("[kaochbuan] check: ")).unwrap_or("nothing kept");
-                if t != wanted.join("|") || !(kept.ends_with(" 0 differences") || changes.is_empty()) { wrong.push(format!("{name}: {t}\n  wanted {}\n{e}", wanted.join("|"))); }
-                // Almost everything comes from the standard library: a change must not cost all the code of the workspace.
-                eprintln!("{name}: {kept}");
-            }
-            wrong
-        })).collect();
+        let all: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut wrong = vec![];
+                    while let Some((name, changes, results)) =
+                        cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        for (file, from, to) in *changes {
+                            let p = r.tree(name).join(file);
+                            let t = std::fs::read_to_string(&p).unwrap();
+                            assert!(t.contains(from), "{name}: {from}");
+                            std::fs::write(&p, t.replacen(from, to, 1)).unwrap();
+                        }
+                        let mut wanted: Vec<&str> = first.split('|').collect();
+                        for (i, v) in *results {
+                            wanted[*i] = v;
+                        }
+                        let (t, e) = run(name);
+                        let kept =
+                            e.lines().find_map(|l| l.strip_prefix("[kaochbuan] check: ")).unwrap_or("nothing kept");
+                        if t != wanted.join("|") || !(kept.ends_with(" 0 differences") || changes.is_empty()) {
+                            wrong.push(format!("{name}: {t}\n  wanted {}\n{e}", wanted.join("|")));
+                        }
+                        // Almost everything comes from the standard library: a change must not cost all the code of the workspace.
+                        eprintln!("{name}: {kept}");
+                    }
+                    wrong
+                })
+            })
+            .collect();
         all.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

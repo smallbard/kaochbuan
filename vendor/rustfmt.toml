@@ -1,0 +1,2 @@
+# Kept as in rust-analyzer, to compare the copies with the original.
+disable_all_formatting = true

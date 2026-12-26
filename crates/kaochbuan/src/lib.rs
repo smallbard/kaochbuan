@@ -11,31 +11,31 @@ pub mod depend;
 mod elaborate;
 mod fast;
 mod ffi;
-mod simd;
-mod sync;
 mod find;
 pub mod il;
 mod interp;
 mod intrinsics;
 mod jit;
+pub mod last;
 mod layout;
 mod libs;
 mod lower;
 mod macros;
-pub mod last;
 pub mod memory;
 pub mod names;
 mod opt;
 #[cfg(test)]
 mod passes;
-pub mod project;
 pub mod prepare;
+pub mod project;
 pub mod reload;
-pub mod signal;
 #[cfg(test)]
 mod scalars;
 mod shims;
+pub mod signal;
+mod simd;
 mod source;
+mod sync;
 mod ty;
 
 pub use interp::{Fault, Machine};
@@ -43,7 +43,9 @@ pub use jit::settle;
 pub use libs::included;
 
 /// Thread able to go through rust-analyzer, which is recursive, or to run a program: large stack, reserved but not used.
-pub fn deep_thread(name: &str) -> std::thread::Builder { std::thread::Builder::new().name(name.into()).stack_size(1 << 30) }
+pub fn deep_thread(name: &str) -> std::thread::Builder {
+    std::thread::Builder::new().name(name.into()).stack_size(1 << 30)
+}
 
 /// Error message: construct outside the current scope, or internal inconsistency.
 pub type Res<T> = Result<T, String>;

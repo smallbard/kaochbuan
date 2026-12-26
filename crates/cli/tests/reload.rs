@@ -1,7 +1,11 @@
 //! Reloading a running program, rule by rule (see the table of ADR 0001).
 mod common;
 
-use std::{process::{Child, Stdio}, sync::mpsc::Receiver, time::{Duration, Instant}};
+use std::{
+    process::{Child, Stdio},
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
 
 use common::{Sample, follow};
 
@@ -25,8 +29,17 @@ pub fn turn(e: &mut State) -> String { e.n += STEP; suffix(e.n) }
 fn suffix(n: u32) -> String { format!("v1 {}", n * 0) }
 "#;
 
-struct Live { sample: Sample, child: Child, lines: Receiver<String> }
-impl Drop for Live { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+struct Live {
+    sample: Sample,
+    child: Child,
+    lines: Receiver<String>,
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 impl Live {
     fn start(name: &str, main: &str, game: &str) -> Live {
         let sample = Sample::program(&format!("reload-{name}"), main);
@@ -38,15 +51,23 @@ impl Live {
         let end = Instant::now() + Duration::from_secs(60);
         let mut seen = vec![];
         while let Ok(l) = self.lines.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            if l.contains(what) { return; }
+            if l.contains(what) {
+                return;
+            }
             assert!(!l.contains("restarting") || what.contains("v6 9"), "`{l}` while waiting for `{what}`");
-            if std::env::var_os("KAO_TEST_LOG").is_some() { eprintln!("{l}"); }
+            if std::env::var_os("KAO_TEST_LOG").is_some() {
+                eprintln!("{l}");
+            }
             seen.push(l);
         }
         panic!("`{what}` never appeared; last lines: {:#?}", &seen[seen.len().saturating_sub(8)..]);
     }
-    fn save(&self, text: &str) { self.write("game.rs", text); }
-    fn write(&self, file: &str, text: &str) { self.sample.write(&format!("src/{file}"), text); }
+    fn save(&self, text: &str) {
+        self.write("game.rs", text);
+    }
+    fn write(&self, file: &str, text: &str) {
+        self.sample.write(&format!("src/{file}"), text);
+    }
 }
 
 #[test]
@@ -58,7 +79,10 @@ fn every_rule_of_the_table() {
     p.save(&s);
     p.expect("v2 0 f=5");
     // Signature, with the caller.
-    s = s.replace("fn suffix(n: u32)", "fn suffix(n: u64)").replace("suffix(e.n)", "suffix(e.n as u64)").replace("v2", "v3");
+    s = s
+        .replace("fn suffix(n: u32)", "fn suffix(n: u64)")
+        .replace("suffix(e.n)", "suffix(e.n as u64)")
+        .replace("v2", "v3");
     p.save(&s);
     p.expect("v3 0 f=5");
     // Constant.
@@ -117,8 +141,17 @@ fn suffix(n: &[u32]) -> String { let f = |x: &u32| x + 0; format!("v1 {:?}", n.i
     p.expect("): turn");
     p.expect("v2 [4, 1, 2, 3, 5, 6, 7] late");
     // Methods, module, constant, macro and inner function.
-    for (from, to, seen) in [("S.a()", "S.c()", "v3 ["), ("inside", "outside", "v4 ["), ("k()", "kk()", "v5 ["), ("(m)", "(mm)", "v6 ["), ("inner", "local", "v7 [")] {
-        s = s.replace(from, to).replace("fn a(", if from == "S.a()" { "fn c(" } else { "fn a(" }).replace(" m()", if from == "(m)" { " mm()" } else { " m()" });
+    for (from, to, seen) in [
+        ("S.a()", "S.c()", "v3 ["),
+        ("inside", "outside", "v4 ["),
+        ("k()", "kk()", "v5 ["),
+        ("(m)", "(mm)", "v6 ["),
+        ("inner", "local", "v7 ["),
+    ] {
+        s = s
+            .replace(from, to)
+            .replace("fn a(", if from == "S.a()" { "fn c(" } else { "fn a(" })
+            .replace(" m()", if from == "(m)" { " mm()" } else { " m()" });
         let old = format!("v{}", seen[1..2].parse::<u32>().unwrap() - 1);
         s = s.replace(&old, &seen[..2]);
         p.save(&s);
@@ -189,7 +222,9 @@ fn main() {
     loop { println!("{}", game::turn()); std::thread::sleep(std::time::Duration::from_millis(5)); }
 }
 "#;
-    let game = |v: u32, k: u64| format!(r#"
+    let game = |v: u32, k: u64| {
+        format!(
+            r#"
 trait Q {{ fn q(&self, n: u64) -> u64; }}
 struct A; struct B;
 impl Q for A {{ fn q(&self, n: u64) -> u64 {{ leaf(n) }} }}
@@ -197,7 +232,9 @@ impl Q for B {{ fn q(&self, n: u64) -> u64 {{ leaf(n) + {k} - {k} }} }}
 fn leaf(n: u64) -> u64 {{ let mut s = 0; let mut i = 0; while i < n % 3 + 1 {{ s += {k}; i += 1; }} s / (n % 3 + 1) }}
 fn tree(n: u64, q: &[&dyn Q; 2]) -> u64 {{ if n == 0 {{ q[0].q(n) }} else {{ let a = tree(n - 1, q); let b = tree(n - 1, q); if n % 2 == 0 {{ a.max(b) }} else {{ q[(n % 2) as usize].q(n) }} }} }}
 pub fn turn() -> String {{ format!("v{v} {{}}", tree(9, &[&A, &B])) }}
-"#);
+"#
+        )
+    };
     let p = Live::start("calls", main, &game(1, 1));
     p.expect("v1 1");
     for i in 2..12u32 {
@@ -254,7 +291,10 @@ fn async_bodies() {
     p.save(&s);
     p.expect("task t2 0");
     // A body awaited by others, with a larger layout: the new futures change.
-    s = s.replace("pause().await; format!(\"v1 {}\", n * 0)", "let t = [n; 40]; pause().await; format!(\"v2 {}\", t.len())");
+    s = s.replace(
+        "pause().await; format!(\"v1 {}\", n * 0)",
+        "let t = [n; 40]; pause().await; format!(\"v2 {}\", t.len())",
+    );
     p.save(&s);
     p.expect("the old code of middle");
     p.expect("v2 40! | late");
@@ -262,7 +302,9 @@ fn async_bodies() {
     // The future suspended since the beginning finishes on the old code.
     p.expect("old v1 0!");
     // `inner` is awaited by a task that never ends: the task keeps the old version.
-    s = s.replace("pause().await; n + 1", "let t = [n; 9]; pause().await; pause().await; t[8] + 1000").replace("t2", "t3");
+    s = s
+        .replace("pause().await; n + 1", "let t = [n; 9]; pause().await; pause().await; t[8] + 1000")
+        .replace("t2", "t3");
     p.save(&s);
     p.expect("the old code of inner");
     p.expect("task t3 0");
@@ -304,7 +346,9 @@ fn commands_keep_running_across_reloads() {
         p.save(&LAUNCH.replace("v1", &format!("v{n}")));
         p.expect(&format!("v{n} late"));
         // No thread stayed blocked, and each one takes the new code.
-        for k in 0..4 { p.expect(&format!("back{k} child-v{n}+{k}")); }
+        for k in 0..4 {
+            p.expect(&format!("back{k} child-v{n}+{k}"));
+        }
     }
     p.expect("long done-v7");
 }
@@ -327,7 +371,9 @@ fn main() {
 "#;
     let mut p = Live::start("signal", main, "pub fn ready() -> &'static str { \"ready\" }\n");
     p.expect("ready");
-    unsafe { libc::kill(p.child.id() as i32, libc::SIGINT); }
+    unsafe {
+        libc::kill(p.child.id() as i32, libc::SIGINT);
+    }
     p.expect("goodbye");
     assert_eq!(p.child.wait().unwrap().code(), Some(130));
 }
@@ -335,11 +381,23 @@ fn main() {
 /// An error of the machine in a thread of the program is printed and stops the program, which would otherwise wait for it.
 #[test]
 fn an_error_in_a_thread_is_reported() {
-    let p = Sample::program("thread", "unsafe extern \"C\" { fn kao_missing(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let guard = t.clone(); std::thread::spawn(move || { unsafe { kao_missing() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(guard); }\n");
-    let mut c = p.kaochbuan(&["run", "--quiet", "--no-check"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let p = Sample::program(
+        "thread",
+        "unsafe extern \"C\" { fn kao_missing(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let guard = t.clone(); std::thread::spawn(move || { unsafe { kao_missing() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(guard); }\n",
+    );
+    let mut c =
+        p.kaochbuan(&["run", "--quiet", "--no-check"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
-    let code = loop { if let Some(s) = c.try_wait().unwrap() { break s.code(); }
-        if Instant::now() > end { let _ = c.kill(); break None; } std::thread::sleep(Duration::from_millis(20)); };
+    let code = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break s.code();
+        }
+        if Instant::now() > end {
+            let _ = c.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let mut text = String::new();
     std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut text).unwrap();
     assert_eq!(code, Some(1), "{text}");

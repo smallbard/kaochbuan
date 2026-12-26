@@ -1,7 +1,10 @@
 //! Native bridge: call, `dyn Trait` called back, panic in each direction (step 2 of ADR 0001).
 mod common;
 
-use std::{path::Path, process::{Command, Output}};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
 
 use common::{Sample, alone, kaochbuan, text};
 
@@ -67,15 +70,27 @@ fn main() {
 "#;
 
 fn run(dir: &Path, secs: &str) -> Output {
-    kaochbuan().args(["run", "--native", "fastlib"]).arg(dir).args(["--", secs]).env("KAO_BRIDGE_LOG", "1").env("MALLOC_PERTURB_", "170").output().unwrap()
+    kaochbuan()
+        .args(["run", "--native", "fastlib"])
+        .arg(dir)
+        .args(["--", secs])
+        .env("KAO_BRIDGE_LOG", "1")
+        .env("MALLOC_PERTURB_", "170")
+        .output()
+        .unwrap()
 }
 
 #[test]
 fn call_callback_and_panics() {
-    let p = Sample::new("bridge", &[
-        ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")), ("app/src/main.rs", MAIN),
-        ("fastlib/Cargo.toml", &alone("fastlib", "")), ("fastlib/src/lib.rs", LIB),
-    ]);
+    let p = Sample::new(
+        "bridge",
+        &[
+            ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")),
+            ("app/src/main.rs", MAIN),
+            ("fastlib/Cargo.toml", &alone("fastlib", "")),
+            ("fastlib/src/lib.rs", LIB),
+        ],
+    );
     let app = p.dir.join("app");
     let native = Command::new("cargo").args(["run", "--offline", "-q", "--", "0"]).current_dir(&app).output().unwrap();
     assert!(native.status.success(), "{}", text(&native.stderr));
@@ -84,7 +99,9 @@ fn call_callback_and_panics() {
         let vm = run(&app, secs);
         let log = text(&vm.stderr);
         assert_eq!(text(&vm.stdout), text(&native.stdout), "run {turn}: {log}");
-        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard", "widest"] { assert!(log.contains(&format!("{f} is now native")), "run {turn}, {f}: {log}"); }
+        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard", "widest"] {
+            assert!(log.contains(&format!("{f} is now native")), "run {turn}, {f}: {log}");
+        }
         assert!(!log.contains("private is now native"), "{log}");
         assert!(turn == 0 || !log.contains("remains interpreted") || log.contains("mutable static N"), "{log}");
     }
@@ -94,17 +111,36 @@ fn call_callback_and_panics() {
 #[test]
 fn failure_is_reported() {
     use std::os::unix::fs::PermissionsExt;
-    let p = Sample::new("bridge-failure", &[
-        ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")),
-        ("app/src/main.rs", "fn main() { let t = std::time::Instant::now(); let mut n = 0u64; while t.elapsed().as_secs() < 3 { n = fastlib::mix(n); } println!(\"{}\", n != 1); }\n"),
-        ("fastlib/Cargo.toml", &alone("fastlib", "")), ("fastlib/src/lib.rs", "pub fn mix(n: u64) -> u64 { (0..50).fold(n, |a, b| a.rotate_left(5) ^ b) }\n"),
-        // The bridges are the only ones compiled with this option.
-        ("bin/cargo", &format!("#!/bin/sh\ncase \"$*\" in *message-format=short*) echo 'error: no bridge today' >&2; exit 1;; esac\nexec '{}' \"$@\"\n", env!("CARGO"))),
-    ]);
+    let p = Sample::new(
+        "bridge-failure",
+        &[
+            ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")),
+            (
+                "app/src/main.rs",
+                "fn main() { let t = std::time::Instant::now(); let mut n = 0u64; while t.elapsed().as_secs() < 3 { n = fastlib::mix(n); } println!(\"{}\", n != 1); }\n",
+            ),
+            ("fastlib/Cargo.toml", &alone("fastlib", "")),
+            ("fastlib/src/lib.rs", "pub fn mix(n: u64) -> u64 { (0..50).fold(n, |a, b| a.rotate_left(5) ^ b) }\n"),
+            // The bridges are the only ones compiled with this option.
+            (
+                "bin/cargo",
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in *message-format=short*) echo 'error: no bridge today' >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+                    env!("CARGO")
+                ),
+            ),
+        ],
+    );
     let bin = p.dir.join("bin");
     std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let vm = kaochbuan().args(["run", "--no-check", "--native", "fastlib"]).arg(p.dir.join("app")).env("PATH", path).env_remove("KAO_BRIDGE_LOG").output().unwrap();
+    let vm = kaochbuan()
+        .args(["run", "--no-check", "--native", "fastlib"])
+        .arg(p.dir.join("app"))
+        .env("PATH", path)
+        .env_remove("KAO_BRIDGE_LOG")
+        .output()
+        .unwrap();
     let log = text(&vm.stderr);
     assert_eq!(text(&vm.stdout), "true\n", "{log}");
     assert!(log.contains("remain interpreted: compiling the bridge: error: no bridge today"), "{log}");

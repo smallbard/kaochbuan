@@ -41,10 +41,17 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
             anyhow::ensure!(mir.contains(&format!("{}", 1000 + i * 10)), "stale MIR for {}", s.name);
             let after = lower_all(&db, false).failures();
             anyhow::ensure!(after == baseline, "MIR failures: {baseline} -> {after}");
-            if i > 0 { one.push(first); whole.push(t.stop()); }
+            if i > 0 {
+                one.push(first);
+                whole.push(t.stop());
+            }
         }
-        println!("  {:<40}\n    MIR of the function   {}\n    + the whole workspace {}",
-            s.name, summary(&one), summary(&whole));
+        println!(
+            "  {:<40}\n    MIR of the function   {}\n    + the whole workspace {}",
+            s.name,
+            summary(&one),
+            summary(&whole)
+        );
         let mut change = ChangeWithProcMacros::default();
         change.change_file(file_id, Some(file.original.clone()));
         db.apply_change(change);
@@ -67,9 +74,13 @@ fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyho
         let mut found = None;
         for krate in Crate::all(db).into_iter().filter(|k| k.origin(db).is_local()) {
             for module in krate.modules(db) {
-                if module.definition_source_file_id(db).original_file(db).file_id(db) != file { continue; }
+                if module.definition_source_file_id(db).original_file(db).file_id(db) != file {
+                    continue;
+                }
                 for f in functions(db, module) {
-                    if f.name(db).as_str() == name { found.get_or_insert(f); }
+                    if f.name(db).as_str() == name {
+                        found.get_or_insert(f);
+                    }
                 }
             }
         }
@@ -82,7 +93,13 @@ fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyho
 }
 
 pub fn functions(db: &RootDatabase, module: hir::Module) -> Vec<hir::Function> {
-    bodies(db, module).into_iter().filter_map(|b| match b { DefWithBody::Function(f) => Some(f), _ => None }).collect()
+    bodies(db, module)
+        .into_iter()
+        .filter_map(|b| match b {
+            DefWithBody::Function(f) => Some(f),
+            _ => None,
+        })
+        .collect()
 }
 
 fn bodies(db: &RootDatabase, module: hir::Module) -> Vec<DefWithBody> {
@@ -92,10 +109,14 @@ fn bodies(db: &RootDatabase, module: hir::Module) -> Vec<DefWithBody> {
         AssocItem::Const(c) if c.has_body(db) => out.push(DefWithBody::from(c)),
         _ => {}
     };
-    for imp in module.impl_defs(db) { imp.items(db).into_iter().for_each(&mut assoc); }
+    for imp in module.impl_defs(db) {
+        imp.items(db).into_iter().for_each(&mut assoc);
+    }
     let decls = module.declarations(db);
     for d in &decls {
-        if let ModuleDef::Trait(t) = d { t.items(db).into_iter().for_each(&mut assoc); }
+        if let ModuleDef::Trait(t) = d {
+            t.items(db).into_iter().for_each(&mut assoc);
+        }
     }
     for d in decls {
         match d {
@@ -109,26 +130,44 @@ fn bodies(db: &RootDatabase, module: hir::Module) -> Vec<DefWithBody> {
 }
 
 #[derive(Default)]
-struct Report { ok: usize, closures: usize, by_crate: BTreeMap<String, (usize, usize)>, errors: BTreeMap<String, (usize, String)> }
+struct Report {
+    ok: usize,
+    closures: usize,
+    by_crate: BTreeMap<String, (usize, usize)>,
+    errors: BTreeMap<String, (usize, String)>,
+}
 
 impl Report {
-    fn failures(&self) -> usize { self.errors.values().map(|e| e.0).sum() }
+    fn failures(&self) -> usize {
+        self.errors.values().map(|e| e.0).sum()
+    }
     fn fail(&mut self, db: &RootDatabase, def: DefWithBody, e: String) {
         // Groups by error variant, without the details.
-        let kind = if e.contains("NotSupported") { e.chars().take(70).collect::<String>() }
-            else { e.split(['{', '(', '\n']).next().unwrap_or("").trim().to_owned() };
+        let kind = if e.contains("NotSupported") {
+            e.chars().take(70).collect::<String>()
+        } else {
+            e.split(['{', '(', '\n']).next().unwrap_or("").trim().to_owned()
+        };
         let name = def.name(db).map_or("_".into(), |n| n.as_str().to_owned());
         let at = format!("{}::{name}", def.module(db).krate(db).display_name(db).map_or("?".into(), |n| n.to_string()));
         self.errors.entry(kind).or_insert((0, at)).0 += 1;
     }
     fn print(&self, label: &str) {
         let total = self.ok + self.failures();
-        println!("  {label}: {total} bodies ({} of them closures), {} failures ({:.2}%)",
-            self.closures, self.failures(), 100.0 * self.failures() as f64 / total.max(1) as f64);
-        for (kind, (n, example)) in &self.errors { println!("    {n:>5} × {kind}   e.g. {example}"); }
+        println!(
+            "  {label}: {total} bodies ({} of them closures), {} failures ({:.2}%)",
+            self.closures,
+            self.failures(),
+            100.0 * self.failures() as f64 / total.max(1) as f64
+        );
+        for (kind, (n, example)) in &self.errors {
+            println!("    {n:>5} × {kind}   e.g. {example}");
+        }
         let mut worst: Vec<_> = self.by_crate.iter().filter(|(_, v)| v.1 > 0).collect();
         worst.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
-        for (k, (n, bad)) in worst.into_iter().take(8) { println!("      {k:<24} {bad}/{n}"); }
+        for (k, (n, bad)) in worst.into_iter().take(8) {
+            println!("      {k:<24} {bad}/{n}");
+        }
     }
 }
 
@@ -149,7 +188,10 @@ fn lower_all(db: &RootDatabase, deps: bool) -> Report {
                         while let Some(c) = todo.pop() {
                             r.closures += 1;
                             match db.mir_body_for_closure(c) {
-                                Ok(b) => { r.ok += 1; todo.extend(b.closures.iter().copied()); }
+                                Ok(b) => {
+                                    r.ok += 1;
+                                    todo.extend(b.closures.iter().copied());
+                                }
                                 Err(e) => r.fail(db, def, format!("closure: {e:?}")),
                             }
                         }
@@ -159,7 +201,8 @@ fn lower_all(db: &RootDatabase, deps: bool) -> Report {
                 let bad = r.failures() - before;
                 let n = r.ok + r.failures() - count;
                 let c = r.by_crate.entry(name.clone()).or_default();
-                c.0 += n; c.1 += bad;
+                c.0 += n;
+                c.1 += bad;
             }
         }
         r

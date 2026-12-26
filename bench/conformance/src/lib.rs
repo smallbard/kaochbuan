@@ -6,23 +6,42 @@ pub mod speed;
 
 pub type Out = [u64; 32];
 
-pub struct T { n: Cell<usize>, v: [Cell<u64>; 32] }
+pub struct T {
+    n: Cell<usize>,
+    v: [Cell<u64>; 32],
+}
 impl T {
-    pub fn new() -> T { T { n: Cell::new(0), v: [const { Cell::new(0) }; 32] } }
-    pub fn p(&self, x: u64) { self.v[self.n.get()].set(x); self.n.set(self.n.get() + 1); }
+    pub fn new() -> T {
+        T { n: Cell::new(0), v: [const { Cell::new(0) }; 32] }
+    }
+    pub fn p(&self, x: u64) {
+        self.v[self.n.get()].set(x);
+        self.n.set(self.n.get() + 1);
+    }
     pub fn out(&self) -> Out {
         let mut o = [0; 32];
         let mut i = 0;
-        while i < 32 { o[i] = self.v[i].get(); i += 1; }
+        while i < 32 {
+            o[i] = self.v[i].get();
+            i += 1;
+        }
         o
     }
 }
 /// Records its number when it is dropped.
 pub struct D<'a>(pub &'a T, pub u64);
 /// Digest of many values: the trace keeps only 32 of them.
-    pub struct H(pub Cell<u64>);
-    impl H { pub fn p(&self, x: u64) { self.0.set(self.0.get().wrapping_mul(1_000_003).wrapping_add(x)); } }
-    impl Drop for D<'_> { fn drop(&mut self) { self.0.p(self.1); } }
+pub struct H(pub Cell<u64>);
+impl H {
+    pub fn p(&self, x: u64) {
+        self.0.set(self.0.get().wrapping_mul(1_000_003).wrapping_add(x));
+    }
+}
+impl Drop for D<'_> {
+    fn drop(&mut self) {
+        self.0.p(self.1);
+    }
+}
 
 macro_rules! cases {
     ($($m:ident { $($name:ident => |$t:ident| $body:block)* })*) => {
@@ -37,80 +56,321 @@ macro_rules! cases {
 
 pub mod support {
     use super::*;
-    pub trait Shape { fn area(&self) -> u64; fn twice(&self) -> u64 { self.area() * 2 } }
+    pub trait Shape {
+        fn area(&self) -> u64;
+        fn twice(&self) -> u64 {
+            self.area() * 2
+        }
+    }
     pub struct Sq(pub u64);
     pub struct Re(pub u64, pub u64);
-    impl Shape for Sq { fn area(&self) -> u64 { self.0 * self.0 } }
-    impl Shape for Re { fn area(&self) -> u64 { self.0 * self.1 } fn twice(&self) -> u64 { 7 } }
-    pub fn stat<S: Shape>(s: &S) -> u64 { s.twice() }
-    pub fn dynamic(s: &dyn Shape) -> u64 { s.twice() }
-    pub trait Assoc { type O: Into<u64>; const K: u64; fn get(self) -> Self::O; }
-    impl Assoc for u8 { type O = u32; const K: u64 = 3; fn get(self) -> u32 { self as u32 + 1 } }
-    impl Assoc for bool { type O = u8; const K: u64 = 9; fn get(self) -> u8 { self as u8 } }
-    pub fn assoc<A: Assoc>(a: A) -> u64 { a.get().into() * A::K }
+    impl Shape for Sq {
+        fn area(&self) -> u64 {
+            self.0 * self.0
+        }
+    }
+    impl Shape for Re {
+        fn area(&self) -> u64 {
+            self.0 * self.1
+        }
+        fn twice(&self) -> u64 {
+            7
+        }
+    }
+    pub fn stat<S: Shape>(s: &S) -> u64 {
+        s.twice()
+    }
+    pub fn dynamic(s: &dyn Shape) -> u64 {
+        s.twice()
+    }
+    pub trait Assoc {
+        type O: Into<u64>;
+        const K: u64;
+        fn get(self) -> Self::O;
+    }
+    impl Assoc for u8 {
+        type O = u32;
+        const K: u64 = 3;
+        fn get(self) -> u32 {
+            self as u32 + 1
+        }
+    }
+    impl Assoc for bool {
+        type O = u8;
+        const K: u64 = 9;
+        fn get(self) -> u8 {
+            self as u8
+        }
+    }
+    pub fn assoc<A: Assoc>(a: A) -> u64 {
+        a.get().into() * A::K
+    }
     pub struct M(pub u64);
-    impl std::ops::Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
-    impl std::ops::AddAssign<u64> for M { fn add_assign(&mut self, o: u64) { self.0 += o; } }
-    impl std::ops::Index<usize> for M { type Output = u64; fn index(&self, i: usize) -> &u64 { &self.0 } }
-    impl std::ops::Deref for M { type Target = u64; fn deref(&self) -> &u64 { &self.0 } }
-    pub fn fails(x: u64) -> Result<u64, u8> { if x > 5 { Err(x as u8) } else { Ok(x) } }
-    pub fn question(t: &T, x: u64) -> Result<u64, u64> { let _d = D(t, 90 + x); let v = fails(x)?; t.p(v); Ok(v + 1) }
-    pub fn early(t: &T, x: u64) -> u64 { let a = D(t, 1); if x == 0 { return 10; } let b = D(t, 2); drop(a); if x == 1 { return 11; } let c = D(t, 3); 12 }
-    pub enum E { A, B(u32), C { x: u8, y: u64 } }
-    pub fn mk(t: &T, x: u64) -> D<'_> { t.p(100 + x); D(t, x) }
-    pub fn val(d: &D<'_>) -> u64 { d.1 }
-    pub struct Pair<'a> { pub b: D<'a>, pub a: D<'a> }
-    pub struct Outer<'a> { pub t: &'a T, pub i: D<'a> }
-    impl Drop for Outer<'_> { fn drop(&mut self) { self.t.p(50); } }
-    #[repr(C)] pub struct Rc_ { pub a: u8, pub b: u32, pub c: u16 }
-    pub struct Rr { pub a: u8, pub b: u32, pub c: u16, pub d: u64, pub e: u8 }
-    pub enum Niche { X(bool), Y, Z }
-    pub enum Big { P(u64, u8), Q(u16), R(Box<u8>) }
-    pub fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
-    pub fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C { move |x| g(f(x)) }
-    pub fn boxed(k: u64) -> Box<dyn FnMut(u64) -> u64> { let mut s = k; Box::new(move |x| { s += x; s }) }
-    pub fn off<A, B>(a: &A, b: &B) -> u64 { (b as *const B as usize - a as *const A as usize) as u64 }
-    #[inline(never)] pub fn same<X>(x: X) -> X { x }
-    pub trait Pick { fn pick(&self) -> u64; }
-    impl Pick for u64 { fn pick(&self) -> u64 { 1 } }
-    impl Pick for &u64 { fn pick(&self) -> u64 { 2 } }
-    pub fn caught(f: impl FnOnce()) -> bool { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() }
-    pub fn boom(t: &T) { if t.n.get() < 1000 { panic!("boom"); } }
-    pub fn boom_d(t: &T) -> D<'_> { boom(t); D(t, 99) }
+    impl std::ops::Add for M {
+        type Output = M;
+        fn add(self, o: M) -> M {
+            M(self.0 + o.0)
+        }
+    }
+    impl std::ops::AddAssign<u64> for M {
+        fn add_assign(&mut self, o: u64) {
+            self.0 += o;
+        }
+    }
+    impl std::ops::Index<usize> for M {
+        type Output = u64;
+        fn index(&self, i: usize) -> &u64 {
+            &self.0
+        }
+    }
+    impl std::ops::Deref for M {
+        type Target = u64;
+        fn deref(&self) -> &u64 {
+            &self.0
+        }
+    }
+    pub fn fails(x: u64) -> Result<u64, u8> {
+        if x > 5 { Err(x as u8) } else { Ok(x) }
+    }
+    pub fn question(t: &T, x: u64) -> Result<u64, u64> {
+        let _d = D(t, 90 + x);
+        let v = fails(x)?;
+        t.p(v);
+        Ok(v + 1)
+    }
+    pub fn early(t: &T, x: u64) -> u64 {
+        let a = D(t, 1);
+        if x == 0 {
+            return 10;
+        }
+        let b = D(t, 2);
+        drop(a);
+        if x == 1 {
+            return 11;
+        }
+        let c = D(t, 3);
+        12
+    }
+    pub enum E {
+        A,
+        B(u32),
+        C { x: u8, y: u64 },
+    }
+    pub fn mk(t: &T, x: u64) -> D<'_> {
+        t.p(100 + x);
+        D(t, x)
+    }
+    pub fn val(d: &D<'_>) -> u64 {
+        d.1
+    }
+    pub struct Pair<'a> {
+        pub b: D<'a>,
+        pub a: D<'a>,
+    }
+    pub struct Outer<'a> {
+        pub t: &'a T,
+        pub i: D<'a>,
+    }
+    impl Drop for Outer<'_> {
+        fn drop(&mut self) {
+            self.t.p(50);
+        }
+    }
+    #[repr(C)]
+    pub struct Rc_ {
+        pub a: u8,
+        pub b: u32,
+        pub c: u16,
+    }
+    pub struct Rr {
+        pub a: u8,
+        pub b: u32,
+        pub c: u16,
+        pub d: u64,
+        pub e: u8,
+    }
+    pub enum Niche {
+        X(bool),
+        Y,
+        Z,
+    }
+    pub enum Big {
+        P(u64, u8),
+        Q(u16),
+        R(Box<u8>),
+    }
+    pub fn fib(n: u64) -> u64 {
+        if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+    }
+    pub fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C {
+        move |x| g(f(x))
+    }
+    pub fn boxed(k: u64) -> Box<dyn FnMut(u64) -> u64> {
+        let mut s = k;
+        Box::new(move |x| {
+            s += x;
+            s
+        })
+    }
+    pub fn off<A, B>(a: &A, b: &B) -> u64 {
+        (b as *const B as usize - a as *const A as usize) as u64
+    }
+    #[inline(never)]
+    pub fn same<X>(x: X) -> X {
+        x
+    }
+    pub trait Pick {
+        fn pick(&self) -> u64;
+    }
+    impl Pick for u64 {
+        fn pick(&self) -> u64 {
+            1
+        }
+    }
+    impl Pick for &u64 {
+        fn pick(&self) -> u64 {
+            2
+        }
+    }
+    pub fn caught(f: impl FnOnce()) -> bool {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err()
+    }
+    pub fn boom(t: &T) {
+        if t.n.get() < 1000 {
+            panic!("boom");
+        }
+    }
+    pub fn boom_d(t: &T) -> D<'_> {
+        boom(t);
+        D(t, 99)
+    }
     /// Panics while being dropped.
     pub struct Bomb<'a>(pub &'a T, pub u64);
-    impl Drop for Bomb<'_> { fn drop(&mut self) { self.0.p(self.1); boom(self.0); } }
+    impl Drop for Bomb<'_> {
+        fn drop(&mut self) {
+            self.0.p(self.1);
+            boom(self.0);
+        }
+    }
     pub struct Bomb2<'a>(pub &'a T, pub u64, pub bool);
-    impl Drop for Bomb2<'_> { fn drop(&mut self) { self.0.p(self.1); if self.2 { boom(self.0); } } }
-    pub enum Two<'a> { Both(D<'a>, D<'a>), One(D<'a>) }
+    impl Drop for Bomb2<'_> {
+        fn drop(&mut self) {
+            self.0.p(self.1);
+            if self.2 {
+                boom(self.0);
+            }
+        }
+    }
+    pub enum Two<'a> {
+        Both(D<'a>, D<'a>),
+        One(D<'a>),
+    }
     pub struct Get<'a>(pub D<'a>);
-    impl<'a> Get<'a> { pub fn id(self, t: &'a T) -> Get<'a> { t.p(60); Get(D(t, self.0.1 + 1)) } }
-    pub struct Tail<X: ?Sized> { pub a: u8, pub b: X }
-    pub trait Pick8 { fn pick8(&self) -> u64; }
-    impl Pick8 for u8 { fn pick8(&self) -> u64 { *self as u64 } }
-    pub trait Sub_: Shape { fn sub(&self) -> u64 { self.area() + 1 } }
+    impl<'a> Get<'a> {
+        pub fn id(self, t: &'a T) -> Get<'a> {
+            t.p(60);
+            Get(D(t, self.0.1 + 1))
+        }
+    }
+    pub struct Tail<X: ?Sized> {
+        pub a: u8,
+        pub b: X,
+    }
+    pub trait Pick8 {
+        fn pick8(&self) -> u64;
+    }
+    impl Pick8 for u8 {
+        fn pick8(&self) -> u64 {
+            *self as u64
+        }
+    }
+    pub trait Sub_: Shape {
+        fn sub(&self) -> u64 {
+            self.area() + 1
+        }
+    }
     impl Sub_ for Sq {}
-    #[repr(i8)] #[derive(Clone, Copy)] pub enum Sig { A = -3, B, C = 7 }
-    pub use std::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+    #[repr(i8)]
+    #[derive(Clone, Copy)]
+    pub enum Sig {
+        A = -3,
+        B,
+        C = 7,
+    }
+    pub use std::{
+        future::Future,
+        pin::{Pin, pin},
+        task::{Context, Poll, Waker},
+    };
     /// Suspended `n` times, then returns its second value.
     pub struct Later<V>(pub u32, pub Option<V>);
-    impl<V: Unpin> Future for Later<V> { type Output = V; fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<V> { if self.0 == 0 { Poll::Ready(self.1.take().unwrap()) } else { self.0 -= 1; Poll::Pending } } }
-    pub fn later<V: Unpin>(n: u32, v: V) -> Later<V> { Later(n, Some(v)) }
-    pub fn step<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> { match f.poll(&mut Context::from_waker(Waker::noop())) { Poll::Ready(v) => Some(v), Poll::Pending => None } }
+    impl<V: Unpin> Future for Later<V> {
+        type Output = V;
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<V> {
+            if self.0 == 0 {
+                Poll::Ready(self.1.take().unwrap())
+            } else {
+                self.0 -= 1;
+                Poll::Pending
+            }
+        }
+    }
+    pub fn later<V: Unpin>(n: u32, v: V) -> Later<V> {
+        Later(n, Some(v))
+    }
+    pub fn step<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> {
+        match f.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
     /// Result, and number of calls to `poll`.
-    pub fn run<F: Future>(f: F) -> (F::Output, u64) { let mut f = pin!(f); let mut n = 1; loop { if let Some(v) = step(f.as_mut()) { return (v, n); } n += 1; } }
+    pub fn run<F: Future>(f: F) -> (F::Output, u64) {
+        let mut f = pin!(f);
+        let mut n = 1;
+        loop {
+            if let Some(v) = step(f.as_mut()) {
+                return (v, n);
+            }
+            n += 1;
+        }
+    }
     /// Digest of a separate trace.
-    pub fn apart(f: impl FnOnce(&T)) -> u64 { let t = T::new(); f(&t); t.out().iter().fold(t.n.get() as u64, |h, x| h.wrapping_mul(1_000_003).wrapping_add(*x)) }
+    pub fn apart(f: impl FnOnce(&T)) -> u64 {
+        let t = T::new();
+        f(&t);
+        t.out().iter().fold(t.n.get() as u64, |h, x| h.wrapping_mul(1_000_003).wrapping_add(*x))
+    }
     /// One value per try: the future is dropped after 0, 1, 2… `poll`, until it completes.
     pub fn abandon(t: &T, f: impl AsyncFn(&T)) {
         for n in 0..32 {
             let mut done = false;
-            let h = apart(|t| { let mut x = Box::pin(f(t)); for _ in 0..n { if step(x.as_mut()).is_some() { done = true; break; } } t.p(777); drop(x); t.p(778); });
+            let h = apart(|t| {
+                let mut x = Box::pin(f(t));
+                for _ in 0..n {
+                    if step(x.as_mut()).is_some() {
+                        done = true;
+                        break;
+                    }
+                }
+                t.p(777);
+                drop(x);
+                t.p(778);
+            });
             t.p(h);
-            if done { return; }
+            if done {
+                return;
+            }
         }
     }
-    pub fn fnv(s: &[u8]) -> u64 { let mut h = 0xcbf29ce484222325u64; for b in s { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); } h }
+    pub fn fnv(s: &[u8]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for b in s {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
 }
 
 cases! {
@@ -655,10 +915,19 @@ mod outer {
     pub mod inner {
         mod deep {
             pub(in super::super) struct Count(pub(super) u64);
-            impl Count { pub fn get(&self) -> u64 { self.0 } }
+            impl Count {
+                pub fn get(&self) -> u64 {
+                    self.0
+                }
+            }
         }
         pub(super) use deep::Count;
-        pub fn direct(n: u64) -> u64 { let Count(x) = Count(n); Count(x + 1).get() }
-        pub fn mapped(n: u64) -> u64 { [n, n].map(Count).iter().map(Count::get).sum() }
+        pub fn direct(n: u64) -> u64 {
+            let Count(x) = Count(n);
+            Count(x + 1).get()
+        }
+        pub fn mapped(n: u64) -> u64 {
+            [n, n].map(Count).iter().map(Count::get).sum()
+        }
     }
 }

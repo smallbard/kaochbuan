@@ -19,15 +19,33 @@ fn sometimes(c: bool) { let s = String::new(); if c { drop(s); } }
 fn main() {}
 "#;
 
-struct Project { front: project::Front, krate: base_db::Crate, main: vfs::FileId, dir: std::path::PathBuf }
-impl Drop for Project { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+struct Project {
+    front: project::Front,
+    krate: base_db::Crate,
+    main: vfs::FileId,
+    dir: std::path::PathBuf,
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 fn load() -> Project {
     let dir = std::env::temp_dir().join(format!("kaochbuan-passes-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"passes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"passes\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("src/main.rs"), MAIN).unwrap();
     let front = project::load(&dir).unwrap();
-    let main = front.vfs.iter().find(|(_, p)| p.to_string().ends_with("src/main.rs") && p.to_string().contains("kaochbuan-passes-")).unwrap().0;
+    let main = front
+        .vfs
+        .iter()
+        .find(|(_, p)| p.to_string().ends_with("src/main.rs") && p.to_string().contains("kaochbuan-passes-"))
+        .unwrap()
+        .0;
     let krate = *front.crates_of(&[main]).iter().next().unwrap();
     Project { front, krate, main, dir }
 }
@@ -38,14 +56,22 @@ fn passes() {
     let p = load();
     fix(&p);
     let m = Machine::new(&p.front.db, p.krate);
-    m.locked(|| { drops(&m, p.krate); futures(&m, p.krate); });
+    m.locked(|| {
+        drops(&m, p.krate);
+        futures(&m, p.krate);
+    });
 }
 
 fn function(m: &Machine<'_>, krate: base_db::Crate, n: &str) -> FunctionId {
     let map = crate_def_map(m.cx.db, krate);
-    match map[map.root].scope.get(&name(n)).take_values() { Some(ModuleDefId::FunctionId(f)) => f, o => panic!("{n}: {o:?}") }
+    match map[map.root].scope.get(&name(n)).take_values() {
+        Some(ModuleDefId::FunctionId(f)) => f,
+        o => panic!("{n}: {o:?}"),
+    }
 }
-fn body<'db>(m: &Machine<'db>, krate: base_db::Crate, n: &str) -> Body<'db> { (*m.body(Key::Item(DefWithBodyId::FunctionId(function(m, krate, n)).into()))).clone().unwrap() }
+fn body<'db>(m: &Machine<'db>, krate: base_db::Crate, n: &str) -> Body<'db> {
+    (*m.body(Key::Item(DefWithBodyId::FunctionId(function(m, krate, n)).into()))).clone().unwrap()
+}
 
 fn drops(m: &Machine<'_>, krate: base_db::Crate) {
     for (n, dropped, flag) in [("always", true, false), ("never", false, false), ("sometimes", true, true)] {
@@ -54,11 +80,23 @@ fn drops(m: &Machine<'_>, krate: base_db::Crate) {
         let (mut seen, mut todo) = (std::collections::HashSet::new(), vec![0]);
         let (mut drops, mut tests) = (0, 0);
         while let Some(i) = todo.pop() {
-            if !seen.insert(i) { continue; }
+            if !seen.insert(i) {
+                continue;
+            }
             match &b.blocks[i as usize].term {
-                Term::Drop { target, .. } => { drops += 1; todo.push(*target); }
+                Term::Drop { target, .. } => {
+                    drops += 1;
+                    todo.push(*target);
+                }
                 Term::Call { target, .. } => todo.push(*target),
-                t => { if let Term::Switch { op: Operand::Copy(p), .. } = t && p.local as usize > b.args { tests += 1; } todo.extend(t.succ()); }
+                t => {
+                    if let Term::Switch { op: Operand::Copy(p), .. } = t
+                        && p.local as usize > b.args
+                    {
+                        tests += 1;
+                    }
+                    todo.extend(t.succ());
+                }
             }
         }
         assert_eq!((drops > 0, tests > 0), (dropped, flag), "{n}: {b:?}");
@@ -68,20 +106,43 @@ fn drops(m: &Machine<'_>, krate: base_db::Crate) {
 fn futures(m: &Machine<'_>, krate: base_db::Crate) {
     let size = |n: &str, stops: usize| {
         let b = body(m, krate, n);
-        let t = b.locals.iter().map(|t| m.cx.norm(*t)).find(|t| coroutine::of(*t).is_some()).unwrap_or_else(|| panic!("no future: {b:?}"));
+        let t = b
+            .locals
+            .iter()
+            .map(|t| m.cx.norm(*t))
+            .find(|t| coroutine::of(*t).is_some())
+            .unwrap_or_else(|| panic!("no future: {b:?}"));
         let (id, by_move, _) = coroutine::of(t).unwrap();
         let c = m.cx.coroutine(id, by_move).unwrap();
         for (b, others) in [(&c.poll, 3), (&c.drop, 1)] {
             assert!(!b.blocks.iter().any(|b| matches!(b.term, Term::Yield { .. })), "{n}");
             // One entry per suspension, plus the states that every future has.
-            assert!(matches!(&b.blocks[0].term, Term::Switch { cases, .. } if cases.len() == others + stops), "{n}: {:?}", b.blocks[0].term);
+            assert!(
+                matches!(&b.blocks[0].term, Term::Switch { cases, .. } if cases.len() == others + stops),
+                "{n}: {:?}",
+                b.blocks[0].term
+            );
         }
         let l = m.cx.layout(t).unwrap();
-        let place: Vec<(u64, u64)> = m.cx.future(t).unwrap().iter().enumerate().map(|(i, t)| { let o = l.fields.offset(i).bytes(); (o, o + m.cx.layout(*t).unwrap().size.bytes()) }).collect();
+        let place: Vec<(u64, u64)> =
+            m.cx.future(t)
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let o = l.fields.offset(i).bytes();
+                    (o, o + m.cx.layout(*t).unwrap().size.bytes())
+                })
+                .collect();
         for (i, a) in place.iter().enumerate() {
             assert!(a.1 <= l.size.bytes(), "{n}: field {i} outside the future");
             for (j, b) in place.iter().enumerate().skip(i + 1) {
-                if c.clash(i, j) || i == coroutine::STATE as usize { assert!(a.1 <= b.0 || b.1 <= a.0 || a.0 == a.1 || b.0 == b.1, "{n}: fields {i} and {j}, useful together, share {a:?} and {b:?}"); }
+                if c.clash(i, j) || i == coroutine::STATE as usize {
+                    assert!(
+                        a.1 <= b.0 || b.1 <= a.0 || a.0 == a.1 || b.0 == b.1,
+                        "{n}: fields {i} and {j}, useful together, share {a:?} and {b:?}"
+                    );
+                }
             }
         }
         l.size.bytes()
@@ -108,10 +169,30 @@ fn fix(p: &Project) {
         "std::vec![vec![<#[cfg(absent)] vec![#[cfg(absent)] 1],> vec![2]]]",
     ] {
         let mut erased = false;
-        let after: String = t.chars().filter_map(|c| match c { '<' => { erased = true; None } '>' => { erased = false; None } '\n' => Some(c), _ => Some(if erased { ' ' } else { c }) }).collect();
+        let after: String = t
+            .chars()
+            .filter_map(|c| match c {
+                '<' => {
+                    erased = true;
+                    None
+                }
+                '>' => {
+                    erased = false;
+                    None
+                }
+                '\n' => Some(c),
+                _ => Some(if erased { ' ' } else { c }),
+            })
+            .collect();
         let before = t.replace(['<', '>'], "");
         assert_eq!(fix(&format!("fn f() {{ {before}; }}")), Some(format!("fn f() {{ {after}; }}")), "{before}");
     }
     // Nothing to erase: the text is left alone.
-    for t in ["fn f() { vec![1, 2]; }", "#[cfg(absent)] fn f() { vec![1]; }", "fn f() { other![#[cfg(absent)] 1]; vec![2]; }"] { assert_eq!(fix(t), None, "{t}"); }
+    for t in [
+        "fn f() { vec![1, 2]; }",
+        "#[cfg(absent)] fn f() { vec![1]; }",
+        "fn f() { other![#[cfg(absent)] 1]; vec![2]; }",
+    ] {
+        assert_eq!(fix(t), None, "{t}");
+    }
 }

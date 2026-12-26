@@ -8,9 +8,15 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     let [iterations, target, cargo_args @ ..] = rest else { bail!("cargo <iterations> <target-dir> <args...>") };
     let iterations: usize = iterations.parse()?;
     let cargo = || -> anyhow::Result<()> {
-        let out = Command::new("cargo").args(cargo_args).current_dir(project)
-            .env("CARGO_TARGET_DIR", target).output().context("cargo")?;
-        if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr)); }
+        let out = Command::new("cargo")
+            .args(cargo_args)
+            .current_dir(project)
+            .env("CARGO_TARGET_DIR", target)
+            .output()
+            .context("cargo")?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr));
+        }
         Ok(())
     };
     println!("== cargo {}", cargo_args.join(" "));
@@ -28,7 +34,9 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
             file.write(&s.edited(&file.original, i)?)?;
             let t = Clock::start();
             cargo()?;
-            if i > 0 { times.push(t.stop()); }
+            if i > 0 {
+                times.push(t.stop());
+            }
         }
         println!("  {:<40} {}", s.name, summary(&times));
     }

@@ -29,7 +29,12 @@ fn main() {
 #[test]
 fn a_fork_survives_tidying() {
     let p = Sample::program("memory", MAIN);
-    let runs: Vec<_> = [&["run"][..], &["run", "--eco"]].into_iter().map(|a| p.kaochbuan(a).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    let runs: Vec<_> = [&["run"][..], &["run", "--eco"]]
+        .into_iter()
+        .map(|a| p.kaochbuan(a).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap())
+        .collect();
     let outs: Vec<_> = runs.into_iter().map(|r| r.wait_with_output().unwrap()).collect();
-    for o in outs { assert_eq!((text(&o.stdout).as_ref(), o.status.code()), ("done true\n", Some(0)), "{}", text(&o.stderr)); }
+    for o in outs {
+        assert_eq!((text(&o.stdout).as_ref(), o.status.code()), ("done true\n", Some(0)), "{}", text(&o.stderr));
+    }
 }

@@ -2,24 +2,50 @@
 //!
 //! A function pointer of the machine is a real code address: a small "trampoline" that calls the
 //! interpreter back. Compiled code can therefore call it, and the machine finds the original function from it.
-use std::{arch::global_asm, collections::HashMap, ffi::CString, sync::{Mutex, OnceLock}};
+use std::{
+    arch::global_asm,
+    collections::HashMap,
+    ffi::CString,
+    sync::{Mutex, OnceLock},
+};
 
-use hir_ty::{layout::Layout, next_solver::{Ty, TyKind}};
+use hir_ty::{
+    layout::Layout,
+    next_solver::{Ty, TyKind},
+};
 use rustc_abi::{BackendRepr, Primitive, Scalar};
 use rustc_type_ir::inherent::IntoKind;
 
-use crate::{Res, bail, code::Entry, interp::{Fault, Handle}, ty::Cx};
+use crate::{
+    Res, bail,
+    code::Entry,
+    interp::{Fault, Handle},
+    ty::Cx,
+};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("only Linux x86-64 is supported for now");
 
 /// Registers of a call; after the call, the first two of each kind carry the result.
 #[repr(C, align(16))]
-pub struct Regs { int: [u64; 6], sse: [u128; 8], stack: *const u64, words: usize, target: usize }
+pub struct Regs {
+    int: [u64; 6],
+    sse: [u128; 8],
+    stack: *const u64,
+    words: usize,
+    target: usize,
+}
 // The assembly below writes these offsets in full.
 const _: () = {
     use std::mem::offset_of;
-    assert!(offset_of!(Regs, int) == 0 && offset_of!(Regs, sse) == 48 && offset_of!(Regs, stack) == 176 && offset_of!(Regs, words) == 184 && offset_of!(Regs, target) == 192 && size_of::<Regs>() == 208);
+    assert!(
+        offset_of!(Regs, int) == 0
+            && offset_of!(Regs, sse) == 48
+            && offset_of!(Regs, stack) == 176
+            && offset_of!(Regs, words) == 184
+            && offset_of!(Regs, target) == 192
+            && size_of::<Regs>() == 208
+    );
 };
 
 global_asm!(r#"
@@ -112,44 +138,107 @@ kao_enter:
     ret
     .cfi_endproc
 "#, called_back = sym called_back);
-unsafe extern "C" { fn kao_exit(r: *mut Regs); fn kao_enter(); }
+unsafe extern "C" {
+    fn kao_exit(r: *mut Regs);
+    fn kao_enter();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Class { Int, /// Signed integer of less than 32 bits, to be extended.
-    Signed, Sse }
+enum Class {
+    Int,
+    /// Signed integer of less than 32 bits, to be extended.
+    Signed,
+    Sse,
+}
 #[derive(Clone, Copy, Debug)]
-enum At { Int(u8), Sse(u8), Stack(u32) }
+enum At {
+    Int(u8),
+    Sse(u8),
+    Stack(u32),
+}
 /// Piece of an argument or of the result, and the register that carries it.
 #[derive(Clone, Copy, Debug)]
-struct Piece { arg: u32, off: u32, size: u32, class: Class, at: At, by_ref: bool }
+struct Piece {
+    arg: u32,
+    off: u32,
+    size: u32,
+    class: Class,
+    at: At,
+    by_ref: bool,
+}
 #[derive(Debug)]
-pub struct Sig { pieces: Vec<Piece>, sizes: Vec<usize>, ret: Vec<Piece>, ret_size: usize, sret: bool, words: usize }
+pub struct Sig {
+    pieces: Vec<Piece>,
+    sizes: Vec<usize>,
+    ret: Vec<Piece>,
+    ret_size: usize,
+    sret: bool,
+    words: usize,
+}
 
 fn scalar(s: &Scalar) -> Class {
-    match s.primitive() { Primitive::Float(_) => Class::Sse, Primitive::Int(i, true) if i.size().bytes() < 4 => Class::Signed, _ => Class::Int }
+    match s.primitive() {
+        Primitive::Float(_) => Class::Sse,
+        Primitive::Int(i, true) if i.size().bytes() < 4 => Class::Signed,
+        _ => Class::Int,
+    }
 }
 
 /// Class of each eight-byte word of a C aggregate.
 fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>; 2]) -> Res<()> {
     let l = cx.layout(t)?;
-    if l.size.bytes() == 0 { return Ok(()); }
+    if l.size.bytes() == 0 {
+        return Ok(());
+    }
     let mut put = |o: usize, c: Class| {
         let w = &mut out[(off + o) / 8];
-        *w = Some(match (*w, c) { (None | Some(Class::Sse), Class::Sse) => Class::Sse, _ => Class::Int });
+        *w = Some(match (*w, c) {
+            (None | Some(Class::Sse), Class::Sse) => Class::Sse,
+            _ => Class::Int,
+        });
     };
     let dl = cx.db.target_data_layout_or_default(cx.env.krate);
     match &l.backend_repr {
-        BackendRepr::Scalar(s) if l.size.bytes() > 8 => match s.primitive() { Primitive::Int(..) => { put(0, Class::Int); put(8, Class::Int); } p => bail!("{p:?} in a C signature") },
+        BackendRepr::Scalar(s) if l.size.bytes() > 8 => match s.primitive() {
+            Primitive::Int(..) => {
+                put(0, Class::Int);
+                put(8, Class::Int);
+            }
+            p => bail!("{p:?} in a C signature"),
+        },
         BackendRepr::Scalar(s) => put(0, scalar(s)),
-        BackendRepr::ScalarPair(a, b) => { let b_offset = a.size(dl).align_to(b.align(dl).abi); put(0, scalar(a)); put(b_offset.bytes_usize(), scalar(b)); }
+        BackendRepr::ScalarPair(a, b) => {
+            let b_offset = a.size(dl).align_to(b.align(dl).abi);
+            put(0, scalar(a));
+            put(b_offset.bytes_usize(), scalar(b));
+        }
         _ => match t.kind() {
             TyKind::Adt(a, args) if !a.is_enum() => {
-                let v = match a.def_id() { hir_def::AdtId::StructId(s) => s.into(), hir_def::AdtId::UnionId(u) => u.into(), _ => unreachable!() };
-                for i in 0..cx.field_count(v) { classify(cx, cx.field_of(v, i, args), off + l.fields.offset(i as usize).bytes_usize(), out)?; }
+                let v = match a.def_id() {
+                    hir_def::AdtId::StructId(s) => s.into(),
+                    hir_def::AdtId::UnionId(u) => u.into(),
+                    _ => unreachable!(),
+                };
+                for i in 0..cx.field_count(v) {
+                    classify(cx, cx.field_of(v, i, args), off + l.fields.offset(i as usize).bytes_usize(), out)?;
+                }
             }
-            TyKind::Tuple(ts) => for (i, t) in ts.iter().enumerate() { classify(cx, t, off + l.fields.offset(i).bytes_usize(), out)?; },
-            TyKind::Array(e, n) => { let s = cx.size(e)?; for i in 0..cx.len(n)? as usize { classify(cx, e, off + i * s, out)?; } }
-            _ => for w in off / 8..(off + l.size.bytes_usize()).div_ceil(8) { out[w] = Some(Class::Int) },
+            TyKind::Tuple(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    classify(cx, t, off + l.fields.offset(i).bytes_usize(), out)?;
+                }
+            }
+            TyKind::Array(e, n) => {
+                let s = cx.size(e)?;
+                for i in 0..cx.len(n)? as usize {
+                    classify(cx, e, off + i * s, out)?;
+                }
+            }
+            _ => {
+                for w in off / 8..(off + l.size.bytes_usize()).div_ceil(8) {
+                    out[w] = Some(Class::Int)
+                }
+            }
         },
     }
     Ok(())
@@ -159,26 +248,53 @@ fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>;
 fn pieces<'db>(cx: &Cx<'db>, t: Ty<'db>, rust: bool, ret: bool) -> Res<Option<Vec<(u32, u32, Class)>>> {
     let l: &Layout = cx.layout(t)?;
     let n = l.size.bytes() as u32;
-    if n == 0 { return Ok(Some(vec![])); }
+    if n == 0 {
+        return Ok(Some(vec![]));
+    }
     let dl = cx.db.target_data_layout_or_default(cx.env.krate);
     match &l.backend_repr {
         BackendRepr::Scalar(s) if n <= 8 => return Ok(Some(vec![(0, n, scalar(s))])),
         BackendRepr::SimdVector { .. } if n == 16 && !rust => return Ok(Some(vec![(0, 16, Class::Sse)])),
-        BackendRepr::ScalarPair(a, b) if rust => { let b_offset = a.size(dl).align_to(b.align(dl).abi); return Ok(Some(vec![(0, a.size(dl).bytes() as u32, scalar(a)), (b_offset.bytes() as u32, b.size(dl).bytes() as u32, scalar(b))])); }
+        BackendRepr::ScalarPair(a, b) if rust => {
+            let b_offset = a.size(dl).align_to(b.align(dl).abi);
+            return Ok(Some(vec![
+                (0, a.size(dl).bytes() as u32, scalar(a)),
+                (b_offset.bytes() as u32, b.size(dl).bytes() as u32, scalar(b)),
+            ]));
+        }
         _ => {}
     }
     if rust {
         // The Rust ABI is only safe here for scalars and large aggregates, passed by address.
-        if n > if ret { 32 } else { 16 } { return Ok(None); }
+        if n > if ret { 32 } else { 16 } {
+            return Ok(None);
+        }
         bail!("passing {t:?} through the Rust ABI");
     }
-    if n > 16 { return Ok(None); }
+    if n > 16 {
+        return Ok(None);
+    }
     let mut w = [None; 2];
     classify(cx, t, 0, &mut w)?;
-    w.iter().zip([0, 8]).filter(|(_, off)| *off < n).map(|(c, off)| Ok((off, (n - off).min(8), c.ok_or_else(|| format!("passing {t:?} to C: nothing but padding at offset {off}"))?))).collect::<Res<Vec<_>>>().map(Some)
+    w.iter()
+        .zip([0, 8])
+        .filter(|(_, off)| *off < n)
+        .map(|(c, off)| {
+            Ok((
+                off,
+                (n - off).min(8),
+                c.ok_or_else(|| format!("passing {t:?} to C: nothing but padding at offset {off}"))?,
+            ))
+        })
+        .collect::<Res<Vec<_>>>()
+        .map(Some)
 }
 
-fn on_stack(words: &mut u32, arg: u32, off: u32, size: u32, class: Class, by_ref: bool) -> Piece { let at = At::Stack(*words); *words += size.div_ceil(8); Piece { arg, off, size, class, at, by_ref } }
+fn on_stack(words: &mut u32, arg: u32, off: u32, size: u32, class: Class, by_ref: bool) -> Piece {
+    let at = At::Stack(*words);
+    *words += size.div_ceil(8);
+    Piece { arg, off, size, class, at, by_ref }
+}
 
 impl Sig {
     pub fn new<'db>(cx: &Cx<'db>, args: &[Ty<'db>], ret: Ty<'db>, rust: bool) -> Res<Sig> {
@@ -187,8 +303,23 @@ impl Sig {
         if !ret.is_never() {
             s.ret_size = cx.size(ret)?;
             match pieces(cx, ret, rust, true)? {
-                None => { s.sret = true; int = 1; }
-                Some(p) => { let (mut i, mut f) = (0, 0); for (off, size, class) in p { let at = if class == Class::Sse { f += 1; At::Sse(f - 1) } else { i += 1; At::Int(i - 1) }; s.ret.push(Piece { arg: 0, off, size, class, at, by_ref: false }); } }
+                None => {
+                    s.sret = true;
+                    int = 1;
+                }
+                Some(p) => {
+                    let (mut i, mut f) = (0, 0);
+                    for (off, size, class) in p {
+                        let at = if class == Class::Sse {
+                            f += 1;
+                            At::Sse(f - 1)
+                        } else {
+                            i += 1;
+                            At::Int(i - 1)
+                        };
+                        s.ret.push(Piece { arg: 0, off, size, class, at, by_ref: false });
+                    }
+                }
             }
         }
         for (a, t) in args.iter().enumerate() {
@@ -196,20 +327,58 @@ impl Sig {
             let size = cx.size(*t)?;
             s.sizes.push(size);
             match pieces(cx, *t, rust, false)? {
-                None if rust => if int < 6 { int += 1; s.pieces.push(Piece { arg, off: 0, size: 8, class: Class::Int, at: At::Int(int - 1), by_ref: true }) } else { let p = on_stack(&mut words, arg, 0, 8, Class::Int, true); s.pieces.push(p) },
+                None if rust => {
+                    if int < 6 {
+                        int += 1;
+                        s.pieces.push(Piece {
+                            arg,
+                            off: 0,
+                            size: 8,
+                            class: Class::Int,
+                            at: At::Int(int - 1),
+                            by_ref: true,
+                        })
+                    } else {
+                        let p = on_stack(&mut words, arg, 0, 8, Class::Int, true);
+                        s.pieces.push(p)
+                    }
+                }
                 None => {
-                    if cx.layout(*t)?.align.bytes() > 8 { bail!("argument {t:?} aligned on the stack"); }
-                    let p = on_stack(&mut words, arg, 0, size as u32, Class::Int, false); s.pieces.push(p);
+                    if cx.layout(*t)?.align.bytes() > 8 {
+                        bail!("argument {t:?} aligned on the stack");
+                    }
+                    let p = on_stack(&mut words, arg, 0, size as u32, Class::Int, false);
+                    s.pieces.push(p);
                 }
                 Some(p) => {
-                    let (ni, nf) = (p.iter().filter(|p| p.2 != Class::Sse).count() as u8, p.iter().filter(|p| p.2 == Class::Sse).count() as u8);
+                    let (ni, nf) = (
+                        p.iter().filter(|p| p.2 != Class::Sse).count() as u8,
+                        p.iter().filter(|p| p.2 == Class::Sse).count() as u8,
+                    );
                     // In C, an aggregate goes entirely in registers or entirely on the stack.
                     let fits = int + ni <= 6 && sse + nf <= 8;
                     // On the stack, an `i128` starts at a multiple of 16.
-                    if !fits && !rust && cx.layout(*t)?.align.bytes() > 8 { words = words.next_multiple_of(2); }
+                    if !fits && !rust && cx.layout(*t)?.align.bytes() > 8 {
+                        words = words.next_multiple_of(2);
+                    }
                     for (off, size, class) in p {
-                        let reg = if class == Class::Sse { if (fits || rust) && sse < 8 { sse += 1; Some(At::Sse(sse - 1)) } else { None } } else if (fits || rust) && int < 6 { int += 1; Some(At::Int(int - 1)) } else { None };
-                        let p = match reg { Some(at) => Piece { arg, off, size, class, at, by_ref: false }, None => on_stack(&mut words, arg, off, size, class, false) };
+                        let reg = if class == Class::Sse {
+                            if (fits || rust) && sse < 8 {
+                                sse += 1;
+                                Some(At::Sse(sse - 1))
+                            } else {
+                                None
+                            }
+                        } else if (fits || rust) && int < 6 {
+                            int += 1;
+                            Some(At::Int(int - 1))
+                        } else {
+                            None
+                        };
+                        let p = match reg {
+                            Some(at) => Piece { arg, off, size, class, at, by_ref: false },
+                            None => on_stack(&mut words, arg, off, size, class, false),
+                        };
                         s.pieces.push(p);
                     }
                 }
@@ -225,24 +394,48 @@ impl Sig {
             let mut r = Regs { int: [0; 6], sse: [0; 8], stack: std::ptr::null(), words: self.words, target };
             let mut stack = vec![0u64; self.words];
             for p in &self.pieces {
-                let s = if p.by_ref { (&raw const a[p.arg as usize]) as *const u8 } else { a[p.arg as usize].add(p.off as usize) as *const u8 };
+                let s = if p.by_ref {
+                    (&raw const a[p.arg as usize]) as *const u8
+                } else {
+                    a[p.arg as usize].add(p.off as usize) as *const u8
+                };
                 match p.at {
                     At::Int(i) => r.int[i as usize] = word(s, p),
                     At::Sse(i) => std::ptr::copy(s, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize),
-                    At::Stack(w) => if p.size <= 8 { stack[w as usize] = word(s, p) } else { std::ptr::copy(s, stack.as_mut_ptr().add(w as usize) as *mut u8, p.size as usize) },
+                    At::Stack(w) => {
+                        if p.size <= 8 {
+                            stack[w as usize] = word(s, p)
+                        } else {
+                            std::ptr::copy(s, stack.as_mut_ptr().add(w as usize) as *mut u8, p.size as usize)
+                        }
+                    }
                 }
             }
-            if self.sret { r.int[0] = d as u64; }
+            if self.sret {
+                r.int[0] = d as u64;
+            }
             r.stack = stack.as_ptr();
             m.get().outside(|| kao_exit(&mut r));
             if !self.sret {
                 for p in &self.ret {
-                    let s = match p.at { At::Int(i) => (&raw const r.int[i as usize]) as *const u8, At::Sse(i) => (&raw const r.sse[i as usize]) as *const u8, At::Stack(_) => unreachable!() };
+                    let s = match p.at {
+                        At::Int(i) => (&raw const r.int[i as usize]) as *const u8,
+                        At::Sse(i) => (&raw const r.sse[i as usize]) as *const u8,
+                        At::Stack(_) => unreachable!(),
+                    };
                     std::ptr::copy(s, d.add(p.off as usize), p.size as usize);
                 }
             }
             let t = m.get().thread();
-            match t.failed.take() { Some(Fault::Error(e)) => Err(e), Some(Fault::Panic(p)) => Err(format!("panic through a C function: {p}")), Some(Fault::Exit(c)) => { t.exiting.set(Some(c)); Err("exit".into()) } None => Ok(()) }
+            match t.failed.take() {
+                Some(Fault::Error(e)) => Err(e),
+                Some(Fault::Panic(p)) => Err(format!("panic through a C function: {p}")),
+                Some(Fault::Exit(c)) => {
+                    t.exiting.set(Some(c));
+                    Err("exit".into())
+                }
+                None => Ok(()),
+            }
         }
     }
 }
@@ -252,7 +445,11 @@ unsafe fn word(s: *const u8, p: &Piece) -> u64 {
 }
 
 /// Function of the machine as seen by compiled code.
-pub struct Callback { machine: Handle, pub entry: *const Entry<'static>, sig: Res<Sig> }
+pub struct Callback {
+    machine: Handle,
+    pub entry: *const Entry<'static>,
+    sig: Res<Sig>,
+}
 
 unsafe extern "C" fn called_back(c: *const Callback, r: *mut Regs) {
     unsafe {
@@ -262,26 +459,52 @@ unsafe extern "C" fn called_back(c: *const Callback, r: *mut Regs) {
         let done = match &c.sig {
             Err(e) => Err(Fault::Error(format!("callback impossible from compiled code: {e}"))),
             Ok(s) => {
-                let mut store: Vec<u128> = vec![0; s.sizes.iter().map(|n| n.div_ceil(16)).sum::<usize>() + s.ret_size.div_ceil(16)];
+                let mut store: Vec<u128> =
+                    vec![0; s.sizes.iter().map(|n| n.div_ceil(16)).sum::<usize>() + s.ret_size.div_ceil(16)];
                 let mut at = 0;
-                let mut a: Vec<*const u8> = s.sizes.iter().map(|n| { at += n.div_ceil(16); store.as_mut_ptr().add(at - n.div_ceil(16)) as *const u8 }).collect();
+                let mut a: Vec<*const u8> = s
+                    .sizes
+                    .iter()
+                    .map(|n| {
+                        at += n.div_ceil(16);
+                        store.as_mut_ptr().add(at - n.div_ceil(16)) as *const u8
+                    })
+                    .collect();
                 let out = if s.sret { sret } else { store.as_mut_ptr().add(at) as *mut u8 };
                 for p in &s.pieces {
-                    let v = match p.at { At::Int(i) => (&raw const r.int[i as usize]) as *const u8, At::Sse(i) => (&raw const r.sse[i as usize]) as *const u8, At::Stack(w) => r.stack.add(w as usize) as *const u8 };
-                    if p.by_ref { a[p.arg as usize] = *(v as *const *const u8); } else { std::ptr::copy(v, (a[p.arg as usize] as *mut u8).add(p.off as usize), p.size as usize); }
+                    let v = match p.at {
+                        At::Int(i) => (&raw const r.int[i as usize]) as *const u8,
+                        At::Sse(i) => (&raw const r.sse[i as usize]) as *const u8,
+                        At::Stack(w) => r.stack.add(w as usize) as *const u8,
+                    };
+                    if p.by_ref {
+                        a[p.arg as usize] = *(v as *const *const u8);
+                    } else {
+                        std::ptr::copy(v, (a[p.arg as usize] as *mut u8).add(p.off as usize), p.size as usize);
+                    }
                 }
                 let done = m.inside(|| m.exec(&*c.entry, &a, out));
                 for p in &s.ret {
                     let v = out.add(p.off as usize) as *const u8;
-                    match p.at { At::Int(i) => r.int[i as usize] = word(v, p), At::Sse(i) => { r.sse[i as usize] = 0; std::ptr::copy(v, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize) } At::Stack(_) => unreachable!() }
+                    match p.at {
+                        At::Int(i) => r.int[i as usize] = word(v, p),
+                        At::Sse(i) => {
+                            r.sse[i as usize] = 0;
+                            std::ptr::copy(v, (&raw mut r.sse[i as usize]) as *mut u8, p.size as usize)
+                        }
+                        At::Stack(_) => unreachable!(),
+                    }
                 }
-                if s.sret { r.int[0] = sret as u64; }
+                if s.sret {
+                    r.int[0] = sret as u64;
+                }
                 done
             }
         };
         if let Err(f) = done {
             // Unwinding through C is not possible: the error comes out when the native call returns.
-            r.int = [0; 6]; r.sse = [0; 8];
+            r.int = [0; 6];
+            r.sse = [0; 8];
             m.fail(f);
         }
     }
@@ -289,11 +512,23 @@ unsafe extern "C" fn called_back(c: *const Callback, r: *mut Regs) {
 
 const REGION: usize = 256 << 20;
 const HALF: usize = 64 << 10;
-struct Traps { base: usize, used: usize }
+struct Traps {
+    base: usize,
+    used: usize,
+}
 fn traps() -> &'static (usize, Mutex<Traps>) {
     static T: OnceLock<(usize, Mutex<Traps>)> = OnceLock::new();
     T.get_or_init(|| {
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), REGION, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                REGION,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
         assert!(p != libc::MAP_FAILED, "reserving the trampolines");
         (p as usize, Mutex::new(Traps { base: p as usize, used: 0 }))
     })
@@ -328,12 +563,16 @@ fn trap(c: &'static Callback) -> usize {
 }
 /// For the machine code to do the work of `entry_of` itself: start and size of the area, distance
 /// to the data, place of the function in it.
-pub fn decoder() -> [usize; 4] { [traps().0, REGION, HALF, std::mem::offset_of!(Callback, entry)] }
+pub fn decoder() -> [usize; 4] {
+    [traps().0, REGION, HALF, std::mem::offset_of!(Callback, entry)]
+}
 /// Function of the machine behind a code address, if it is a trampoline.
 #[inline]
 pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
     let base = traps().0;
-    if p.wrapping_sub(base) >= REGION { return None; }
+    if p.wrapping_sub(base) >= REGION {
+        return None;
+    }
     unsafe { Some(&*(**((p + HALF) as *const *const Callback)).entry.cast::<Entry<'db>>()) }
 }
 
@@ -342,7 +581,13 @@ pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
 pub struct Pointers(HashMap<usize, usize>);
 impl Pointers {
     pub fn get<'db>(&mut self, m: Handle, e: &'db Entry<'db>, sig: impl FnOnce() -> Res<Sig>) -> usize {
-        *self.0.entry(e as *const _ as usize).or_insert_with(|| trap(Box::leak(Box::new(Callback { machine: m, entry: (&raw const *e).cast::<Entry<'static>>(), sig: sig() }))))
+        *self.0.entry(e as *const _ as usize).or_insert_with(|| {
+            trap(Box::leak(Box::new(Callback {
+                machine: m,
+                entry: (&raw const *e).cast::<Entry<'static>>(),
+                sig: sig(),
+            })))
+        })
     }
 }
 
@@ -358,7 +603,9 @@ pub fn sig_of<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Sig> {
 pub fn symbol(name: &str) -> Option<usize> {
     // The glibc puts these functions in each binary (`libc_nonshared.a`), not in the shared object: `dlsym` does not
     // find them. Ours do the same thing.
-    unsafe extern "C" { fn at_quick_exit(f: extern "C" fn()) -> libc::c_int; }
+    unsafe extern "C" {
+        fn at_quick_exit(f: extern "C" fn()) -> libc::c_int;
+    }
     match name {
         "pthread_atfork" => return Some(libc::pthread_atfork as *const () as usize),
         "atexit" => return Some(libc::atexit as *const () as usize),

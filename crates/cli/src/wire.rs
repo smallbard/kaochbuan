@@ -1,15 +1,36 @@
 //! Exchanges between clients, service and bases, over Unix sockets: a request is a sequence of fields, along with the
 //! descriptors that the session must take over. The answers are lines of text.
-use std::{ffi::OsString, io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::{ffi::{OsStrExt, OsStringExt}, net::UnixStream}}, path::PathBuf, time::{Duration, Instant}};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            net::UnixStream,
+        },
+    },
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// What a client asks. The version comes before everything that could change from one version to the next.
-pub struct Request { pub verb: String, /// See `service::stamp`.
-    pub stamp: String, /// For `run`.
-    pub program: Option<Program> }
+pub struct Request {
+    pub verb: String,
+    /// See `service::stamp`.
+    pub stamp: String,
+    /// For `run`.
+    pub program: Option<Program>,
+}
 /// A program to run, as its client sees it.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Program { pub project: PathBuf, /// Those of the client, options included.
-    pub args: Vec<String>, pub cwd: PathBuf, pub env: Vec<(OsString, OsString)> }
+pub struct Program {
+    pub project: PathBuf,
+    /// Those of the client, options included.
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(OsString, OsString)>,
+}
 impl Request {
     /// Fields: verb, version, then for `run` the project, the number of arguments, the arguments, the current folder and the
     /// environment.
@@ -35,13 +56,22 @@ impl Program {
         let project = OsString::from_vec(f.next()?).into();
         let n: usize = String::from_utf8(f.next()?).ok()?.parse().ok()?;
         let args: Vec<_> = f.by_ref().take(n).map(|a| String::from_utf8_lossy(&a).into_owned()).collect();
-        if args.len() < n { return None; }
+        if args.len() < n {
+            return None;
+        }
         let cwd = OsString::from_vec(f.next()?).into();
-        let env = f.filter_map(|v| { let i = v.iter().position(|b| *b == b'=')?; Some((OsString::from_vec(v[..i].to_vec()), OsString::from_vec(v[i + 1..].to_vec()))) }).collect();
+        let env = f
+            .filter_map(|v| {
+                let i = v.iter().position(|b| *b == b'=')?;
+                Some((OsString::from_vec(v[..i].to_vec()), OsString::from_vec(v[i + 1..].to_vec())))
+            })
+            .collect();
         Some(Program { project, args, cwd, env })
     }
     /// Name given by `--bin`.
-    pub fn bin(&self) -> Option<&str> { self.args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str) }
+    pub fn bin(&self) -> Option<&str> {
+        self.args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str)
+    }
 }
 
 /// More than any real environment; protects from a client that would speak another language.
@@ -52,7 +82,10 @@ const FDS: usize = 8;
 pub fn send(s: &UnixStream, fields: &[Vec<u8>], fds: &[RawFd]) -> io::Result<()> {
     assert!(fds.len() <= FDS);
     let mut b = vec![0; 8];
-    for f in fields { b.extend((f.len() as u32).to_ne_bytes()); b.extend(f); }
+    for f in fields {
+        b.extend((f.len() as u32).to_ne_bytes());
+        b.extend(f);
+    }
     let n = (b.len() - 8) as u64;
     b[..8].copy_from_slice(&n.to_ne_bytes());
     let mut control = [0u64; 16];
@@ -64,12 +97,15 @@ pub fn send(s: &UnixStream, fields: &[Vec<u8>], fds: &[RawFd]) -> io::Result<()>
             let size = size_of_val(fds) as u32;
             (m.msg_control, m.msg_controllen) = (control.as_mut_ptr() as *mut _, libc::CMSG_SPACE(size) as _);
             let c = libc::CMSG_FIRSTHDR(&m);
-            ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) = (libc::SOL_SOCKET, libc::SCM_RIGHTS, libc::CMSG_LEN(size) as _);
+            ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) =
+                (libc::SOL_SOCKET, libc::SCM_RIGHTS, libc::CMSG_LEN(size) as _);
             std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(c), size as usize);
         }
         libc::sendmsg(s.as_raw_fd(), &m, libc::MSG_NOSIGNAL)
     };
-    if sent <= 0 { return Err(io::Error::last_os_error()); }
+    if sent <= 0 {
+        return Err(io::Error::last_os_error());
+    }
     let mut s = s;
     s.write_all(&b[sent as usize..])
 }
@@ -82,20 +118,27 @@ pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)
     let n = unsafe {
         let mut iov = libc::iovec { iov_base: head.as_mut_ptr() as *mut _, iov_len: head.len() };
         let mut m: libc::msghdr = std::mem::zeroed();
-        (m.msg_iov, m.msg_iovlen, m.msg_control, m.msg_controllen) = (&mut iov, 1, control.as_mut_ptr() as *mut _, size_of_val(&control) as _);
+        (m.msg_iov, m.msg_iovlen, m.msg_control, m.msg_controllen) =
+            (&mut iov, 1, control.as_mut_ptr() as *mut _, size_of_val(&control) as _);
         let n = libc::recvmsg(s.as_raw_fd(), &mut m, libc::MSG_CMSG_CLOEXEC);
         let mut c = libc::CMSG_FIRSTHDR(&m);
         while n > 0 && !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
-                for i in 0..count { fds.push(OwnedFd::from_raw_fd((libc::CMSG_DATA(c) as *const RawFd).add(i).read_unaligned())); }
+                for i in 0..count {
+                    fds.push(OwnedFd::from_raw_fd((libc::CMSG_DATA(c) as *const RawFd).add(i).read_unaligned()));
+                }
             }
             c = libc::CMSG_NXTHDR(&m, c);
         }
         n
     };
-    if n < 0 { return Err(io::Error::last_os_error()); }
-    if n == 0 { return Ok(None); }
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Ok(None);
+    }
     let mut s = s;
     s.read_exact(&mut head[n as usize..])?;
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed request");
@@ -113,18 +156,28 @@ pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)
 }
 
 /// One line of answer. The client may be gone.
-pub fn say(s: &UnixStream, line: &str) { let mut s = s; let _ = s.write_all(format!("{}\n", line.replace('\n', "\u{1f}")).as_bytes()); }
+pub fn say(s: &UnixStream, line: &str) {
+    let mut s = s;
+    let _ = s.write_all(format!("{}\n", line.replace('\n', "\u{1f}")).as_bytes());
+}
 
 /// Waits for one of these descriptors to be readable or closed. Empty: the delay ran out, and nothing else.
 pub fn wait(fds: &[RawFd], delay: Option<Duration>) -> io::Result<Vec<RawFd>> {
     let end = delay.map(|d| Instant::now() + d);
-    let mut p: Vec<libc::pollfd> = fds.iter().map(|f| libc::pollfd { fd: *f, events: libc::POLLIN, revents: 0 }).collect();
+    let mut p: Vec<libc::pollfd> =
+        fds.iter().map(|f| libc::pollfd { fd: *f, events: libc::POLLIN, revents: 0 }).collect();
     loop {
         // Rounded up: a delay of less than a millisecond must not become a busy loop.
-        let left = end.map_or(-1, |e| e.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32);
-        if unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, left) } >= 0 { return Ok(p.iter().filter(|p| p.revents != 0).map(|p| p.fd).collect()); }
+        let left = end.map_or(-1, |e| {
+            e.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
+        });
+        if unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, left) } >= 0 {
+            return Ok(p.iter().filter(|p| p.revents != 0).map(|p| p.fd).collect());
+        }
         let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted { return Err(e); }
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
 }
 
@@ -135,11 +188,20 @@ mod tests {
     #[test]
     fn a_signal_does_not_end_the_wait() {
         extern "C" fn nothing(_: i32) {}
-        unsafe { let mut a: libc::sigaction = std::mem::zeroed(); a.sa_sigaction = nothing as *const () as usize; assert_eq!(libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut()), 0); }
+        unsafe {
+            let mut a: libc::sigaction = std::mem::zeroed();
+            a.sa_sigaction = nothing as *const () as usize;
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut()), 0);
+        }
         let (a, b) = UnixStream::pair().unwrap();
         let waiting = unsafe { libc::pthread_self() } as usize;
         let t = std::thread::spawn(move || {
-            for _ in 0..5 { std::thread::sleep(Duration::from_millis(10)); unsafe { libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR1); } }
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(10));
+                unsafe {
+                    libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR1);
+                }
+            }
             say(&a, "ready");
             a
         });
@@ -150,15 +212,27 @@ mod tests {
     }
     #[test]
     fn requests() {
-        let env = vec![("A".into(), "x=y".into()), ("EMPTY".into(), "".into()), ("RAW".into(), OsString::from_vec(vec![0xFF, 1]))];
-        let p = Program { project: "/some where".into(), args: ["run", "--bin", "two", "--", "--bin", "three"].map(str::to_owned).into(), cwd: "/tmp".into(), env };
+        let env = vec![
+            ("A".into(), "x=y".into()),
+            ("EMPTY".into(), "".into()),
+            ("RAW".into(), OsString::from_vec(vec![0xFF, 1])),
+        ];
+        let p = Program {
+            project: "/some where".into(),
+            args: ["run", "--bin", "two", "--", "--bin", "three"].map(str::to_owned).into(),
+            cwd: "/tmp".into(),
+            env,
+        };
         let r = Request { verb: "run".into(), stamp: "1 2".into(), program: Some(p.clone()) };
         let got = Request::of(r.fields());
         assert_eq!((got.verb.as_str(), got.stamp.as_str(), got.program.as_ref()), ("run", "1 2", Some(&p)));
         assert_eq!(p.bin(), Some("two"));
         assert_eq!(Program { args: ["run", "--", "--bin", "three"].map(str::to_owned).into(), ..p }.bin(), None);
         // Cut anywhere, a request has no program, but keeps its version: that is what tells the client to start again.
-        for n in 0..11 { let got = Request::of(r.fields()[..n].to_vec()); assert!(got.program.is_none() && (n < 2 || got.stamp == "1 2"), "{n}"); }
+        for n in 0..11 {
+            let got = Request::of(r.fields()[..n].to_vec());
+            assert!(got.program.is_none() && (n < 2 || got.stamp == "1 2"), "{n}");
+        }
     }
     #[test]
     fn fields_and_descriptors() {
@@ -166,7 +240,13 @@ mod tests {
         let (mut out, inn) = UnixStream::pair().unwrap();
         let big = vec![7u8; 3 << 20];
         let fields = vec![b"run".to_vec(), vec![], big];
-        let t = std::thread::spawn({ let f = fields.clone(); move || { send(&a, &f, &[inn.as_raw_fd()]).unwrap(); send(&a, &[], &[]).unwrap(); } });
+        let t = std::thread::spawn({
+            let f = fields.clone();
+            move || {
+                send(&a, &f, &[inn.as_raw_fd()]).unwrap();
+                send(&a, &[], &[]).unwrap();
+            }
+        });
         let (got, mut fds) = receive(&b).unwrap().unwrap();
         assert!(got == fields && fds.len() == 1);
         assert!(receive(&b).unwrap().unwrap().0.is_empty());

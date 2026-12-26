@@ -47,7 +47,8 @@ struct job { long (*f)(void *, long); void *d; long r; };
 static void *worker(void *p) { struct job *j = p; j->r = apply_all(j->f, j->d, 100); return 0; }
 long in_threads(long (*f)(void *, long), void *d) { pthread_t t[4]; struct job j[4]; long s = 0; for (int i = 0; i < 4; i++) { j[i] = (struct job){ f, d, 0 }; pthread_create(&t[i], 0, worker, &j[i]); } for (int i = 0; i < 4; i++) { pthread_join(t[i], 0); s += j[i].r; } return s; }
 "#;
-const TWO: &str = "int secret(void) { return 2; }\nconst char *greeting = \"hello\";\nint version(void) { return 1; }\n";
+const TWO: &str =
+    "int secret(void) { return 2; }\nconst char *greeting = \"hello\";\nint version(void) { return 1; }\n";
 const SHARED: &str = "int shared_times(int x) { return x * 7; }\n";
 const MAIN: &str = r#"
 use std::{ffi::*, sync::atomic::*};
@@ -94,10 +95,25 @@ fn main() {
 "#;
 
 fn project(name: &str) -> Sample {
-    Sample::new(name, &[("Cargo.toml", &alone("with-c", "")), ("build.rs", BUILD), ("src/main.rs", MAIN), ("src/suffix.txt", ""), ("c/one.c", ONE), ("c/two.c", TWO), ("c/shared.c", SHARED)])
+    Sample::new(
+        name,
+        &[
+            ("Cargo.toml", &alone("with-c", "")),
+            ("build.rs", BUILD),
+            ("src/main.rs", MAIN),
+            ("src/suffix.txt", ""),
+            ("c/one.c", ONE),
+            ("c/two.c", TWO),
+            ("c/shared.c", SHARED),
+        ],
+    )
 }
 /// Its own cache: the test looks at what is put there.
-fn vm(p: &Sample, args: &[&str]) -> Command { let mut c = p.kaochbuan(args); c.env("KAO_CACHE", p.dir.join("cache")); c }
+fn vm(p: &Sample, args: &[&str]) -> Command {
+    let mut c = p.kaochbuan(args);
+    c.env("KAO_CACHE", p.dir.join("cache"));
+    c
+}
 
 #[test]
 fn c_code_of_the_project() {
@@ -113,9 +129,17 @@ fn c_code_of_the_project() {
     // Uncaught payload whose type only contains a `String`.
     p.write("src/main.rs", "extern \"C\" fn f(_: *mut std::ffi::c_void, _: std::ffi::c_long) -> std::ffi::c_long { std::panic::panic_any(vec![Some(String::from(\"in\"))]) }\nunsafe extern \"C\" { fn apply_all(f: extern \"C\" fn(*mut std::ffi::c_void, std::ffi::c_long) -> std::ffi::c_long, d: *mut std::ffi::c_void, n: std::ffi::c_long) -> std::ffi::c_long; }\nfn main() { unsafe { apply_all(f, std::ptr::null_mut(), 1); } }");
     let r = vm(&p, &["run", "--quiet"]).output().unwrap();
-    assert!(r.status.code() == Some(1) && text(&r.stderr).contains("payload of type"), "{} {}", r.status, text(&r.stderr));
+    assert!(
+        r.status.code() == Some(1) && text(&r.stderr).contains("payload of type"),
+        "{} {}",
+        r.status,
+        text(&r.stderr)
+    );
     // Missing library: the reason is given.
-    p.write("src/main.rs", "#[link(name = \"nowhere\")] unsafe extern \"C\" { fn nothing(); }\nfn main() { unsafe { nothing() } }");
+    p.write(
+        "src/main.rs",
+        "#[link(name = \"nowhere\")] unsafe extern \"C\" { fn nothing(); }\nfn main() { unsafe { nothing() } }",
+    );
     let r = vm(&p, &["run", "--quiet"]).output().unwrap();
     assert!(!r.status.success() && text(&r.stderr).contains("nowhere"), "{}", text(&r.stderr));
 }
@@ -124,15 +148,24 @@ fn c_code_of_the_project() {
 fn changed_c_code_restarts() {
     let p = project("libs-watch");
     let (mut child, rx) = follow(vm(&p, &["watch", "--no-check"]).args(["--", "stay"]));
-    let wait = |what: &str| loop { match rx.recv_timeout(Duration::from_secs(40)) { Ok(l) if l == what => return true, Ok(_) => {} Err(_) => return false } };
+    let wait = |what: &str| loop {
+        match rx.recv_timeout(Duration::from_secs(40)) {
+            Ok(l) if l == what => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    };
     let first = wait("version 1");
     p.write("c/two.c", &TWO.replace("return 1;", "return 25;"));
     let second = first && wait("version 25");
     // The root is watched too.
     p.write("build.rs", &format!("{BUILD}\n// end"));
     let third = second && wait("version 25");
-    append(&p.dir.join("Cargo.toml"), "# end
-");
+    append(
+        &p.dir.join("Cargo.toml"),
+        "# end
+",
+    );
     let fourth = third && wait("version 25");
     // An included file too.
     p.write("src/suffix.txt", " bis");

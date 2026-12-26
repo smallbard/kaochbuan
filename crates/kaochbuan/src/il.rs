@@ -1,9 +1,13 @@
 //! The IL: typed registers, basic blocks, explicit drops and unwind paths.
 use std::fmt;
 
-use hir_def::{ConstId, FunctionId, StaticId, VariantId};
 use hir_def::hir::ExprId;
-use hir_ty::{InferBodyId, db::{InternedClosureId, InternedCoroutineId}, next_solver::{self as ns, GenericArgs, Ty}};
+use hir_def::{ConstId, FunctionId, StaticId, VariantId};
+use hir_ty::{
+    InferBodyId,
+    db::{InternedClosureId, InternedCoroutineId},
+    next_solver::{self as ns, GenericArgs, Ty},
+};
 
 /// Register. `0` is the return value, then come the parameters.
 pub type Local = u32;
@@ -16,17 +20,34 @@ pub enum Proj {
     /// Variant (enums only) then field, in declaration order.
     Field(Option<u32>, u32),
     Index(Local),
-    ConstIndex { offset: u64, from_end: bool },
-    Subslice { from: u64, to: u64 },
+    ConstIndex {
+        offset: u64,
+        from_end: bool,
+    },
+    Subslice {
+        from: u64,
+        to: u64,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Place { pub local: Local, pub proj: Vec<Proj> }
+pub struct Place {
+    pub local: Local,
+    pub proj: Vec<Proj>,
+}
 
 impl Place {
-    pub fn then(&self, p: Proj) -> Place { let mut r = self.clone(); r.proj.push(p); r }
+    pub fn then(&self, p: Proj) -> Place {
+        let mut r = self.clone();
+        r.proj.push(p);
+        r
+    }
 }
-impl From<Local> for Place { fn from(local: Local) -> Place { Place { local, proj: vec![] } } }
+impl From<Local> for Place {
+    fn from(local: Local) -> Place {
+        Place { local, proj: vec![] }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub enum Const<'db> {
@@ -49,14 +70,42 @@ pub enum Const<'db> {
 }
 
 #[derive(Clone, PartialEq)]
-pub enum Operand<'db> { Copy(Place), Move(Place), Const(Const<'db>, Ty<'db>) }
+pub enum Operand<'db> {
+    Copy(Place),
+    Move(Place),
+    Const(Const<'db>, Ty<'db>),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Bin { Add, Sub, Mul, Div, Rem, And, Or, Xor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge }
-impl Bin { pub fn is_cmp(self) -> bool { matches!(self, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge) } }
+pub enum Bin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+impl Bin {
+    pub fn is_cmp(self) -> bool {
+        matches!(self, Bin::Eq | Bin::Ne | Bin::Lt | Bin::Le | Bin::Gt | Bin::Ge)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Un { Not, Neg }
+pub enum Un {
+    Not,
+    Neg,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cast {
@@ -94,7 +143,10 @@ pub enum Rvalue<'db> {
 }
 
 #[derive(Clone, PartialEq)]
-pub struct Stmt<'db> { pub dest: Place, pub rv: Rvalue<'db> }
+pub struct Stmt<'db> {
+    pub dest: Place,
+    pub rv: Rvalue<'db>,
+}
 
 #[derive(Clone, PartialEq)]
 pub enum Callee<'db> {
@@ -104,10 +156,17 @@ pub enum Callee<'db> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Check { Overflow(Bin), NegOverflow, /// Index and length.
-    Bounds(Local, Local), DivZero, RemZero,
+pub enum Check {
+    Overflow(Bin),
+    NegOverflow,
+    /// Index and length.
+    Bounds(Local, Local),
+    DivZero,
+    RemZero,
     /// Future already finished, or interrupted by a panic.
-    Resumed, ResumedPanic }
+    Resumed,
+    ResumedPanic,
+}
 
 /// Expression at the origin of a call, to give its location.
 pub type At = Option<ExprId>;
@@ -115,14 +174,39 @@ pub type At = Option<ExprId>;
 #[derive(Clone, PartialEq)]
 pub enum Term<'db> {
     Goto(Block),
-    Switch { op: Operand<'db>, cases: Vec<(u128, Block)>, other: Block },
-    Assert { cond: Operand<'db>, expected: bool, check: Check, target: Block, unwind: Option<Block>, at: At },
-    Drop { place: Place, target: Block, unwind: Option<Block> },
-    Call { func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>, at: At },
+    Switch {
+        op: Operand<'db>,
+        cases: Vec<(u128, Block)>,
+        other: Block,
+    },
+    Assert {
+        cond: Operand<'db>,
+        expected: bool,
+        check: Check,
+        target: Block,
+        unwind: Option<Block>,
+        at: At,
+    },
+    Drop {
+        place: Place,
+        target: Block,
+        unwind: Option<Block>,
+    },
+    Call {
+        func: Callee<'db>,
+        args: Vec<Operand<'db>>,
+        dest: Place,
+        target: Block,
+        unwind: Option<Block>,
+        at: At,
+    },
     /// Starts unwinding with this payload (`Box<dyn Any + Send>`).
     Raise(Operand<'db>),
     /// Suspends an `async` body: what follows is the resumption, or the drop. Absent after `coroutine::split`.
-    Yield { target: Block, drop: Block },
+    Yield {
+        target: Block,
+        drop: Block,
+    },
     Return,
     /// Continues unwinding in the caller.
     Resume,
@@ -130,7 +214,10 @@ pub enum Term<'db> {
 }
 
 #[derive(Clone, PartialEq)]
-pub struct Bb<'db> { pub stmts: Vec<Stmt<'db>>, pub term: Term<'db> }
+pub struct Bb<'db> {
+    pub stmts: Vec<Stmt<'db>>,
+    pub term: Term<'db>,
+}
 
 /// What an instruction does with a place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,9 +230,17 @@ pub enum Access {
     Drop,
 }
 /// Everything an instruction names.
-pub enum Part<'a, 'db> { Operand(&'a Operand<'db>), Place(Access, &'a Place), /// Register read by itself.
-    Local(&'a Local) }
-pub enum PartMut<'a, 'db> { Operand(&'a mut Operand<'db>), Place(Access, &'a mut Place), Local(&'a mut Local) }
+pub enum Part<'a, 'db> {
+    Operand(&'a Operand<'db>),
+    Place(Access, &'a Place),
+    /// Register read by itself.
+    Local(&'a Local),
+}
+pub enum PartMut<'a, 'db> {
+    Operand(&'a mut Operand<'db>),
+    Place(Access, &'a mut Place),
+    Local(&'a mut Local),
+}
 
 /// The only traversals of the IL: any other goes through them, and a new form of instruction does not compile until it is
 /// described here. In both forms, shared and exclusive; what is read comes before what is written.
@@ -197,33 +292,81 @@ macro_rules! traversals { ($Part:ident, $parts:ident, $targets:ident, $($m:tt)?)
 traversals!(Part, parts, targets,);
 traversals!(PartMut, parts_mut, targets_mut, mut);
 
-impl<'db> Term<'db> { pub fn succ(&self) -> Vec<Block> { let mut v = vec![]; self.targets(&mut |b| v.push(*b)); v } }
+impl<'db> Term<'db> {
+    pub fn succ(&self) -> Vec<Block> {
+        let mut v = vec![];
+        self.targets(&mut |b| v.push(*b));
+        v
+    }
+}
 impl<'db> PartMut<'_, 'db> {
     /// All the registers, index registers included.
     fn locals(self, f: &mut dyn FnMut(&mut Local)) {
-        let p = match self { PartMut::Local(l) => return f(l), PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => p, PartMut::Operand(Operand::Const(..)) => return };
+        let p = match self {
+            PartMut::Local(l) => return f(l),
+            PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => p,
+            PartMut::Operand(Operand::Const(..)) => return,
+        };
         f(&mut p.local);
-        for x in &mut p.proj { if let Proj::Index(l) = x { f(l); } }
+        for x in &mut p.proj {
+            if let Proj::Index(l) = x {
+                f(l);
+            }
+        }
     }
 }
 impl<'db> Bb<'db> {
-    pub fn parts(&self, f: &mut dyn FnMut(Part<'_, 'db>)) { for s in &self.stmts { s.parts(f); } self.term.parts(f); }
-    pub fn parts_mut(&mut self, f: &mut dyn FnMut(PartMut<'_, 'db>)) { for s in &mut self.stmts { s.parts_mut(f); } self.term.parts_mut(f); }
+    pub fn parts(&self, f: &mut dyn FnMut(Part<'_, 'db>)) {
+        for s in &self.stmts {
+            s.parts(f);
+        }
+        self.term.parts(f);
+    }
+    pub fn parts_mut(&mut self, f: &mut dyn FnMut(PartMut<'_, 'db>)) {
+        for s in &mut self.stmts {
+            s.parts_mut(f);
+        }
+        self.term.parts_mut(f);
+    }
     /// All the constants of the block.
-    pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) { self.parts(&mut |p| if let Part::Operand(Operand::Const(c, _)) = p { f(c) }); }
+    pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) {
+        self.parts(&mut |p| {
+            if let Part::Operand(Operand::Const(c, _)) = p {
+                f(c)
+            }
+        });
+    }
 }
 impl<'db> Body<'db> {
     /// All the places. The registers read by themselves (`Check::Bounds`) are not places: see `parts_mut`.
     pub fn places_mut(&mut self, f: &mut dyn FnMut(&mut Place)) {
-        for b in &mut self.blocks { b.parts_mut(&mut |p| match p { PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => f(p), PartMut::Operand(Operand::Const(..)) | PartMut::Local(_) => {} }); }
+        for b in &mut self.blocks {
+            b.parts_mut(&mut |p| match p {
+                PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => f(p),
+                PartMut::Operand(Operand::Const(..)) | PartMut::Local(_) => {}
+            });
+        }
     }
     /// Checks, in debug builds, that the body only names registers and blocks that exist. `split`: it no longer suspends.
     pub fn verify(&self, after: &str, split: bool) {
-        if !cfg!(debug_assertions) { return; }
-        assert!(self.args < self.locals.len(), "after {after}: {} parameters for {} registers", self.args, self.locals.len());
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        assert!(
+            self.args < self.locals.len(),
+            "after {after}: {} parameters for {} registers",
+            self.args,
+            self.locals.len()
+        );
         for (i, b) in self.blocks.iter().enumerate() {
-            b.clone().parts_mut(&mut |p| p.locals(&mut |l| assert!((*l as usize) < self.locals.len(), "after {after}: unknown register _{l} in b{i}")));
-            b.term.targets(&mut |t| assert!((*t as usize) < self.blocks.len(), "after {after}: unknown block b{t} at the end of b{i}"));
+            b.clone().parts_mut(&mut |p| {
+                p.locals(&mut |l| {
+                    assert!((*l as usize) < self.locals.len(), "after {after}: unknown register _{l} in b{i}")
+                })
+            });
+            b.term.targets(&mut |t| {
+                assert!((*t as usize) < self.blocks.len(), "after {after}: unknown block b{t} at the end of b{i}")
+            });
             assert!(!split || !matches!(b.term, Term::Yield { .. }), "after {after}: suspension at the end of b{i}");
         }
     }
@@ -258,7 +401,12 @@ pub enum Inst<'db> {
     /// Constructor used as a function.
     Ctor(VariantId, Ty<'db>),
     /// `Fn*::call*` on a closure, a function or a pointer; `true`: `self` by value.
-    CallShim { self_ty: Ty<'db>, args: Ty<'db>, ret: Ty<'db>, by_value: bool },
+    CallShim {
+        self_ty: Ty<'db>,
+        args: Ty<'db>,
+        ret: Ty<'db>,
+        by_value: bool,
+    },
     /// Closure without captures seen as a function pointer.
     ClosurePtr(Ty<'db>),
     /// Body of a derived method (`derive`) or one provided by the compiler.
@@ -268,7 +416,15 @@ pub enum Inst<'db> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Derived { Clone, Default, Debug, Hash, Cmp, PartialCmp, Eq }
+pub enum Derived {
+    Clone,
+    Default,
+    Debug,
+    Hash,
+    Cmp,
+    PartialCmp,
+    Eq,
+}
 
 impl fmt::Debug for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -329,11 +485,17 @@ impl fmt::Debug for Term<'_> {
         match self {
             Term::Goto(b) => write!(f, "goto b{b}"),
             Term::Switch { op, cases, other } => write!(f, "switch {op:?} {cases:?} else b{other}"),
-            Term::Assert { cond, expected, check, target, unwind, .. } => write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, unwind {unwind:?}"),
+            Term::Assert { cond, expected, check, target, unwind, .. } => {
+                write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, unwind {unwind:?}")
+            }
             Term::Drop { place, target, unwind } => write!(f, "drop {place:?} -> b{target}, unwind {unwind:?}"),
             Term::Raise(o) => write!(f, "panic {o:?}"),
             Term::Call { args, dest, target, unwind, func, .. } => {
-                let n = match func { Callee::Fn(id, _) => format!("{id:?}"), Callee::Ptr(o) => format!("*{o:?}"), Callee::Inst(_) => "shim".into() };
+                let n = match func {
+                    Callee::Fn(id, _) => format!("{id:?}"),
+                    Callee::Ptr(o) => format!("*{o:?}"),
+                    Callee::Inst(_) => "shim".into(),
+                };
                 write!(f, "{dest:?} = call {n}{args:?} -> b{target}, unwind {unwind:?}")
             }
             Term::Yield { target, drop } => write!(f, "yield -> b{target}, dropped b{drop}"),
@@ -345,10 +507,14 @@ impl fmt::Debug for Term<'_> {
 }
 impl fmt::Debug for Body<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, t) in self.locals.iter().enumerate() { writeln!(f, "  _{i}: {t:?}")?; }
+        for (i, t) in self.locals.iter().enumerate() {
+            writeln!(f, "  _{i}: {t:?}")?;
+        }
         for (i, b) in self.blocks.iter().enumerate() {
             writeln!(f, "b{i}:")?;
-            for s in &b.stmts { writeln!(f, "  {:?} = {:?}", s.dest, s.rv)?; }
+            for s in &b.stmts {
+                writeln!(f, "  {:?} = {:?}", s.dest, s.rv)?;
+            }
             writeln!(f, "  {:?}", b.term)?;
         }
         Ok(())

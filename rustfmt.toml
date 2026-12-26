@@ -1,0 +1,3 @@
+# Same width as the documentation. `Max`: a line is cut only when it does not fit.
+max_width = 120
+use_small_heuristics = "Max"

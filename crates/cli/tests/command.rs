@@ -91,16 +91,27 @@ fn main() { unsafe {
 } }
 "#;
 #[test]
-fn a_child_keeps_its_signal_handlers() { same_as_native("signals", SIGNALS); }
+fn a_child_keeps_its_signal_handlers() {
+    same_as_native("signals", SIGNALS);
+}
 
 #[test]
-fn commands_behave_as_in_native_code() { same_as_native("cases", MAIN); }
+fn commands_behave_as_in_native_code() {
+    same_as_native("cases", MAIN);
+}
 #[test]
-fn commands_from_many_threads() { same_as_native("threads", THREADS); }
+fn commands_from_many_threads() {
+    same_as_native("threads", THREADS);
+}
 
 fn same_as_native(name: &str, main: &str) {
     let p = Sample::program(&format!("command-{name}"), main);
-    let native = Command::new("cargo").args(["run", "--quiet", "--offline", "--target-dir"]).arg(p.dir.join("target")).current_dir(&p.dir).output().unwrap();
+    let native = Command::new("cargo")
+        .args(["run", "--quiet", "--offline", "--target-dir"])
+        .arg(p.dir.join("target"))
+        .current_dir(&p.dir)
+        .output()
+        .unwrap();
     let vm = p.kaochbuan(&["run", "--quiet", "--no-check"]).output().unwrap();
     assert!(native.status.success(), "{}", text(&native.stderr));
     assert_eq!(text(&vm.stdout), text(&native.stdout), "{}", text(&vm.stderr));
