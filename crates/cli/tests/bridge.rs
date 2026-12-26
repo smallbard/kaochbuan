@@ -13,7 +13,8 @@ pub trait Shape { fn area(&self) -> f64; fn name(&self, prefix: &str) -> String;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary { pub n: u8, pub total: u64, pub words: Vec<String>, pub rest: Option<Box<u32>> }
 pub fn sum(v: &[u32]) -> Summary { Summary { n: v.len() as u8, total: v.iter().map(|x| *x as u64).sum(), words: vec![format!("{}", v.len())], rest: v.last().map(|x| Box::new(*x)) } }
-impl Summary { pub fn merge(mut self, o: &Summary) -> Summary { self.total += o.total; self.words.extend(o.words.iter().cloned()); self } }
+impl Summary { pub fn merge(mut self, o: &Summary) -> Summary { self.total += o.total; self.words.extend(o.words.iter().cloned()); self } fn hidden(&self, k: u64) -> u64 { self.total * k } }
+pub fn scaled(s: &Summary) -> u64 { s.hidden(3) }
 pub fn measure(f: &dyn Shape) -> f64 { f.area() + f.double() }
 pub fn label(f: &dyn Shape, p: &str) -> String { let s = f.name(p); format!("<{s}>") }
 pub fn enlarge(f: &mut dyn Shape) { f.grow(2.0) }
@@ -51,7 +52,7 @@ fn turn() -> String {
     let mut v = vec![1];
     let r = catch_unwind(AssertUnwindSafe(|| under_guard(&mut v, &Square::new(-1.0)))).map_err(|e| e.downcast_ref::<i64>().copied());
     let after = catch_unwind(|| 5).is_ok() && !std::thread::panicking();
-    format!("{b:?} {before} {} {} {} {boxed} {e:?} {r:?} {v:?} {after} {} {}", widest(&Circle), measure(&c), measure(&Circle), label(&c, "the"), ALIVE.load(Ordering::Relaxed) - 1)
+    format!("{b:?} {} {before} {} {} {} {boxed} {e:?} {r:?} {v:?} {after} {} {}", scaled(&b), widest(&Circle), measure(&c), measure(&Circle), label(&c, "the"), ALIVE.load(Ordering::Relaxed) - 1)
 }
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
@@ -99,20 +100,23 @@ fn call_callback_and_panics() {
         let vm = run(&app, secs);
         let log = text(&vm.stderr);
         assert_eq!(text(&vm.stdout), text(&native.stdout), "run {turn}: {log}");
-        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard", "widest"] {
+        for f in ["sum", "merge", "measure", "label", "enlarge", "swallow", "fails", "under_guard", "widest", "scaled"]
+        {
             assert!(log.contains(&format!("{f} is now native")), "run {turn}, {f}: {log}");
         }
         assert!(!log.contains("private is now native"), "{log}");
+        // Refused by the machine: rustc would reject its bridge, and compile the others twice.
+        assert!(turn == 1 || log.contains("hidden remains interpreted: private method"), "{log}");
+        assert!(!log.contains("error["), "run {turn}: {log}");
         assert!(turn == 0 || !log.contains("remains interpreted") || log.contains("mutable static N"), "{log}");
     }
 }
 
-/// Without `KAO_BRIDGE_LOG`, the user learns that the option has no effect.
-#[test]
-fn failure_is_reported() {
+/// Without `KAO_BRIDGE_LOG`, the user learns that the option has no effect. `script`: the compilation of the bridges.
+fn failure(name: &str, script: &str, expected: &str) {
     use std::os::unix::fs::PermissionsExt;
     let p = Sample::new(
-        "bridge-failure",
+        name,
         &[
             ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")),
             (
@@ -125,7 +129,7 @@ fn failure_is_reported() {
             (
                 "bin/cargo",
                 &format!(
-                    "#!/bin/sh\ncase \"$*\" in *message-format=short*) echo 'error: no bridge today' >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+                    "#!/bin/sh\ncase \"$*\" in *message-format=short*) {script}; exit 1;; esac\nexec '{}' \"$@\"\n",
                     env!("CARGO")
                 ),
             ),
@@ -143,5 +147,15 @@ fn failure_is_reported() {
         .unwrap();
     let log = text(&vm.stderr);
     assert_eq!(text(&vm.stdout), "true\n", "{log}");
-    assert!(log.contains("remain interpreted: compiling the bridge: error: no bridge today"), "{log}");
+    assert!(log.contains(&format!("--native: 1 function(s) remain interpreted: {expected}")), "{log}");
+}
+#[test]
+fn failure_is_reported() {
+    failure("bridge-failure", "echo 'error: no bridge today' >&2", "compiling the bridge: error: no bridge today");
+}
+/// The rejected functions are counted too.
+#[test]
+fn rejection_is_reported() {
+    let every_line = "for i in $(seq 200); do echo \"src/lib.rs:$i:1: error: rejected\" >&2; done";
+    failure("bridge-rejection", every_line, "no function accepted");
 }

@@ -229,7 +229,7 @@ impl Builder {
                 std::fs::copy(self.dir.join("target/debug/libkao_bridges.so"), &to).map_err(err)?;
                 return Ok(to);
             }
-            // A rejected wrapper (private item, for instance) is removed; the others stay.
+            // A rejected wrapper is removed; the others stay.
             let e = String::from_utf8_lossy(&out.stderr).into_owned();
             if std::env::var_os("KAO_BRIDGE_LOG").is_some() {
                 eprintln!("{e}");
@@ -259,6 +259,8 @@ impl Builder {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
+            // The rejected ones leave the list.
+            let asked = wants.len();
             let done = self.build(&mut wants).and_then(|so| {
                 let v = unsafe { open(&so, self.machine) }.ok_or("loading the bridge")?;
                 let old = std::fs::read_to_string(self.index()).unwrap_or_default();
@@ -278,7 +280,7 @@ impl Builder {
                         }
                     });
                 }
-                Err(e) => eprintln!("[kaochbuan] --native: {} function(s) remain interpreted: {e}", wants.len()),
+                Err(e) => eprintln!("[kaochbuan] --native: {asked} function(s) remain interpreted: {e}"),
             }
         }
     }
@@ -612,8 +614,17 @@ impl<'db> Bridge<'db> {
                     .ty(cx.subst(db.impl_self_ty(i).instantiate_identity().skip_norm_wip(), ga))
                     .ok_or("type of the implementation cannot be named")?;
                 match db.impl_trait(i) {
-                    None => format!("<{me}>::{own}"),
+                    None => {
+                        let root = crate_def_map(db, self.from).root_module_id();
+                        if !AssocItemId::FunctionId(f).assoc_visibility(db).is_visible_from(db, root) {
+                            bail!("private method");
+                        }
+                        format!("<{me}>::{own}")
+                    }
                     Some(t) => {
+                        if cx.it().lang_items().Drop == Some(t.skip_binder().def_id.0) {
+                            bail!("destructor");
+                        }
                         let t = cx.subst(t.instantiate_identity().skip_norm_wip(), ga);
                         let args = GenericArgs::new_from_iter(t.args.iter().skip(1));
                         format!(
