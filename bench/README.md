@@ -22,6 +22,36 @@ generation and file-watching latency are not measured.
 
 The programs are in `conformance/src/speed.rs`. "jit" = functions compiled to machine code.
 
+## Comparison with Subsecond
+
+[Subsecond](https://docs.rs/subsecond/0.7.10/subsecond/) is the hot-patching tool of Dioxus: it compiles the modified
+crate with rustc, then links the result into the running program.
+
+    git clone --depth 1 --branch 15.1.0 https://github.com/BurntSushi/ripgrep /tmp/ripgrep
+    python3 subsecond/compare.py /tmp/ripgrep /tmp/compare <path of dx>     # ~1 min, needs the Dioxus CLI
+
+The delay goes from the write of the file to the first run of the new code. Measured on 2026-12-26 with `dx` 0.7.12 and
+Rust 1.101, on an idle 16-thread machine, after 30 searches in ripgrep's own `crates` folder. Each reload is the median
+of 10 modifications.
+
+| ripgrep | kaochbuan | Subsecond |
+|---|---|---|
+| Modification in `main.rs` | **24 ms** | 438 ms |
+| Modification in the `searcher` crate | **18 ms** | 805 ms |
+| Very first reload | **53 ms** | 425 ms |
+| One search, once the code is hot (native release: 2.3 ms) | 77 ms | **12 ms** |
+| Very first search | 1,539 ms | **15 ms** |
+| Memory, tool and program | 1,032 MB | **225 MB** |
+
+- **Best case for both:** the modification changes one constant in a small function. Renames, type changes and large
+  projects were not compared.
+- **Search is a weak point of the VM**, like all text processing: do not generalize the ratio of 6 with Subsecond, which
+  runs native debug code. See the table of [ADR 0001](../docs/adr/0001-dedicated-il-from-rust-analyzer.md).
+- **Variations:** in another run, the first reload of kaochbuan took 72 ms and its memory was 857 MB.
+- **Inner crates:** the documentation of Subsecond 0.7.10 says that only the crate of `main.rs` is patched. `dx` 0.7.12
+  does patch `searcher`, by also recompiling the crates between it and `main.rs`.
+- **Beyond speed:** Subsecond needs calls to `subsecond::call` in the program, but supports many more platforms.
+
 ## Correctness test
 
     $X exact conformance                 # the whole corpus (231 cases) on the kaochbuan VM
