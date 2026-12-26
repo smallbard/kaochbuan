@@ -51,7 +51,7 @@ struct Item {
     /// What designates it for rust-analyzer: numbers that another item of the same name could take.
     nodes: Vec<(HirFileId, ErasedFileAstId)>,
     /// Macros it calls whose result does not come only from its text, and a digest of this result.
-    calls: Vec<(MacroCallId, u64)>, body_seen: bool,
+    calls: Vec<(MacroCallId, Option<u64>)>, body_seen: bool,
 }
 struct Type { /// Definition and parameters, then types of the fields.
     refs: Box<[Ref]>, fields: Box<[Ref]> }
@@ -64,7 +64,8 @@ pub struct Deps<'db> {
     crates: Vec<Crate>, crate_of: HashMap<Crate, u32>,
     types: Vec<Type>, type_of: HashMap<Ty<'db>, u32>,
     funcs: Vec<Func<'db>>, func_of: HashMap<Inst<'db>, u32>,
-    pending: Vec<Ty<'db>>,
+    pending: Vec<Ty<'db>>, /// Types without anything of the workspace.
+    outside: HashMap<Ty<'db>, bool>, digests: HashMap<MacroCallId, Option<u64>>,
     texts: HashMap<FileId, Arc<str>>, tables: HashMap<FileId, Table>,
 }
 /// Difference between two loaded projects, apart from the text of the workspace.
@@ -140,6 +141,7 @@ impl<'db> Machine<'db> {
             for (o, _) in self.locations.borrow().keys() { d.def(self, &Def::Item(*o)); }
             d.expand(self);
             let d = &mut *d;
+            (d.outside, d.digests) = Default::default();
             source::refresh(&mut d.tables, &mut d.texts, &now);
             for i in &mut d.items { if i.row == source::NONE && let Some(t) = d.tables.get(&i.file) { i.row = t.at(i.at); } }
         });
@@ -161,12 +163,16 @@ impl<'db> Machine<'db> {
     pub(crate) fn known_print(&self, i: &Inst<'db>) -> Option<u64> { let d = self.deps.borrow(); d.func_of.get(i).map(|n| d.funcs[*n as usize].print) }
 }
 
-fn digest_of(m: &Machine<'_>, c: MacroCallId) -> u64 {
+/// `None` if the identity of the call already contains the result of others, such as `concat!(env!("A"))`: it would never
+/// change.
+fn digest_of(m: &Machine<'_>, c: MacroCallId) -> Option<u64> {
     let mut h = DefaultHasher::new();
+    let l = c.loc(m.cx.db);
+    if matches!(l.def.kind, MacroDefKind::BuiltInEager(..)) && l.to_node(m.cx.db).value.text().to_string().matches('!').count() > 1 { return None; }
     let r = c.parse_macro_expansion(m.cx.db);
     r.value.0.syntax_node().text().for_each_chunk(|t| h.write(t.as_bytes()));
     r.err.is_some().hash(&mut h);
-    h.finish()
+    Some(h.finish())
 }
 /// Its result can depend on something else than its text: a procedural macro, or a file or a variable that is read.
 fn reads(m: &Machine<'_>, c: MacroCallId) -> bool { matches!(c.loc(m.cx.db).def.kind, MacroDefKind::ProcMacro(..) | MacroDefKind::BuiltInEager(..)) }
@@ -181,7 +187,7 @@ impl<'db> Deps<'db> {
         let (file, at) = spot(m, first);
         let mut calls = vec![];
         let mut f = first.0;
-        while let Some(c) = f.macro_file() { if reads(m, c) { calls.push((c, digest_of(m, c))); } f = c.loc(m.cx.db).kind.file_id(); }
+        while let Some(c) = f.macro_file() { if reads(m, c) { calls.push((c, self.digest(m, c))); } f = c.loc(m.cx.db).kind.file_id(); }
         let n = self.items.len();
         self.items.push(Item { file, at, krate, row: source::NONE, nodes, calls, body_seen: false });
         self.item_of.insert(first, n as u32);
@@ -229,11 +235,27 @@ impl<'db> Deps<'db> {
             _ => {}
         }
     }
+    fn digest(&mut self, m: &Machine<'db>, c: MacroCallId) -> Option<u64> { *self.digests.entry(c).or_insert_with(|| digest_of(m, c)) }
+    /// True if the crates of this type are enough to judge it: nothing in it comes from the workspace.
+    fn is_outside(&mut self, m: &Machine<'db>, t: Ty<'db>) -> bool {
+        if let Some(o) = self.outside.get(&t) { return *o; }
+        let db = m.cx.db;
+        let here = match t.kind() {
+            TyKind::Alias(_) => true,
+            TyKind::Dynamic(b, _) => b.principal_def_id().is_some_and(|p| p.0.krate(db).data(db).origin.is_local()),
+            _ => crate::reload::def_of(m, t).is_some_and(|d| m.def_crate(&d).data(db).origin.is_local()),
+        };
+        let mut kids = Kids::default();
+        t.super_visit_with(&mut kids);
+        let o = !here && kids.consts.is_empty() && kids.types.into_iter().all(|t| self.is_outside(m, t));
+        self.outside.insert(t, o);
+        o
+    }
     fn calls_of_body(&mut self, m: &Machine<'db>, n: u32, o: InferBodyId<'db>) {
         let InferBodyId::DefWithBodyId(id) = o else { return };
         if std::mem::replace(&mut self.items[n as usize].body_seen, true) { return; }
         let (_, map) = Body::with_source_map(m.cx.db, id);
-        let calls: Vec<_> = map.expansions().map(|(_, c)| *c).filter(|c| reads(m, *c)).map(|c| (c, digest_of(m, c))).collect();
+        let calls: Vec<_> = map.expansions().map(|(_, c)| *c).filter(|c| reads(m, *c)).map(|c| (c, self.digest(m, c))).collect();
         self.items[n as usize].calls.extend(calls);
     }
     fn ty(&mut self, t: Ty<'db>) -> Ref {
@@ -289,12 +311,13 @@ impl<'db> Deps<'db> {
             for t in kids.types { refs.push(self.ty(t)); }
             for c in kids.consts { self.computed(m, c, &mut refs); }
             let mut inner = vec![];
-            let (_, raw) = m.cx.rec.during(|| holds(|| {
+            let outside = self.is_outside(m, t);
+            let (_, raw) = m.cx.rec.during(|| if !outside { holds(|| {
                 if let TyKind::Adt(a, args) = t.kind() {
                     let vs: Vec<VariantId> = match a.def_id() { AdtId::StructId(s) => vec![s.into()], AdtId::UnionId(s) => vec![s.into()], AdtId::EnumId(e) => e.enum_variants(db).variants.values().map(|v| v.0.into()).collect() };
                     for v in vs { for i in 0..m.cx.field_count(v) { inner.push(m.cx.field_of(v, i, args)); } }
                 } else if matches!(t.kind(), TyKind::Coroutine(..)) && let Ok(f) = m.cx.future(t) { inner.extend(f.iter().copied()); }
-            }));
+            }); });
             let mut fields: Vec<Ref> = inner.into_iter().map(|t| self.ty(t)).collect();
             for r in raw { match r { Raw::Trait(t) => fields.push(self.of_trait(m, t)), Raw::Hidden(f) => { let r = self.def(m, &Def::Fn(f)); fields.push(if r & 7 == SIG { r | BODY } else { r }); } _ => {} } }
             for v in [&mut refs, &mut fields] { v.sort(); v.dedup(); }
@@ -316,6 +339,7 @@ impl<'db> Deps<'db> {
         let present: HashSet<Crate> = all.iter().copied().collect();
         let keys: HashMap<FileId, HashMap<u64, u32>> = new.iter().map(|(f, t)| (*f, t.keys())).collect();
         let lost = || source::Fate { sig: true, body: true, heads: vec![] };
+        let mut seen: HashMap<MacroCallId, bool> = HashMap::new();
         let items: Vec<_> = self.items.iter().map(|i| {
             let (Some(t), true) = (self.tables.get(&i.file), present.contains(&i.krate) && !delta.lost.contains(&i.krate)) else { return if kept.contains(&i.krate) { source::Fate::default() } else { lost() } };
             let there = new.get(&i.file).map(|n| (n, &keys[&i.file]));
@@ -327,12 +351,14 @@ impl<'db> Deps<'db> {
                 let ok = holds(|| same = i.nodes.iter().all(|x| { let (g, at) = spot(m, *x); g != i.file || n.rows.get(n.at(at) as usize).is_some_and(|r| self.is_around(t, i.row, r.key)) }) && n.rows[n.at(spot(m, i.nodes[0]).1) as usize].key == t.rows[i.row as usize].key);
                 if !ok || !same { return lost(); }
             }
-            let mut same = true;
-            for (c, h) in &i.calls {
-                if !delta.env.contains(&i.krate) && !holds(|| same &= match c.loc(db).def.kind { MacroDefKind::ProcMacro(..) => !moved.contains(&c.loc(db).def.krate), _ => true }) { same = false; }
-                if delta.env.contains(&i.krate) || !same { same = false; holds(|| same = digest_of(m, *c) == *h); }
-                if !same { return lost(); }
-            }
+            // Many items come from the same call.
+            if !i.calls.iter().all(|(c, h)| *seen.entry(*c).or_insert_with(|| {
+                let mut same = true;
+                let env = delta.env.contains(&i.krate);
+                if !env && !holds(|| same = match c.loc(db).def.kind { MacroDefKind::ProcMacro(..) => !moved.contains(&c.loc(db).def.krate), _ => true }) { return false; }
+                if env || !same { same = false; holds(|| same = h.is_some() && digest_of(m, *c) == *h); }
+                same
+            })) { return lost(); }
             f.sig = false;
             f
         }).collect();

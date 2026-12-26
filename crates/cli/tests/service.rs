@@ -400,15 +400,16 @@ fn boxed() -> String { format!("{} {}", Of(1u8).go8(), Of(1u16).go16()) }
 #[track_caller] fn here() -> u32 { std::panic::Location::caller().line() }
 fn place() -> u32 { here() }
 fn beside() -> String { format!("{} {} {:?}", side::volume(), [0u8; side::SIDE].len(), side::twice(side::Unit(1))) }
+fn joined() -> &'static str { concat!("v", env!("CARGO_PKG_VERSION"), "-", include_str!("../note.txt")) }
 fn read() -> String { format!("{} {}", include_str!("../note.txt").trim(), env!("CARGO_PKG_VERSION")) }
 pub fn all() -> String {
     let h = Holder { id: 1, pair: (1, 1), room: [0; COUNT] };
     let _ = (h.id, h.pair, h.room);
-    [sizes(), plain().to_string(), speak(), guard().to_string(), order().to_string(), hide(), later(), shadow().into(), boxed(), which().into(), crate::word!().into(), defs::START.to_string(), place().to_string(), read(), beside()].join("|")
+    [sizes(), plain().to_string(), speak(), guard().to_string(), order().to_string(), hide(), later(), shadow().into(), boxed(), which().into(), crate::word!().into(), defs::START.to_string(), place().to_string(), read(), beside(), joined().trim().into()].join("|")
 }
 "##;
 const SIDE: &str = "pub const SIDE: usize = 2;\n#[derive(Debug, Clone, Copy)] pub struct Unit(pub u8);\npub fn twice<T: Copy>(t: T) -> (T, T) { (t, t) }\npub fn volume() -> &'static str { if cfg!(feature = \"loud\") { \"loud\" } else { \"quiet\" } }\n";
-const FIRST: &str = "6 8 3 13 4|3|default 0|false|true|1 1|Ready(4)|extra|u8 u16|one|word|30|LINE|note A 0.1.0|quiet 2 (Unit(1), Unit(1))";
+const FIRST: &str = "6 8 3 13 4|3|default 0|false|true|1 1|Ready(4)|extra|u8 u16|one|word|30|LINE|note A 0.1.0|quiet 2 (Unit(1), Unit(1))|v0.1.0-note A";
 /// Worktree `a`, with what the changes will touch, and the result of its program.
 fn parts(r: &Repo) -> (usize, String) {
     let a = r.tree("a");
@@ -464,11 +465,11 @@ fn only_what_depends_on_a_change_is_translated_again() {
         // rust-analyzer numbers these two implementations by their order.
         ("rank", &[("src/parts.rs", "impl Of<u8>", "impl Of<u32> { pub fn go8(&self) -> &'static str { \"u32\" } }\n    impl Of<u8>")], &[]),
         ("lines", &[("src/users.rs", "struct Holder", "\n\nstruct Holder")], &[(12, &moved)]),
-        ("file", &[("note.txt", "note A", "note B")], &[(13, "note B 0.1.0")]),
+        ("file", &[("note.txt", "note A", "note B")], &[(13, "note B 0.1.0"), (15, "v0.1.0-note B")]),
         ("beside", &[("side/src/lib.rs", "SIDE: usize = 2", "SIDE: usize = 9")], &[(14, "quiet 9 (Unit(1), Unit(1))")]),
         ("unit", &[("side/src/lib.rs", "struct Unit(pub u8)", "struct Unit(pub u64)")], &[]),
         ("feature", &[("side/Cargo.toml", "default = []", "default = [\"loud\"]")], &[(14, "loud 2 (Unit(1), Unit(1))")]),
-        ("version", &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")], &[(13, "note A 0.2.0")]),
+        ("version", &[("Cargo.toml", "0.1.0", "0.2.0"), ("Cargo.lock", "0.1.0", "0.2.0")], &[(13, "note A 0.2.0"), (15, "v0.2.0-note A")]),
     ];
     for (name, _, _) in cases { r.git(&["worktree", "add", "-q", "--detach", &format!("../{name}")]); }
     // A few at a time: each control translates everything again.

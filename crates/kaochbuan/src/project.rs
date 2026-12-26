@@ -240,27 +240,32 @@ impl Front {
         let after = facts(&self.db);
         self.kept.clear();
         let touched = self.crates_of(&edited.into_iter().filter(|f| self.vfs.exists(*f)).collect::<Vec<_>>());
-        // The dependencies come before the crates that use them.
-        for k in all_crates(&self.db).iter() {
-            let new = &after[k];
-            if !touched.contains(k) && before.get(k).is_some_and(|old| old.0 == new.0 && old.1 == new.1 && old.2 == new.2 && old.3 == new.3) && new.0.dependencies.iter().all(|d| self.kept.contains(&d.crate_id)) { self.kept.insert(*k); }
-        }
         let mut delta = Delta::default();
         let named = |k: &Crate| k.data(&self.db).target_kind.is_proc_macro();
+        // The dependencies come before the crates that use them.
         for k in all_crates(&self.db).iter() {
             let (new, local) = (&after[k], k.data(&self.db).origin.is_local());
             let Some(old) = before.get(k) else { delta.lost.insert(*k); continue };
             let (mut a, mut b) = (old.0.clone(), new.0.clone());
             let (was, now) = (std::mem::take(&mut a.dependencies), std::mem::take(&mut b.dependencies));
+            let env = old.3 != new.3 || old.1.version != new.1.version;
             // A procedural macro acts only through its results, which will be compared.
-            let mut lost = !local && touched.contains(k) || a != b || old.1.display_name != new.1.display_name || old.2 != new.2 || now.iter().any(|d| delta.lost.contains(&d.crate_id) && !named(&d.crate_id));
+            let mut lost = !local && (env || touched.contains(k)) || a != b || old.1.display_name != new.1.display_name || old.2 != new.2 || now.iter().any(|d| was.contains(d) && delta.lost.contains(&d.crate_id) && !named(&d.crate_id));
+            // One name more or less only concerns the code that writes it. In the text of a dependency, which has not
+            // changed and still compiles, none does: an optional dependency that nothing used.
             for d in &was {
                 if now.contains(d) { continue; }
-                match now.iter().find(|n| n.name == d.name) { Some(n) if named(&n.crate_id) => { delta.env.insert(*k); } _ => lost = true }
+                match now.iter().find(|n| n.name == d.name) {
+                    Some(n) if named(&n.crate_id) => { delta.env.insert(*k); }
+                    Some(_) => lost = true,
+                    None => delta.names.push((*k, d.name.to_string())),
+                }
             }
             for d in &now { if !was.iter().any(|w| w.name == d.name) { delta.names.push((*k, d.name.to_string())); } }
-            if old.3 != new.3 || old.1.version != new.1.version { delta.env.insert(*k); }
+            if env { delta.env.insert(*k); }
             if lost { delta.lost.insert(*k); }
+            let same = !lost && !env && !touched.contains(k);
+            if same && (!local || old.0 == new.0 && new.0.dependencies.iter().all(|d| self.kept.contains(&d.crate_id))) { self.kept.insert(*k); }
         }
         self.delta = delta;
         Ok([metadata, built, reading, lap()])

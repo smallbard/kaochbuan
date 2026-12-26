@@ -104,13 +104,13 @@ impl World {
         let read = self.front().refresh_macros(&data, moved);
         let mut delta = std::mem::take(&mut self.front().delta);
         delta.env.extend(&read);
-        let mut lost = read.into_iter().collect::<HashSet<_>>();
+        let lost = read.into_iter().collect::<HashSet<_>>();
         kaochbuan::names::resolve(self.db(), bin);
         let (main, krate, _) = hir::attach_db(self.db(), || main_of(self.db(), bin))?;
         (self.main, self.krate) = (main, krate);
         crate::memory::trim();
-        lost.extend(hir::Crate::all(self.db()).into_iter().map(base_db::Crate::from).filter(|k| !unsafe { &*self.front }.kept.contains(k)));
-        let kept = self.front().without(&lost);
+        let mut kept = self.front().without(&lost);
+        kept.retain(|k| unsafe { &*self.front }.kept.contains(k));
         self.switch(&kept, &delta);
         if moved { unsafe { (*self.vm).relocate(); } }
         Ok(())
@@ -183,6 +183,8 @@ impl World {
     fn rehearse(&mut self) {
         use base_db::SourceDatabase;
         let db = unsafe { &raw mut (*self.front).db };
+        // Before the cleanup: this reads the macros again.
+        self.seal();
         let file = self.krate.root_file(self.db());
         let text = self.db().file_text(file).text(self.db()).to_string();
         for t in [format!("{text}\n"), text] {

@@ -170,8 +170,39 @@ The base needs about one minute, after its first program, to be ready.
   copies its outputs to `out/` in the cache, and what was built for another one is built again (`project::Turn`).
 - **An included file** (`include_str!`) that differs is a modification of the crates that include it. Before, the session
   reloaded everything, and the base started over.
-- **Not solved**: a worktree whose crates at the bottom of the graph differ translates again everything that mentions the
-  workspace. Doing better requires knowing what each translated function depends on.
+- **Not solved at this step**: a worktree whose crates at the bottom of the graph differ translates again everything that
+  mentions the workspace. The next section deals with it.
+
+## Keeping what a change does not concern
+
+The base notes what each translated function depends on: signatures, bodies, types, traits, constants and macros. When a
+session changes version, it compares the text of these items, without asking rust-analyzer. Asking it was tried: about
+10 s, and 3.5 to 3.9 GB of copied pages.
+
+Measured on 2026-12-26 with the same server, one measurement each, on the same day for both columns.
+
+| | Before | After |
+|---|---|---|
+| Functions kept, worktree 5 commits away | not measured | 96 % |
+| Functions kept, 60 commits away | not measured | 27 % |
+| Ready, 5 commits away | 33 s | 24 s |
+| Ready, 60 commits away | 37 s | 36 s |
+| Ready, same worktree | 11 to 13 s | 11 to 12 s |
+| Memory private to a session, 5 commits away | 6.7 GB | 4.8 GB |
+| Memory private to a session, 60 commits away | 7.7 GB | 7.8 GB |
+| Memory of the base | 7.0 GB | 7.3 GB |
+| First reload after a change of version | 2.1 s | 3.1 s |
+
+- **Nothing is gained when an external crate changes its features.** This is the case 60 commits away: everything above
+  such a crate is translated again. Only its text is known to be the same, not what `cfg` keeps of it.
+- **Macros that read something** (`env!`, `include_str!`, procedural macros) are judged by their result. When a macro
+  evaluated in advance contains another one, as in `concat!(env!("A"))`, its result is assumed to differ.
+- **The first reload is slower**: rust-analyzer has not looked at the kept bodies yet.
+- **Control.** `KAO_CHECK=1` translates again all that was kept and prints the differences in code, constants and layouts.
+  It ignores padding, unions and code already optimized. No difference on the backend project, for 228,232 and 64,704
+  functions. The tests use it with one case per kind of dependency.
+- **Accepted limit**: importing a trait of an external crate, without naming it anywhere else, can change which method a
+  call reaches. The functions of that file that do not write its name are kept.
 
 ## Known limits
 
@@ -181,6 +212,8 @@ The base needs about one minute, after its first program, to be ready.
   reads something else, such as the commit number, will give the base's value.
 - The first reload of a program launched without the service takes about 200 ms if it comes before the first cleanup,
   at least 5 s after launch. The following ones take 20 to 40 ms on ripgrep.
+- A reload does not see that an array length changed if it comes from a constant that the type only names, such as
+  `[u8; <T as Trait>::LEN]`: the old size remains until the program is restarted.
 
 ## Points to watch
 
