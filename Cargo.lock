@@ -836,6 +836,7 @@ dependencies = [
  "kaochbuan",
  "libc",
  "notify",
+ "serde_json",
  "vfs",
 ]
 

@@ -631,7 +631,9 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
         }
     }
     let db = w.db();
-    let (main, krate, name) = hir::attach_db(db, || main_of(db, o.bin.as_deref()))?;
+    let found = hir::attach_db(db, || main_of(db, o.bin.as_deref()));
+    let (main, krate, name) = found.inspect_err(|e| crate::explain(&o, e))?;
+    crate::check::start(&o);
     if krate != w.krate {
         w.krate = krate;
         let kept = w.front().without(&HashSet::new());
@@ -671,8 +673,16 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
         .join();
     note_profile();
     match r {
-        Ok(Ok(code)) => Ok(code),
-        Ok(Err(e)) => bail!(e),
+        Ok(Ok(code)) => {
+            if code != 0 && kaochbuan::trapped() {
+                crate::check::explain(&o);
+            }
+            Ok(code)
+        }
+        Ok(Err(e)) => {
+            crate::check::explain(&o);
+            bail!(e)
+        }
         Err(_) => Ok(1),
     }
 }

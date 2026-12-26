@@ -1,6 +1,7 @@
 //! `kaochbuan run` runs a Cargo project without compiling it; `kaochbuan watch` also reloads its sources.
 //! With `--service`, the program comes from a service shared by all projects (ADR 0002).
 mod base;
+mod check;
 mod client;
 mod memory;
 mod service;
@@ -34,13 +35,14 @@ pub struct Options {
     quiet: bool,
     watch: bool,
     check: bool,
+    full_errors: bool,
     eco: bool,
     service: bool,
     natives: Vec<String>,
 }
 
 fn options(a: &[String]) -> anyhow::Result<Options> {
-    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan list|stop";
+    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan list|stop";
     let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() {
         Some("run") => false,
@@ -54,6 +56,7 @@ fn options(a: &[String]) -> anyhow::Result<Options> {
         quiet: false,
         watch,
         check: true,
+        full_errors: false,
         eco: false,
         service: std::env::var_os("KAO_SERVICE").is_some_and(|v| v == "1"),
         natives: vec![],
@@ -68,6 +71,7 @@ fn options(a: &[String]) -> anyhow::Result<Options> {
             "--native" => o.natives = a.next().context(usage)?.split(',').map(str::to_owned).collect(),
             "--service" => o.service = true,
             "--no-check" => o.check = false,
+            "--full-errors" => o.full_errors = true,
             "--eco" => o.eco = true,
             "--quiet" => o.quiet = true,
             x if x.starts_with('-') => bail!("unknown option: {x}\n{usage}"),
@@ -83,6 +87,9 @@ fn options(a: &[String]) -> anyhow::Result<Options> {
     o.project = std::fs::canonicalize(&o.project).with_context(|| o.project.display().to_string())?;
     Ok(o)
 }
+
+/// Beginning of the error of a project without `main`: also the case if its file has a syntax error.
+const NO_BINARY: &str = "no binary";
 
 /// `main` function of the requested binary, and its crate.
 fn main_of(db: &RootDatabase, bin: Option<&str>) -> anyhow::Result<(hir_def::FunctionId, Crate, String)> {
@@ -104,7 +111,7 @@ fn main_of(db: &RootDatabase, bin: Option<&str>) -> anyhow::Result<(hir_def::Fun
     // Build scripts also have a `main`.
     found.retain(|f| !f.2.starts_with("build_script"));
     match found.len() {
-        0 => bail!("no binary{}", bin.map_or_default(|b| format!(" named {b}"))),
+        0 => bail!("{NO_BINARY}{}", bin.map_or_default(|b| format!(" named {b}"))),
         1 => Ok(found.remove(0)),
         _ => bail!(
             "several binaries, choose one with --bin: {}",
@@ -130,6 +137,7 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("service") => return service::main(),
         Some("list" | "stop") => std::process::exit(client::ask(&args[0])?),
+        Some("checker") => return check::main(&args[1..]),
         // Started by the service.
         Some("base") => {
             kaochbuan::deep_thread("main").spawn(base::main)?.join().expect("base")?;
@@ -143,6 +151,13 @@ fn main() -> anyhow::Result<()> {
     }
     let code = kaochbuan::deep_thread("main").spawn(move || run(o))?.join().expect("main thread")?;
     std::process::exit(code)
+}
+
+/// If this error may come from code that rustc rejects, shows what rustc says of it.
+fn explain(o: &Options, e: &anyhow::Error) {
+    if e.to_string().starts_with(NO_BINARY) {
+        check::explain(o);
+    }
 }
 
 fn argv(name: String, o: &Options) -> anyhow::Result<Vec<CString>> {
@@ -163,7 +178,9 @@ fn run(o: Options) -> anyhow::Result<i32> {
     // The database lives as long as the process, and changes only through `Machine::reload`.
     let db: *mut RootDatabase = Box::into_raw(Box::new(db));
     let shared: &'static RootDatabase = unsafe { &*db };
-    let (main, krate, name) = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()))?;
+    let found = hir::attach_db(shared, || main_of(shared, o.bin.as_deref()));
+    let (main, krate, name) = found.inspect_err(|e| explain(&o, e))?;
+    check::start(&o);
     let args = argv(name, &o)?;
     let bin = args[0].to_str()?.to_owned();
     let vm = Machine::new(shared, krate.into())
@@ -181,7 +198,10 @@ fn run(o: Options) -> anyhow::Result<i32> {
         })?;
         return match vm.main(main, &args) {
             Ok(code) => Ok(code),
-            Err(e) => bail!("{e:?}"),
+            Err(e) => {
+                check::explain(&o);
+                bail!("{e:?}")
+            }
         };
     }
     let mut vfs = vfs;
@@ -269,7 +289,7 @@ impl<'a> Reloader<'a> {
             }
             v
         });
-        let sources = watch::Sources::new(&o.project, &dirs, o.check)?;
+        let sources = watch::Sources::new(&o.project, &dirs)?;
         Ok(Reloader { project: &o.project, vm, vfs, main, sources, known, todo: BTreeSet::new() })
     }
     /// Waits for modifications and adds them to those that remain; returns the time of the first one.

@@ -17,14 +17,26 @@ their worktrees ([ADR 0002](docs/adr/0002-central-service-and-fork-sessions.md))
 
 `run` and `watch` give the memory used for loading back to the system a few seconds after launch.
 `watch` reloads modified functions while the program is running, or runs `main` again if it has finished.
+
+`cargo check` runs in the background at launch, then after each modification with `watch`. Its errors go to the standard
+error, followed by a verdict that a script or an agent can wait for:
+
+    src/main.rs:1:26: error[E0308]: mismatched types: expected `u32`, found `&str`
+    [kaochbuan] cargo check: 1 error (see above); running this code may not work
+
+Without errors, the line is `[kaochbuan] cargo check: ok`, with the number of warnings if there are any. `run` does not
+wait for the verdict, unless the program contains code that cannot run: if it ends first, it says so. It uses the
+`target` folder of the project, as `cargo check` does by hand.
+
 C code compiled by the dependencies' `build.rs` is loaded on demand (this needs a `cc` command).
 
 | Option | Effect |
 |---|---|
 | `--no-check` | Does not run `cargo check` in the background: code that rustc would reject is no longer reported |
+| `--full-errors` | Shows the complete messages of rustc, with its suggestions, instead of one line for each |
 | `--native a,b` | Runs the hot functions of these dependencies as optimized code; `a!` also accepts those that have global state |
 | `--eco` | Limits memory use during launch, which then takes longer |
-| `--quiet` | Hides loading messages |
+| `--quiet` | Hides loading messages, and the verdict of `cargo check` when there is no error |
 
 | Variable | Effect |
 |---|---|

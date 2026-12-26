@@ -1236,6 +1236,7 @@ impl<'db> Machine<'db> {
         if !self.live {
             return None;
         }
+        TRAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
         self.locked(|| {
             let f = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"])?;
             let text = format!("code that cannot run: {m}");
@@ -1249,6 +1250,12 @@ impl<'db> Machine<'db> {
             .collect();
         Fault::Error(format!("{m} [stack: {}]", at.join(" < ")))
     }
+}
+
+static TRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Did a reloadable program panic because of code that cannot run?
+pub fn trapped() -> bool {
+    TRAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Instruction without jump or call.

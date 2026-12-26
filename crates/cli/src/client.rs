@@ -60,7 +60,7 @@ pub fn run(o: &Options, args: &[String]) -> anyhow::Result<i32> {
     };
     let r = Request { verb: "run".into(), stamp: stamp(), program: Some(program) };
     loop {
-        if let Some(code) = talk(&r, &[0, 1, 2])? {
+        if let Some(code) = talk(&r, &[0, 1, 2]).inspect_err(|e| crate::explain(o, e))? {
             return Ok(code);
         }
     }

@@ -38,7 +38,7 @@ mod source;
 mod sync;
 mod ty;
 
-pub use interp::{Fault, Machine};
+pub use interp::{Fault, Machine, trapped};
 pub use jit::settle;
 pub use libs::included;
 
