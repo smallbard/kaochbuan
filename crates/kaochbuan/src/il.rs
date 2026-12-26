@@ -132,23 +132,99 @@ pub enum Term<'db> {
 #[derive(Clone, PartialEq)]
 pub struct Bb<'db> { pub stmts: Vec<Stmt<'db>>, pub term: Term<'db> }
 
-impl<'db> Operand<'db> { fn constant(&self) -> Option<&Const<'db>> { match self { Operand::Const(c, _) => Some(c), _ => None } } }
-impl<'db> Bb<'db> {
-    /// All the constants of the block.
-    pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) {
-        let mut op = |o: &Operand<'db>| if let Some(c) = o.constant() { f(c) };
-        for s in &self.stmts {
-            match &s.rv {
-                Rvalue::Use(a) | Rvalue::Un(_, a) | Rvalue::Cast(_, a) | Rvalue::Union(_, a) | Rvalue::Repeat(a) => op(a),
-                Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { op(a); op(b); }
-                Rvalue::Aggregate(_, v) => v.iter().for_each(&mut op),
-                Rvalue::Addr(_) | Rvalue::Variant(_) | Rvalue::Discr(_) | Rvalue::Len(_) => {}
+/// What an instruction does with a place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// Its variant, its discriminant or its length.
+    Look,
+    /// Its address.
+    Borrow,
+    Write,
+    Drop,
+}
+/// Everything an instruction names.
+pub enum Part<'a, 'db> { Operand(&'a Operand<'db>), Place(Access, &'a Place), /// Register read by itself.
+    Local(&'a Local) }
+pub enum PartMut<'a, 'db> { Operand(&'a mut Operand<'db>), Place(Access, &'a mut Place), Local(&'a mut Local) }
+
+/// The only traversals of the IL: any other goes through them, and a new form of instruction does not compile until it is
+/// described here. In both forms, shared and exclusive; what is read comes before what is written.
+macro_rules! traversals { ($Part:ident, $parts:ident, $targets:ident, $($m:tt)?) => {
+    impl<'db> Stmt<'db> {
+        pub fn $parts(&$($m)? self, f: &mut dyn FnMut($Part<'_, 'db>)) {
+            match &$($m)? self.rv {
+                Rvalue::Use(a) | Rvalue::Un(_, a) | Rvalue::Cast(_, a) | Rvalue::Union(_, a) | Rvalue::Repeat(a) => f($Part::Operand(a)),
+                Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { f($Part::Operand(a)); f($Part::Operand(b)); }
+                Rvalue::Aggregate(_, v) => for a in v { f($Part::Operand(a)) },
+                Rvalue::Addr(p) => f($Part::Place(Access::Borrow, p)),
+                Rvalue::Variant(p) | Rvalue::Discr(p) | Rvalue::Len(p) => f($Part::Place(Access::Look, p)),
+            }
+            f($Part::Place(Access::Write, &$($m)? self.dest));
+        }
+    }
+    impl<'db> Term<'db> {
+        pub fn $parts(&$($m)? self, f: &mut dyn FnMut($Part<'_, 'db>)) {
+            match self {
+                Term::Switch { op, cases: _, other: _ } | Term::Raise(op) => f($Part::Operand(op)),
+                Term::Assert { cond, check, expected: _, target: _, unwind: _, at: _ } => {
+                    f($Part::Operand(cond));
+                    match check {
+                        Check::Bounds(i, n) => { f($Part::Local(i)); f($Part::Local(n)); }
+                        Check::Overflow(_) | Check::NegOverflow | Check::DivZero | Check::RemZero | Check::Resumed | Check::ResumedPanic => {}
+                    }
+                }
+                Term::Drop { place, target: _, unwind: _ } => f($Part::Place(Access::Drop, place)),
+                Term::Call { func, args, dest, target: _, unwind: _, at: _ } => {
+                    match func { Callee::Ptr(a) => f($Part::Operand(a)), Callee::Fn(..) | Callee::Inst(_) => {} }
+                    for a in args { f($Part::Operand(a)); }
+                    f($Part::Place(Access::Write, dest));
+                }
+                Term::Goto(_) | Term::Yield { target: _, drop: _ } | Term::Return | Term::Resume | Term::Unreachable => {}
             }
         }
-        match &self.term {
-            Term::Switch { op: a, .. } | Term::Assert { cond: a, .. } | Term::Raise(a) => op(a),
-            Term::Call { func, args, .. } => { if let Callee::Ptr(a) = func { op(a); } args.iter().for_each(op); }
-            _ => {}
+        /// Blocks that can follow.
+        pub fn $targets(&$($m)? self, f: &mut dyn FnMut(&$($m)? Block)) {
+            match self {
+                Term::Goto(b) => f(b),
+                Term::Switch { op: _, cases, other } => { for c in cases { f(&$($m)? c.1); } f(other); }
+                Term::Assert { target, unwind, cond: _, expected: _, check: _, at: _ } | Term::Drop { target, unwind, place: _ } | Term::Call { target, unwind, func: _, args: _, dest: _, at: _ } => { f(target); if let Some(u) = unwind { f(u); } }
+                Term::Yield { target, drop } => { f(target); f(drop); }
+                Term::Return | Term::Resume | Term::Unreachable | Term::Raise(_) => {}
+            }
+        }
+    }
+} }
+traversals!(Part, parts, targets,);
+traversals!(PartMut, parts_mut, targets_mut, mut);
+
+impl<'db> Term<'db> { pub fn succ(&self) -> Vec<Block> { let mut v = vec![]; self.targets(&mut |b| v.push(*b)); v } }
+impl<'db> PartMut<'_, 'db> {
+    /// All the registers, index registers included.
+    fn locals(self, f: &mut dyn FnMut(&mut Local)) {
+        let p = match self { PartMut::Local(l) => return f(l), PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => p, PartMut::Operand(Operand::Const(..)) => return };
+        f(&mut p.local);
+        for x in &mut p.proj { if let Proj::Index(l) = x { f(l); } }
+    }
+}
+impl<'db> Bb<'db> {
+    pub fn parts(&self, f: &mut dyn FnMut(Part<'_, 'db>)) { for s in &self.stmts { s.parts(f); } self.term.parts(f); }
+    pub fn parts_mut(&mut self, f: &mut dyn FnMut(PartMut<'_, 'db>)) { for s in &mut self.stmts { s.parts_mut(f); } self.term.parts_mut(f); }
+    /// All the constants of the block.
+    pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) { self.parts(&mut |p| if let Part::Operand(Operand::Const(c, _)) = p { f(c) }); }
+}
+impl<'db> Body<'db> {
+    /// All the places. The registers read by themselves (`Check::Bounds`) are not places: see `parts_mut`.
+    pub fn places_mut(&mut self, f: &mut dyn FnMut(&mut Place)) {
+        for b in &mut self.blocks { b.parts_mut(&mut |p| match p { PartMut::Place(_, p) | PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) => f(p), PartMut::Operand(Operand::Const(..)) | PartMut::Local(_) => {} }); }
+    }
+    /// Checks, in debug builds, that the body only names registers and blocks that exist. `split`: it no longer suspends.
+    pub fn verify(&self, after: &str, split: bool) {
+        if !cfg!(debug_assertions) { return; }
+        assert!(self.args < self.locals.len(), "after {after}: {} parameters for {} registers", self.args, self.locals.len());
+        for (i, b) in self.blocks.iter().enumerate() {
+            b.clone().parts_mut(&mut |p| p.locals(&mut |l| assert!((*l as usize) < self.locals.len(), "after {after}: unknown register _{l} in b{i}")));
+            b.term.targets(&mut |t| assert!((*t as usize) < self.blocks.len(), "after {after}: unknown block b{t} at the end of b{i}"));
+            assert!(!split || !matches!(b.term, Term::Yield { .. }), "after {after}: suspension at the end of b{i}");
         }
     }
 }

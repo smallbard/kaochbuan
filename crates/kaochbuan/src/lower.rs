@@ -215,7 +215,9 @@ fn build<'db, T>(db: &'db dyn HirDatabase, root: &Root<'db>, end: impl FnOnce(&C
     }
     // The parameters are the only registers created before the body.
     let mut body = lw.body;
+    body.verify("translation", false);
     crate::elaborate::run(&lw.cx, &mut body)?;
+    body.verify("elaboration", false);
     end(&lw.cx, body, &lw.dead)
 }
 
@@ -331,8 +333,8 @@ impl<'a, 'db> Lower<'a, 'db> {
         let mut err = None;
         // A variable of an enclosing body that rust-analyzer did not capture would have no value.
         let foreign: HashMap<Local, BindingId> = self.bindings.iter().filter(|(b, l)| !self.owned(**b, e) && !caps.iter().any(|c| c.0 == **l)).map(|(b, l)| (*l, *b)).collect();
-        for_places(&mut self.body, |p| if let Some(b) = foreign.get(&p.local) { err = Some(format!("variable {} used without being captured", self.store[*b].name.as_str())); });
-        for_places(&mut self.body, |p| {
+        self.body.places_mut(&mut |p| if let Some(b) = foreign.get(&p.local) { err = Some(format!("variable {} used without being captured", self.store[*b].name.as_str())); });
+        self.body.places_mut(&mut |p| {
             if !caps.iter().any(|c| c.0 == p.local) { return; }
             match caps.iter().find(|(l, from, _)| *l == p.local && p.proj.starts_with(from)) {
                 Some((_, from, to)) => { let rest = p.proj[from.len()..].to_vec(); p.local = this; p.proj = to.iter().copied().chain(rest).collect(); }
@@ -1455,28 +1457,6 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
         self.set(dest.p, Rvalue::Use(o));
         Ok(())
-    }
-}
-
-/// Applies `f` to all the places of the body, including the index registers.
-pub fn for_places(b: &mut Body<'_>, mut f: impl FnMut(&mut Place)) {
-    fn op(o: &mut Operand<'_>, f: &mut impl FnMut(&mut Place)) { if let Operand::Copy(p) | Operand::Move(p) = o { f(p) } }
-    for bb in &mut b.blocks {
-        for s in &mut bb.stmts {
-            f(&mut s.dest);
-            match &mut s.rv {
-                Rvalue::Use(o) | Rvalue::Un(_, o) | Rvalue::Cast(_, o) | Rvalue::Union(_, o) | Rvalue::Repeat(o) => op(o, &mut f),
-                Rvalue::Addr(p) | Rvalue::Variant(p) | Rvalue::Discr(p) | Rvalue::Len(p) => f(p),
-                Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { op(a, &mut f); op(b, &mut f); }
-                Rvalue::Aggregate(_, os) => os.iter_mut().for_each(|o| op(o, &mut f)),
-            }
-        }
-        match &mut bb.term {
-            Term::Switch { op: o, .. } | Term::Assert { cond: o, .. } | Term::Raise(o) => op(o, &mut f),
-            Term::Drop { place, .. } => f(place),
-            Term::Call { func, args, dest, .. } => { if let Callee::Ptr(o) = func { op(o, &mut f); } args.iter_mut().for_each(|o| op(o, &mut f)); f(dest); }
-            _ => {}
-        }
     }
 }
 

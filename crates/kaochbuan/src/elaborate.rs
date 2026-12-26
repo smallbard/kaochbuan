@@ -28,8 +28,8 @@ pub fn run<'db>(cx: &Cx<'db>, body: &mut Body<'db>) -> Res<()> {
     for l in &dropped { e.flag(&(*l).into()); }
     let mut moved = vec![];
     for b in &e.body.blocks {
-        for s in &b.stmts { moves(&s.rv, &mut moved); }
-        if let Term::Call { args, .. } = &b.term { for a in args { op_move(a, &mut moved); } }
+        for s in &b.stmts { s.parts(&mut |p| moves(p, &mut moved)); }
+        if let Term::Call { .. } = b.term { b.term.parts(&mut |p| moves(p, &mut moved)); }
     }
     for p in moved.into_iter().filter(|p| dropped.binary_search(&p.local).is_ok()) {
         if !e.trackable(&p)? { continue; }
@@ -46,15 +46,7 @@ pub fn run<'db>(cx: &Cx<'db>, body: &mut Body<'db>) -> Res<()> {
     Ok(())
 }
 
-fn op_move(o: &Operand<'_>, out: &mut Vec<Place>) { if let Operand::Move(p) = o { out.push(p.clone()); } }
-fn moves(rv: &Rvalue<'_>, out: &mut Vec<Place>) {
-    match rv {
-        Rvalue::Use(o) | Rvalue::Un(_, o) | Rvalue::Cast(_, o) | Rvalue::Union(_, o) | Rvalue::Repeat(o) => op_move(o, out),
-        Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { op_move(a, out); op_move(b, out); }
-        Rvalue::Aggregate(_, os) => os.iter().for_each(|o| op_move(o, out)),
-        _ => {}
-    }
-}
+fn moves(p: Part<'_, '_>, out: &mut Vec<Place>) { if let Part::Operand(Operand::Move(p)) = p { out.push(p.clone()); } }
 
 impl<'db> Elab<'_, 'db> {
     fn flag(&mut self, p: &Place) {
@@ -94,7 +86,7 @@ impl<'db> Elab<'_, 'db> {
         let mut todo: Vec<Block> = self.body.blocks.iter().filter_map(|b| match &b.term { Term::Drop { unwind, .. } | Term::Call { unwind, .. } | Term::Assert { unwind, .. } => *unwind, _ => None }).collect();
         while let Some(b) = todo.pop() {
             if std::mem::replace(&mut c[b as usize], true) { continue; }
-            succ(&self.body.blocks[b as usize].term, |s| todo.push(s));
+            self.body.blocks[b as usize].term.targets(&mut |s| todo.push(*s));
         }
         c
     }
@@ -103,19 +95,19 @@ impl<'db> Elab<'_, 'db> {
         let mut out = Vec::with_capacity(stmts.len());
         for s in stmts {
             let mut m = vec![];
-            moves(&s.rv, &mut m);
+            s.parts(&mut |p| moves(p, &mut m));
             let dest = s.dest.clone();
             out.push(s);
             for p in m { self.mark(&p, false, &mut out); }
             self.mark(&dest, true, &mut out);
         }
         match self.body.blocks[b].term.clone() {
-            Term::Call { args, dest, target, .. } => {
+            ref t @ Term::Call { ref dest, target, .. } => {
                 let mut m = vec![];
-                args.iter().for_each(|a| op_move(a, &mut m));
+                t.parts(&mut |p| moves(p, &mut m));
                 for p in m { self.mark(&p, false, &mut out); }
                 let mut init = vec![];
-                self.mark(&dest, true, &mut init);
+                self.mark(dest, true, &mut init);
                 // The target block has only this call as predecessor; it may have been rewritten or not.
                 self.body.blocks[target as usize].stmts.splice(0..0, init);
             }
@@ -202,16 +194,6 @@ impl<'db> Elab<'_, 'db> {
     }
 }
 
-pub fn succ(t: &Term<'_>, mut f: impl FnMut(Block)) {
-    match t {
-        Term::Goto(b) => f(*b),
-        Term::Switch { cases, other, .. } => { cases.iter().for_each(|c| f(c.1)); f(*other); }
-        Term::Assert { target, unwind, .. } | Term::Drop { target, unwind, .. } | Term::Call { target, unwind, .. } => { f(*target); if let Some(u) = unwind { f(*u); } }
-        Term::Yield { target, drop } => { f(*target); f(*drop); }
-        Term::Return | Term::Resume | Term::Unreachable | Term::Raise(_) => {}
-    }
-}
-
 /// Propagates the value of the flags; removes those whose tests all have a known outcome.
 fn fold_flags(body: &mut Body<'_>, flags: &[Local]) {
     let index: HashMap<Local, usize> = flags.iter().enumerate().map(|(i, f)| (*f, i)).collect();
@@ -239,7 +221,7 @@ fn fold_flags(body: &mut Body<'_>, flags: &[Local]) {
                 if v & 1 != 0 { st[i] = 1; go(no, &st); }
                 if v & 2 != 0 { st[i] = 2; go(yes, &st); }
             }
-            None => succ(&body.blocks[b as usize].term, |s| go(s, &st)),
+            None => body.blocks[b as usize].term.targets(&mut |s| go(*s, &st)),
         }
     }
     let mut used = vec![false; flags.len()];

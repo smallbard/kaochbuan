@@ -74,24 +74,9 @@ pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
 
 fn kind<'db>(op: &Op<'db>) -> (std::mem::Discriminant<Op<'db>>, u8) { (std::mem::discriminant(op), if let Op::Switch { t, .. } = op { t.size } else { 0 }) }
 
-pub fn is_end(op: &Op<'_>) -> bool {
-    matches!(op, Op::Jump(_) | Op::Switch { .. } | Op::Call { .. } | Op::CallPtr { .. } | Op::CallDyn(_) | Op::DropAt { .. } | Op::Catch { .. } | Op::Raise { .. } | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_))
-}
-/// Normal (`false`) and unwind (`true`) jumps.
-pub fn targets(op: &mut Op<'_>, mut f: impl FnMut(&mut u32, bool)) {
-    let un = |u: &mut u32, f: &mut dyn FnMut(&mut u32, bool)| if *u != NONE { f(u, true) };
-    match op {
-        Op::Jump(t) => f(t, false),
-        Op::Switch { cases, other, .. } => { cases.iter_mut().for_each(|c| f(&mut c.1, false)); f(other, false); }
-        Op::Assert { fail, .. } | Op::FastOv { fail, .. } | Op::FastAssert { fail, .. } => f(fail, true),
-        Op::Raise { unwind, .. } => un(unwind, &mut f),
-        Op::Call { next, unwind, .. } | Op::CallPtr { next, unwind, .. } | Op::DropAt { next, unwind, .. } => { f(next, false); un(unwind, &mut f); }
-        Op::CallDyn(y) => { f(&mut y.next, false); un(&mut y.unwind, &mut f); }
-        Op::Catch { next, .. } => f(next, false),
-        Op::FastBr { yes, no, .. } => { f(yes, false); f(no, false); }
-        _ => {}
-    }
-}
+pub fn is_end(op: &Op<'_>) -> bool { op.nature() == Nature::End }
+/// Normal (`false`) and unwind (`true`) jumps, inside the function.
+pub fn targets(op: &mut Op<'_>, mut f: impl FnMut(&mut u32, bool)) { op.jumps(&mut |t, why| if *t != NONE { f(t, why != Jump::Normal) }); }
 
 /// Bytes of the frame read to compute the address itself.
 pub fn base_reads(p: &Lp) -> impl Iterator<Item = (u32, u32)> + '_ {
@@ -214,12 +199,8 @@ impl<'db> Ir<'db> {
                 let mut out = src.clone();
                 for op in &mut out {
                     shift(op, off as u32, first);
-                    match op {
-                        Op::Raise { unwind: u, .. } | Op::Call { unwind: u, .. } | Op::CallPtr { unwind: u, .. } | Op::DropAt { unwind: u, .. } if *u == NONE => *u = unwind,
-                        Op::CallDyn(y) if y.unwind == NONE => y.unwind = unwind,
-                        Op::Resume if unwind != NONE => *op = Op::Jump(unwind),
-                        _ => {}
-                    }
+                    op.jumps(&mut |t, why| if why == Jump::Unwind && *t == NONE { *t = unwind });
+                    if let Op::Resume = op && unwind != NONE { *op = Op::Jump(unwind); }
                 }
                 if let Some(Op::Return) = out.last() {
                     out.pop();
@@ -582,7 +563,7 @@ impl<'db> Ir<'db> {
                     ops[i] = Op::Bin { op: *op, t: *t, u: *u, d: d.clone(), a: a.clone(), b: b.clone() };
                     changed = true;
                 }
-                let pure = matches!(ops[i], Op::Copy { .. } | Op::Addr { .. } | Op::Bin { .. } | Op::Checked { .. } | Op::BytesEq { .. } | Op::Un { .. } | Op::Conv { .. } | Op::Repeat { .. } | Op::Variant { .. } | Op::Len { .. });
+                let pure = ops[i].nature() == Nature::Pure;
                 if pure && accesses(&mut ops[i]).iter().all(|a| !matches!(a, A::Write(p, n) if !p.steps.is_empty() || !self.is_tracked(&tr, p.base) || self.any_live(&tr, &l, p.base, *n as u32))) {
                     keep[i] = false;
                     changed = true;
@@ -616,7 +597,7 @@ impl<'db> Ir<'db> {
             let mut pad = false;
             targets(&mut ops[i], |t, u| pad |= u && (self.any_live(tr, &live[*t as usize], d, n) || self.any_live(tr, &live[*t as usize], s, n)));
             if pad { return None; }
-            let careful = matches!(ops[i], Op::Native { .. } | Op::Repeat { .. });
+            let careful = ops[i].writes_early();
             let (mut found, mut blocked) = (false, false);
             for a in accesses(&mut ops[i]) {
                 if let Some(p) = lp_of(&a) { for (x, m) in base_reads(p) { blocked |= hits(x, m, s) || hits(x, m, d) && careful; found |= hits(x, m, d); } }

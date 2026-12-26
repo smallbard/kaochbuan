@@ -23,4 +23,5 @@ jobs:
       # Some tests build their sample projects with `--offline`.
       - run: cargo fetch --locked
       - run: cargo clippy --locked --release --all-targets -- -D warnings
-      - run: cargo test --locked --release --workspace --no-fail-fast
+      # With the internal checks of the machine: body of each function after each pass, tables used under their lock.
+      - run: cargo test --locked --release --workspace --no-fail-fast --config 'profile.release.package.kaochbuan.debug-assertions=true'

@@ -16,6 +16,11 @@ compile_error!("only Linux x86-64 is supported for now");
 /// Registers of a call; after the call, the first two of each kind carry the result.
 #[repr(C, align(16))]
 pub struct Regs { int: [u64; 6], sse: [u128; 8], stack: *const u64, words: usize, target: usize }
+// The assembly below writes these offsets in full.
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(Regs, int) == 0 && offset_of!(Regs, sse) == 48 && offset_of!(Regs, stack) == 176 && offset_of!(Regs, words) == 184 && offset_of!(Regs, target) == 192 && size_of::<Regs>() == 208);
+};
 
 global_asm!(r#"
 .text

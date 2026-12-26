@@ -7,7 +7,7 @@ use hir_def::{VariantId, expr_store::ExpressionStore};
 use hir_ty::{InferenceResult, db::InternedCoroutineId, next_solver::{GenericArgs, Region, Ty, TyKind}};
 use rustc_type_ir::{ClosureKind, Interner, inherent::{GenericArgs as _, IntoKind, Ty as _}};
 
-use crate::{Res, bail, il::*, lower::for_places, ty::Cx};
+use crate::{Res, bail, il::*, ty::Cx};
 
 /// States: never started, finished, interrupted by a panic, then one per suspension.
 const DONE: u128 = 1;
@@ -56,42 +56,32 @@ impl Effect {
         // Writing through a pointer reads it; writing a part of the register reads nothing of it.
         if p.proj.contains(&Proj::Deref) { self.uses.push(p.local); } else { self.dest = Some(p.local); }
     }
-    fn op(&mut self, o: &Operand<'_>) { if let Operand::Copy(p) | Operand::Move(p) = o { self.read(p); } }
-    fn stmt(s: &Stmt<'_>) -> Effect {
-        let mut e = Effect::default();
-        match &s.rv {
-            Rvalue::Use(o) | Rvalue::Un(_, o) | Rvalue::Cast(_, o) | Rvalue::Union(_, o) | Rvalue::Repeat(o) => e.op(o),
-            Rvalue::Bin(_, a, b) | Rvalue::Checked(_, a, b) | Rvalue::BytesEq(a, b) => { e.op(a); e.op(b); }
-            Rvalue::Aggregate(_, os) => os.iter().for_each(|o| e.op(o)),
-            Rvalue::Variant(p) | Rvalue::Discr(p) | Rvalue::Len(p) => e.read(p),
-            Rvalue::Addr(p) => { e.read(p); if !p.proj.contains(&Proj::Deref) { e.borrow = Some(p.local); } }
+    fn part(&mut self, p: Part<'_, '_>) {
+        match p {
+            Part::Operand(Operand::Copy(p) | Operand::Move(p)) | Part::Place(Access::Look | Access::Drop, p) => self.read(p),
+            Part::Operand(Operand::Const(..)) => {}
+            Part::Place(Access::Borrow, p) => { self.read(p); if !p.proj.contains(&Proj::Deref) { self.borrow = Some(p.local); } }
+            Part::Place(Access::Write, p) => self.write(p),
+            Part::Local(l) => self.uses.push(*l),
         }
-        e.write(&s.dest);
-        e
     }
+    fn stmt(s: &Stmt<'_>) -> Effect { let mut e = Effect::default(); s.parts(&mut |p| e.part(p)); e }
     fn term(t: &Term<'_>) -> Effect {
         let mut e = Effect::default();
-        match t {
-            Term::Switch { op, .. } | Term::Raise(op) => e.op(op),
-            Term::Assert { cond, check, .. } => { e.op(cond); if let Check::Bounds(i, n) = check { e.uses.extend([*i, *n]); } }
-            Term::Drop { place, .. } => e.read(place),
-            Term::Call { func, args, dest, .. } => { if let Callee::Ptr(o) = func { e.op(o); } args.iter().for_each(|o| e.op(o)); e.write(dest); }
-            Term::Return => e.uses.push(RET),
-            Term::Goto(_) | Term::Yield { .. } | Term::Resume | Term::Unreachable => {}
-        }
+        t.parts(&mut |p| e.part(p));
+        if let Term::Return = t { e.uses.push(RET); }
         e
     }
     /// Registers alive before the instruction, from those alive after it.
     fn before(&self, live: &mut Bits) { if let Some(d) = self.def { live.cut(d); } for u in &self.uses { live.add(*u); } }
 }
 
-fn succ(t: &Term<'_>) -> Vec<Block> { let mut v = vec![]; crate::elaborate::succ(t, |b| v.push(b)); v }
 fn reach(b: &Body<'_>, from: Vec<Block>, stop: bool) -> Vec<bool> {
     let (mut seen, mut todo) = (vec![false; b.blocks.len()], from);
     while let Some(x) = todo.pop() {
         if std::mem::replace(&mut seen[x as usize], true) { continue; }
         let t = &b.blocks[x as usize].term;
-        if !(stop && matches!(t, Term::Yield { .. })) { todo.extend(succ(t)); }
+        if !(stop && matches!(t, Term::Yield { .. })) { todo.extend(t.succ()); }
     }
     seen
 }
@@ -114,8 +104,8 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
     // Registers read later: backwards.
     let mut live = vec![Bits::new(nl); n];
     let mut before: Vec<Vec<Block>> = vec![vec![]; n];
-    for b in 0..n { for s in succ(&body.blocks[b].term) { before[s as usize].push(b as Block); } }
-    let out = |live: &[Bits], b: usize| { let mut l = Bits::new(nl); for s in succ(&body.blocks[b].term) { l.join(&live[s as usize]); } l };
+    for b in 0..n { for s in body.blocks[b].term.succ() { before[s as usize].push(b as Block); } }
+    let out = |live: &[Bits], b: usize| { let mut l = Bits::new(nl); for s in body.blocks[b].term.succ() { l.join(&live[s as usize]); } l };
     let mut todo: Vec<Block> = (0..n as Block).filter(|b| seen[*b as usize]).collect();
     while let Some(b) = todo.pop() {
         let b = b as usize;
@@ -134,7 +124,7 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
         let mut l = lent[b].clone().unwrap();
         ended(b, &mut l);
         for s in &body.blocks[b].stmts { if let Some(x) = Effect::stmt(s).borrow { l.add(x); } }
-        for s in succ(&body.blocks[b].term) {
+        for s in body.blocks[b].term.succ() {
             let new = match &mut lent[s as usize] { Some(o) => o.join(&l), e => { *e = Some(l.clone()); true } };
             if new { todo.push(s); }
         }
@@ -194,7 +184,7 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
     body.locals.push(body.locals[RET as usize]);
     field.push(field[RET as usize]);
     indices(&mut body, &field, Ty::new_usize(it));
-    for_places(&mut body, |p| {
+    body.places_mut(&mut |p| {
         match field.get(p.local as usize).copied().flatten() {
             Some(f) => { p.local = THIS; p.proj.splice(0..0, [Proj::Deref, Proj::Field(None, f)]); }
             None => if p.local == RET { p.local = value },
@@ -212,7 +202,7 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
         let first = std::mem::replace(&mut b.blocks[0], Bb { stmts: vec![], term: Term::Unreachable });
         let to = b.blocks.len() as Block;
         b.blocks.push(first);
-        for b in &mut b.blocks { retarget(&mut b.term, |x| if *x == 0 { *x = to }); }
+        for b in &mut b.blocks { b.term.targets_mut(&mut |x| if *x == 0 { *x = to }); }
         to
     };
     let moved = |b: Block, first: Block| if b == 0 { first } else { b };
@@ -262,6 +252,8 @@ pub fn split<'db>(cx: &Cx<'db>, id: InternedCoroutineId<'db>, me: Ty<'db>, mut b
         stmts: vec![Stmt { dest: was.into(), rv: Rvalue::Use(Operand::Copy(at(STATE))) }, state(BROKEN)],
         term: Term::Switch { op: Operand::Copy(was.into()), cases, other: dead },
     };
+    poll.verify("split", true);
+    drop.verify("split", true);
     Ok(Coroutine { poll, drop, fields, clash })
 }
 
@@ -281,16 +273,6 @@ pub fn called<'db>(cx: &Cx<'db>, closure: Ty<'db>, kind: ClosureKind) -> Res<Ty<
     Ok(sig)
 }
 
-fn retarget(t: &mut Term<'_>, mut f: impl FnMut(&mut Block)) {
-    match t {
-        Term::Goto(b) => f(b),
-        Term::Switch { cases, other, .. } => { cases.iter_mut().for_each(|c| f(&mut c.1)); f(other); }
-        Term::Assert { target, unwind, .. } | Term::Drop { target, unwind, .. } | Term::Call { target, unwind, .. } => { f(target); if let Some(u) = unwind { f(u); } }
-        Term::Yield { target, drop } => { f(target); f(drop); }
-        Term::Return | Term::Resume | Term::Unreachable | Term::Raise(_) => {}
-    }
-}
-
 /// An index must be a register of the frame: those saved in the future are copied before use.
 fn indices<'db>(body: &mut Body<'db>, field: &[Option<u32>], usize_ty: Ty<'db>) {
     let Body { locals, blocks, .. } = body;
@@ -302,15 +284,16 @@ fn indices<'db>(body: &mut Body<'db>, field: &[Option<u32>], usize_ty: Ty<'db>) 
             out.push(Stmt { dest: t.into(), rv: Rvalue::Use(Operand::Copy((*l).into())) });
             *l = t;
         };
-        for s in std::mem::take(&mut b.stmts) {
-            let mut one = Body { locals: vec![], args: 0, blocks: vec![Bb { stmts: vec![s], term: Term::Unreachable }], same: vec![], keep: false };
-            for_places(&mut one, |p| for x in &mut p.proj { if let Proj::Index(l) = x { copy(l, &mut out); } });
-            out.append(&mut one.blocks[0].stmts);
+        let mut part = |p: PartMut<'_, 'db>, out: &mut Vec<_>| match p {
+            PartMut::Operand(Operand::Copy(p) | Operand::Move(p)) | PartMut::Place(_, p) => for x in &mut p.proj { if let Proj::Index(l) = x { copy(l, out); } },
+            PartMut::Operand(Operand::Const(..)) => {}
+            PartMut::Local(l) => copy(l, out),
+        };
+        for mut s in std::mem::take(&mut b.stmts) {
+            s.parts_mut(&mut |p| part(p, &mut out));
+            out.push(s);
         }
-        let mut one = Body { locals: vec![], args: 0, blocks: vec![Bb { stmts: vec![], term: std::mem::replace(&mut b.term, Term::Unreachable) }], same: vec![], keep: false };
-        for_places(&mut one, |p| for x in &mut p.proj { if let Proj::Index(l) = x { copy(l, &mut out); } });
-        if let Term::Assert { check: Check::Bounds(i, n), .. } = &mut one.blocks[0].term { copy(i, &mut out); copy(n, &mut out); }
-        b.term = one.blocks.remove(0).term;
+        b.term.parts_mut(&mut |p| part(p, &mut out));
         b.stmts = out;
     }
 }

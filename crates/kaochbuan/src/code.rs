@@ -101,6 +101,46 @@ pub enum Op<'db> {
     /// Untranslated code: the error only appears if it is reached.
     Trap(String),
 }
+/// Why an operation goes to another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Jump { Normal, /// To the code that panics.
+    Fail, /// After a panic; `NONE`: in the caller.
+    Unwind }
+/// What the optimizer is allowed to do with an operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Nature { /// Only computes what it writes: useless if nobody reads it.
+    Pure, Effect, /// Last operation of a block.
+    End }
+/// Exhaustive on purpose: a new operation does not compile until it is described here.
+impl Op<'_> {
+    pub fn jumps(&mut self, f: &mut dyn FnMut(&mut u32, Jump)) {
+        use Jump::*;
+        match self {
+            Op::Jump(t) | Op::Loop(t) => f(t, Normal),
+            Op::Switch { cases, other, a: _, t: _ } => { cases.iter_mut().for_each(|c| f(&mut c.1, Normal)); f(other, Normal); }
+            Op::FastBr { yes, no, f: _, k: _ } => { f(yes, Normal); f(no, Normal); }
+            Op::Assert { fail, .. } | Op::FastOv { fail, .. } | Op::FastAssert { fail, .. } => f(fail, Fail),
+            Op::Raise { unwind, a: _ } => f(unwind, Unwind),
+            Op::Call { next, unwind, .. } | Op::CallPtr { next, unwind, .. } | Op::DropAt { next, unwind, .. } => { f(next, Normal); f(unwind, Unwind); }
+            Op::CallDyn(y) => { f(&mut y.next, Normal); f(&mut y.unwind, Unwind); }
+            Op::Catch { next, args: _, d: _ } => f(next, Normal),
+            // The number of `Tick` is that of its own block.
+            Op::Tick(_) | Op::Copy { .. } | Op::Addr { .. } | Op::Bin { .. } | Op::Checked { .. } | Op::BytesEq { .. } | Op::Un { .. } | Op::Conv { .. } | Op::Fatten { .. } | Op::Repeat { .. }
+            | Op::SetTag { .. } | Op::Variant { .. } | Op::Len { .. } | Op::Jit { .. } | Op::Load { .. } | Op::Store { .. } | Op::Failed | Op::Yield | Op::Fast { .. }
+            | Op::Native { .. } | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) => {}
+        }
+    }
+    pub fn nature(&self) -> Nature {
+        match self {
+            Op::Copy { .. } | Op::Addr { .. } | Op::Bin { .. } | Op::Checked { .. } | Op::BytesEq { .. } | Op::Un { .. } | Op::Conv { .. } | Op::Repeat { .. } | Op::Variant { .. } | Op::Len { .. } => Nature::Pure,
+            Op::Jump(_) | Op::Loop(_) | Op::Switch { .. } | Op::Call { .. } | Op::CallPtr { .. } | Op::CallDyn(_) | Op::DropAt { .. } | Op::Catch { .. } | Op::Raise { .. }
+            | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) | Op::FastBr { .. } | Op::Jit { .. } | Op::Failed => Nature::End,
+            Op::Fatten { .. } | Op::SetTag { .. } | Op::Tick(_) | Op::Load { .. } | Op::Store { .. } | Op::Yield | Op::Fast { .. } | Op::FastOv { .. } | Op::FastAssert { .. } | Op::Assert { .. } | Op::Native { .. } => Nature::Effect,
+        }
+    }
+    /// May write a part of its result before it has read everything: the result must not overlap what it reads.
+    pub fn writes_early(&self) -> bool { matches!(self, Op::Native { .. } | Op::Repeat { .. }) }
+}
 #[derive(Clone)]
 pub struct Dyn<'db> {
     pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub sizes: Box<[u32]>, pub ret: usize, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
@@ -285,7 +325,7 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
 
 /// Jumps that close a loop: (origin, head).
 fn back_edges(body: &Body<'_>) -> Vec<(Block, Block)> {
-    let succ = |b: Block| { let mut v = vec![]; crate::elaborate::succ(&body.blocks[b as usize].term, |t| v.push(t)); v };
+    let succ = |b: Block| body.blocks[b as usize].term.succ();
     let (mut state, mut out) = (vec![0u8; body.blocks.len()], vec![]);
     let mut todo = vec![(0, succ(0))];
     state[0] = 1;
@@ -346,19 +386,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
         let end = starts.get(b as usize + 1).map_or(g.ops.len(), |e| *e as usize);
         if let Some(op @ Op::Jump(_)) = g.ops.get_mut(end - 1) && matches!(op, Op::Jump(x) if *x == t) { *op = Op::Loop(t); }
     }
-    let fix = |b: &mut u32| if *b != NONE { *b = starts[*b as usize] };
-    for op in &mut g.ops {
-        match op {
-            Op::Jump(b) | Op::Loop(b) => fix(b),
-            Op::Switch { cases, other, .. } => { cases.iter_mut().for_each(|c| fix(&mut c.1)); fix(other); }
-            Op::Assert { fail, .. } => fix(fail),
-            Op::Raise { unwind, .. } => fix(unwind),
-            Op::Call { next, unwind, .. } | Op::CallPtr { next, unwind, .. } | Op::DropAt { next, unwind, .. } => { fix(next); fix(unwind); }
-            Op::CallDyn(d) => { fix(&mut d.next); fix(&mut d.unwind); }
-            Op::Catch { next, .. } => fix(next),
-            _ => {}
-        }
-    }
+    for op in &mut g.ops { op.jumps(&mut |b, _| if *b != NONE { *b = starts[*b as usize] }); }
     if crate::ty::has_future(g.tys[0]) { m.entry(inst).gives.set(Some(g.tys[0])); }
     let mut args = (1..=body.args).map(|i| Ok((g.offs[i], cx.size(g.tys[i])?))).collect::<Res<Vec<_>>>()?;
     args.extend(caller.map(|c| (c, 8)));
