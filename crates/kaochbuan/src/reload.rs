@@ -296,6 +296,7 @@ impl<'db> Machine<'db> {
         for i in self.entries.borrow().keys() { n.inst(i); }
         for i in self.constants.borrow().keys() { n.inst(i); }
         for t in self.vtables.borrow().keys() { let _ = n.visit_ty(*t); }
+        for t in self.type_ids.borrow().keys() { let _ = n.visit_ty(*t); }
         for t in self.cx.layouts.borrow().keys() { let _ = n.visit_ty(*t); }
         for b in self.bodies.borrow().keys() { n.note(Def::Item(self.owner(b))); }
         for c in self.cx.coroutines.borrow().keys() { n.note(Def::Item(c.0.loc(self.cx.db).owner)); }
@@ -619,6 +620,7 @@ impl<'db> Machine<'db> {
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
+        self.type_ids.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.virtuals.borrow_mut().retain(&mut |t| !self.mentions(t, &lost), &mut |f, a| !lost(Def::Fn(f)) && !self.mentions(a, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.coroutines.borrow_mut().retain(|k, _| keeps(self.source(Def::Item(k.0.loc(self.cx.db).owner))));

@@ -146,11 +146,8 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         }
         "variant_count" => konst(discriminants(cx, ty()?)?.len() as u128, 8),
         "type_id" => {
-            // Identifier specific to the machine: the address of the interned type is enough to distinguish it.
-            let t = ty()?;
-            let p = m.leak(format!("{t:?}").as_bytes()) as u128;
-            let n = cx.size(ret)?;
-            Rc::new(move |_, d| unsafe { for i in 0..n / 8 { us_w(d.add(i * 8), p as usize); } Ok(()) })
+            let (id, n) = (m.type_id(ty()?), cx.size(ret)?);
+            Rc::new(move |_, d| unsafe { for i in 0..n / 8 { us_w(d.add(i * 8), id); } Ok(()) })
         }
         "type_id_eq" => { let n = cx.size(tys[0])?; Rc::new(move |a, d| unsafe { *d = (std::slice::from_raw_parts(a[0], n) == std::slice::from_raw_parts(a[1], n)) as u8; Ok(()) }) }
         "wrapping_add" | "unchecked_add" => two(Bin::Add)?,

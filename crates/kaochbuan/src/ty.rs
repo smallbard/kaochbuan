@@ -368,8 +368,20 @@ impl<'db> TypeFolder<DbInterner<'db>> for Erase<'db> {
     fn cx(&self) -> DbInterner<'db> { self.0 }
     fn fold_region(&mut self, _: Region<'db>) -> Region<'db> { Region::new_erased(self.0) }
 }
+/// Keeps what tells two types apart for `TypeId`: the lifetimes bound by a `for<'a>`, without their names.
+struct Identity<'db>(DbInterner<'db>);
+impl<'db> TypeFolder<DbInterner<'db>> for Identity<'db> {
+    fn cx(&self) -> DbInterner<'db> { self.0 }
+    fn fold_binder<T: TypeFoldable<DbInterner<'db>>>(&mut self, b: rustc_type_ir::Binder<DbInterner<'db>, T>) -> rustc_type_ir::Binder<DbInterner<'db>, T> {
+        use rustc_type_ir::{Interner, TypeSuperFoldable};
+        self.0.anonymize_bound_vars(b).super_fold_with(self)
+    }
+    fn fold_region(&mut self, r: Region<'db>) -> Region<'db> { if matches!(r.kind(), rustc_type_ir::RegionKind::ReBound(..)) { r } else { Region::new_erased(self.0) } }
+}
 impl<'db> Cx<'db> {
     pub fn erase(&self, t: Ty<'db>) -> Ty<'db> { t.fold_with(&mut Erase(self.it())) }
+    /// The same type for each writing of what `TypeId` sees as equal.
+    pub fn identity(&self, t: Ty<'db>) -> Ty<'db> { t.fold_with(&mut Identity(self.it())) }
 }
 
 impl<'db> Cx<'db> {
