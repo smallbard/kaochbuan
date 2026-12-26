@@ -480,38 +480,11 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::Literal(l) => { let o = self.literal(l, self.ty(e))?; self.set(d, Rvalue::Use(o)); }
             Expr::Block { statements, tail, label, .. } => self.block_expr(dest, e, statements, *tail, *label)?,
             Expr::Const(x) => self.set(d, Rvalue::Use(Operand::Const(Const::Inline(self.owner, *x), dest.ty))),
-            Expr::If { condition, then_branch, else_branch } => {
-                let (no, end) = (self.block(), self.block());
-                let depth = self.push();
-                self.cond(*condition, depth, no)?;
-                self.temps(|s| s.into(dest, *then_branch))?;
-                self.pop();
-                self.end(Term::Goto(end), no);
-                match else_branch {
-                    Some(b) => self.temps(|s| s.into(dest, *b))?,
-                    None => self.set(d, Rvalue::Aggregate(None, vec![])),
-                }
-                self.end(Term::Goto(end), end);
-            }
+            Expr::If { condition, then_branch, else_branch } => self.if_expr(dest, *condition, *then_branch, *else_branch)?,
             Expr::Let { .. } => self.bool_cond(&d, e)?,
-            Expr::BinaryOp { op: Some(BinaryOp::LogicOp(op)), lhs, rhs } => {
-                if self.has_let(e) { return self.bool_cond(&d, e); }
-                let (more, end) = (self.block(), self.block());
-                self.temps(|s| s.into(dest, *lhs))?;
-                let (cases, other) = match op { LogicOp::And => (vec![(0, end)], more), LogicOp::Or => (vec![(0, more)], end) };
-                self.end(Term::Switch { op: Operand::Copy(d), cases, other }, more);
-                self.temps(|s| s.into(dest, *rhs))?;
-                self.end(Term::Goto(end), end);
-            }
-            Expr::Loop { body, label, .. } => {
-                let (head, exit) = (self.block(), self.block());
-                self.end(Term::Goto(head), head);
-                self.targets.push(Target { label: *label, is_loop: true, dest: dest.clone(), depth: self.scopes.len(), exit, next: head });
-                let u = self.temp(self.cx.unit());
-                self.temps(|s| s.into(&u, *body))?;
-                self.targets.pop();
-                self.end(Term::Goto(head), exit);
-            }
+            Expr::BinaryOp { op: Some(BinaryOp::LogicOp(_)), .. } if self.has_let(e) => self.bool_cond(&d, e)?,
+            Expr::BinaryOp { op: Some(BinaryOp::LogicOp(op)), lhs, rhs } => self.logic(dest, *op, *lhs, *rhs)?,
+            Expr::Loop { body, label, .. } => self.loop_expr(dest, *body, *label)?,
             Expr::Break { expr, label } => {
                 let i = self.target(*label)?;
                 let (dst, depth, exit) = { let t = &self.targets[i]; (t.dest.clone(), t.depth, t.exit) };
@@ -526,69 +499,8 @@ impl<'a, 'db> Lower<'a, 'db> {
                 self.body.blocks[b as usize].term = Term::Return;
                 self.exit(0, b);
             }
-            Expr::Match { expr, arms } => {
-                let scrut = self.place(*expr)?;
-                let end = self.block();
-                for arm in arms.iter() {
-                    let depth = self.push();
-                    let next_arm = self.block();
-                    let body = self.block();
-                    let alts = self.alternatives(arm.pat)?;
-                    let n = alts.len();
-                    for (i, alt) in alts.into_iter().enumerate() {
-                        self.or_choice.extend(alt);
-                        let next = if i + 1 == n { next_arm } else { self.block() };
-                        self.test(arm.pat, &scrut, next, *expr)?;
-                        if let Some(g) = arm.guard {
-                            // The guard may contain a `match` with its own guards: ours come back after it.
-                            let outer = self.alias.clone();
-                            self.guard_aliases(arm.pat, &scrut)?;
-                            self.cond(g, depth, next)?;
-                            self.alias = outer;
-                            if n > 1 && !self.scopes[depth].drops.is_empty() { bail!("guard with drops on an or-pattern"); }
-                        }
-                        self.bind(arm.pat, &scrut)?;
-                        self.end(Term::Goto(body), next);
-                    }
-                    self.cur = body;
-                    self.schedule_bindings(arm.pat, depth);
-                    self.temps(|s| s.into(dest, arm.expr))?;
-                    self.pop();
-                    self.end(Term::Goto(end), next_arm);
-                }
-                self.end(Term::Unreachable, end);
-            }
-            Expr::Call { callee, args } => {
-                if let Some((f, ga)) = self.infer.method_resolution(e) {
-                    // `f(x, y)` on a closure: `Fn::call(&f, (x, y))`.
-                    let this = self.operand(*callee)?;
-                    let (mut ops, mut tys) = (vec![], vec![]);
-                    for a in args.iter() { ops.push(self.operand(*a)?); tys.push(self.ty_adj(*a)); }
-                    let tuple = self.temp(self.cx.mk_tuple(&tys));
-                    self.set(tuple.p.clone(), Rvalue::Aggregate(None, ops));
-                    return self.call(Callee::Fn(f, self.cx.norm(ga)), vec![this, Operand::Move(tuple.p)], dest);
-                }
-                let fty = self.ty_adj(*callee);
-                match fty.kind() {
-                    TyKind::FnDef(def, ga) => {
-                        // `_mm_slli_si128(a, 2)`: the 2 is a generic parameter, already in `ga`.
-                        let sig = if let CallableDefId::FunctionId(f) = def.0 { Some((f, hir_def::signatures::FunctionSignature::of(self.cx.db, f))) } else { None };
-                        let consts = sig.filter(|(_, s)| args.len() > s.params.len() && !s.is_varargs()).and_then(|(f, s)| s.legacy_const_generics_indices(self.cx.db, f)).unwrap_or_default();
-                        let ops = args.iter().enumerate().filter(|(i, _)| !consts.contains(&(*i as u32))).map(|(_, a)| self.operand(*a)).collect::<Res<Vec<_>>>()?;
-                        match def.0 {
-                            CallableDefId::FunctionId(f) => self.call(Callee::Fn(f, ga), ops, dest)?,
-                            CallableDefId::StructId(s) => self.set(d, Rvalue::Aggregate(Some(s.into()), ops)),
-                            CallableDefId::EnumVariantId(v) => self.set(d, Rvalue::Aggregate(Some(v.into()), ops)),
-                        }
-                    }
-                    TyKind::FnPtr(..) => {
-                        let f = self.operand(*callee)?;
-                        let ops = args.iter().map(|a| self.operand(*a)).collect::<Res<Vec<_>>>()?;
-                        self.call(Callee::Ptr(f), ops, dest)?;
-                    }
-                    k => bail!("call of {k:?}"),
-                }
-            }
+            Expr::Match { expr, arms } => self.match_expr(dest, *expr, arms)?,
+            Expr::Call { callee, args } => self.call_expr(dest, e, *callee, args)?,
             Expr::MethodCall { receiver, args, method_name, .. } => {
                 let Some((f, ga)) = self.infer.method_resolution(e) else {
                     bail!("unresolved method {} on {:?}", method_name.as_str(), self.ty(*receiver)) };
@@ -596,44 +508,17 @@ impl<'a, 'db> Lower<'a, 'db> {
                 for a in args.iter() { ops.push(self.operand(*a)?); }
                 self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
             }
-            Expr::RecordLit { fields, spread, .. } => {
-                let Some(v) = self.infer.variant_resolution_for_expr(e) else { bail!("unresolved struct") };
-                let vf = v.fields(self.cx.db);
-                let mut ops: Vec<Option<Operand<'db>>> = vec![None; vf.fields().len()];
-                for f in fields.iter() {
-                    let Some(i) = vf.field(&f.name) else { bail!("unknown field") };
-                    ops[u32::from(i.into_raw()) as usize] = Some(self.operand(f.expr)?);
-                }
-                if let VariantId::UnionId(_) = v {
-                    let Some((i, Some(o))) = ops.into_iter().enumerate().find(|(_, o)| o.is_some()) else { bail!("empty union") };
-                    self.set(d, Rvalue::Union(i as u32, o));
-                    return Ok(());
-                }
-                match spread {
-                    RecordSpread::Expr(b) => {
-                        let base = self.place(*b)?;
-                        for (i, o) in ops.iter_mut().enumerate().filter(|(_, o)| o.is_none()) {
-                            let f = self.project(&base, Proj::Field(None, i as u32))?;
-                            *o = Some(self.take(&f));
-                        }
-                    }
-                    RecordSpread::None => {}
-                    RecordSpread::FieldDefaults => bail!("default field values"),
-                }
-                let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() else { bail!("missing field") };
-                self.set(d, Rvalue::Aggregate(Some(v), ops));
-            }
+            Expr::RecordLit { fields, spread, .. } => self.record(dest, e, fields, spread)?,
             Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => {
                 let ops = exprs.iter().map(|x| self.operand(*x)).collect::<Res<Vec<_>>>()?;
                 self.set(d, Rvalue::Aggregate(None, ops));
             }
             Expr::Array(Array::Repeat { initializer, .. }) => { let o = self.operand(*initializer)?; self.set(d, Rvalue::Repeat(o)); }
-            Expr::Ref { expr, mutability, rawness } => {
+            Expr::Ref { expr, mutability, .. } => {
                 if mutability.is_shared() && self.adj(*expr).is_empty() && self.promotable(*expr) {
                     self.set(d, Rvalue::Use(Operand::Const(Const::Promoted(self.owner, *expr), dest.ty)));
                     return Ok(());
                 }
-                let _ = rawness;
                 let p = self.place(*expr)?;
                 self.set(d, Rvalue::Addr(p.p));
             }
@@ -645,42 +530,12 @@ impl<'a, 'db> Lower<'a, 'db> {
                     else { Rvalue::Cast(Cast::As, o) };
                 self.set(d, rv);
             }
-            Expr::UnaryOp { expr, op: op @ (UnaryOp::Not | UnaryOp::Neg) } => {
-                let scalar = self.ty(*expr).is_scalar();
-                if let (false, Some((f, ga))) = (scalar, self.infer.method_resolution(e)) { let o = self.operand(*expr)?; return self.call(Callee::Fn(f, self.cx.norm(ga)), vec![o], dest); }
-                let o = self.operand_adj(*expr, &[])?;
-                if *op == UnaryOp::Neg && let TyKind::Int(i) = self.ty(*expr).kind() && !matches!(o, Operand::Const(..)) {
-                    let bits = i.bit_width().unwrap_or(64);
-                    let b = self.temp(self.bool_ty());
-                    let min = self.bits(1u128 << (bits - 1), self.ty(*expr));
-                    self.set(b.p.clone(), Rvalue::Bin(Bin::Eq, o.clone(), min));
-                    self.assert(Operand::Copy(b.p), false, Check::NegOverflow);
-                }
-                self.set(d, Rvalue::Un(if *op == UnaryOp::Not { Un::Not } else { Un::Neg }, o));
-            }
+            Expr::UnaryOp { expr, op: op @ (UnaryOp::Not | UnaryOp::Neg) } => self.unary(dest, e, *expr, *op)?,
             Expr::BinaryOp { lhs, rhs, op: Some(op) } => self.binary(dest, e, *lhs, *rhs, *op)?,
             Expr::Assignment { target, value } => { self.assignment(*target, *value)?; self.set(d, Rvalue::Aggregate(None, vec![])); }
-            Expr::Closure { .. } => {
-                let mut ops = vec![];
-                for c in self.infer.closures_data[&e].min_captures.values().flatten() {
-                    let base = match c.place.base { PlaceBase::Local(b) | PlaceBase::Upvar { var_id: b, .. } => self.binding(b), _ => bail!("non-local capture") };
-                    let mut p = base;
-                    for x in self.capture_projs(&c.place)? { p = self.project(&p, x)?; }
-                    ops.push(match c.info.capture_kind {
-                        UpvarCapture::ByRef(_) => { let t = self.temp(self.cx.norm(c.captured_ty(self.cx.db))); self.set(t.p.clone(), Rvalue::Addr(p.p)); Operand::Copy(t.p) }
-                        _ => self.take(&p),
-                    });
-                }
-                self.set(d, Rvalue::Aggregate(None, ops));
-            }
+            Expr::Closure { .. } => self.closure_value(dest, e)?,
             Expr::Await { expr } => self.await_expr(dest, *expr)?,
-            Expr::OffsetOf(o) => {
-                let generics = std::cell::OnceCell::new();
-                let def = self.owner.generic_def(self.cx.db);
-                let t = hir_ty::TyLoweringContext::new(self.cx.db, &self.owner.resolver(self.cx.db), self.owner.store_and_root_expr(self.cx.db).0, self.store_owner, def, &generics, hir_ty::LifetimeElisionKind::Infer, hir_ty::LifetimeLoweringMode::LateParam).lower_ty(o.container);
-                let t = self.cx.norm(t);
-                self.set(d, Rvalue::Use(Operand::Const(Const::Offset(t, o.fields.iter().map(|n| n.as_str().to_owned()).collect()), dest.ty)));
-            }
+            Expr::OffsetOf(o) => self.offset_of(dest, o),
             Expr::Path(_) if !self.is_place(e) => self.path_value(dest, e)?,
             Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } | Expr::UnaryOp { op: UnaryOp::Deref, .. } => {
                 let p = self.place_raw(e)?;
@@ -691,21 +546,188 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::InlineAsm(a) if self.empty_asm(e) && a.operands.iter().all(|(_, o)| matches!(o, AsmOperand::In { .. } | AsmOperand::InOut { .. })) => {
                 for (_, o) in &a.operands { if let AsmOperand::In { expr, .. } = o { self.to_temp(*expr, self.adj(*expr))?; } }
             }
-            // Memory barrier of `event-listener`.
-            Expr::InlineAsm(a) if matches!(self.asm_text(e).as_deref(), Some([t]) if t.trim() == "lock not qword ptr [{0}]") && let [(None, AsmOperand::In { expr, .. })] = &a.operands[..] => {
-                let p = self.to_temp(*expr, self.adj(*expr))?;
-                let TyKind::RawPtr(t, _) = p.ty.kind() else { bail!("address of a `lock not`: {:?}", p.ty) };
-                if self.cx.size(t)? != 8 { bail!("`lock not` on {t:?}"); }
-                let Some(xor) = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "atomic_xor"]) else { bail!("atomic_xor not found") };
-                let Some(hir_def::ModuleDefId::AdtId(order)) = crate::find::type_of(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "Ordering"]) else { bail!("Ordering not found") };
-                let seq = self.temp(Ty::new_adt(self.cx.it(), order, GenericArgs::empty()));
-                self.set(seq.p.clone(), Rvalue::Aggregate(Some(self.cx.variant(order, Some(4))?), vec![]));
-                let old = self.temp(t);
-                let all = Operand::Const(Const::Bits(u64::MAX as u128), t);
-                self.call(Callee::Fn(xor, GenericArgs::new_from_slice(&[t.into(), t.into()])), vec![Operand::Copy(p.p), all, Operand::Copy(seq.p)], &old)?;
-            }
+            Expr::InlineAsm(a) if matches!(self.asm_text(e).as_deref(), Some([t]) if t.trim() == "lock not qword ptr [{0}]") && let [(None, AsmOperand::In { expr, .. })] = &a.operands[..] => self.lock_not(*expr)?,
             other => bail!("unsupported expression: {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
+        Ok(())
+    }
+    fn if_expr(&mut self, dest: &Pl<'db>, condition: ExprId, then_branch: ExprId, else_branch: Option<ExprId>) -> Res<()> {
+        let (no, end) = (self.block(), self.block());
+        let depth = self.push();
+        self.cond(condition, depth, no)?;
+        self.temps(|s| s.into(dest, then_branch))?;
+        self.pop();
+        self.end(Term::Goto(end), no);
+        match else_branch {
+            Some(b) => self.temps(|s| s.into(dest, b))?,
+            None => self.set(dest.p.clone(), Rvalue::Aggregate(None, vec![])),
+        }
+        self.end(Term::Goto(end), end);
+        Ok(())
+    }
+    /// `&&` or `||`: the right side is only evaluated if the left one does not decide.
+    fn logic(&mut self, dest: &Pl<'db>, op: LogicOp, lhs: ExprId, rhs: ExprId) -> Res<()> {
+        let (more, end) = (self.block(), self.block());
+        self.temps(|s| s.into(dest, lhs))?;
+        let (cases, other) = match op { LogicOp::And => (vec![(0, end)], more), LogicOp::Or => (vec![(0, more)], end) };
+        self.end(Term::Switch { op: Operand::Copy(dest.p.clone()), cases, other }, more);
+        self.temps(|s| s.into(dest, rhs))?;
+        self.end(Term::Goto(end), end);
+        Ok(())
+    }
+    fn loop_expr(&mut self, dest: &Pl<'db>, body: ExprId, label: Option<LabelId>) -> Res<()> {
+        let (head, exit) = (self.block(), self.block());
+        self.end(Term::Goto(head), head);
+        self.targets.push(Target { label, is_loop: true, dest: dest.clone(), depth: self.scopes.len(), exit, next: head });
+        let u = self.temp(self.cx.unit());
+        self.temps(|s| s.into(&u, body))?;
+        self.targets.pop();
+        self.end(Term::Goto(head), exit);
+        Ok(())
+    }
+    fn match_expr(&mut self, dest: &Pl<'db>, expr: ExprId, arms: &[hir_def::hir::MatchArm]) -> Res<()> {
+        let scrut = self.place(expr)?;
+        let end = self.block();
+        for arm in arms.iter() {
+            let depth = self.push();
+            let next_arm = self.block();
+            let body = self.block();
+            let alts = self.alternatives(arm.pat)?;
+            let n = alts.len();
+            for (i, alt) in alts.into_iter().enumerate() {
+                self.or_choice.extend(alt);
+                let next = if i + 1 == n { next_arm } else { self.block() };
+                self.test(arm.pat, &scrut, next, expr)?;
+                if let Some(g) = arm.guard {
+                    // The guard may contain a `match` with its own guards: ours come back after it.
+                    let outer = self.alias.clone();
+                    self.guard_aliases(arm.pat, &scrut)?;
+                    self.cond(g, depth, next)?;
+                    self.alias = outer;
+                    if n > 1 && !self.scopes[depth].drops.is_empty() { bail!("guard with drops on an or-pattern"); }
+                }
+                self.bind(arm.pat, &scrut)?;
+                self.end(Term::Goto(body), next);
+            }
+            self.cur = body;
+            self.schedule_bindings(arm.pat, depth);
+            self.temps(|s| s.into(dest, arm.expr))?;
+            self.pop();
+            self.end(Term::Goto(end), next_arm);
+        }
+        self.end(Term::Unreachable, end);
+        Ok(())
+    }
+    fn call_expr(&mut self, dest: &Pl<'db>, e: ExprId, callee: ExprId, args: &[ExprId]) -> Res<()> {
+        if let Some((f, ga)) = self.infer.method_resolution(e) {
+            // `f(x, y)` on a closure: `Fn::call(&f, (x, y))`.
+            let this = self.operand(callee)?;
+            let (mut ops, mut tys) = (vec![], vec![]);
+            for a in args.iter() { ops.push(self.operand(*a)?); tys.push(self.ty_adj(*a)); }
+            let tuple = self.temp(self.cx.mk_tuple(&tys));
+            self.set(tuple.p.clone(), Rvalue::Aggregate(None, ops));
+            return self.call(Callee::Fn(f, self.cx.norm(ga)), vec![this, Operand::Move(tuple.p)], dest);
+        }
+        let fty = self.ty_adj(callee);
+        match fty.kind() {
+            TyKind::FnDef(def, ga) => {
+                // `_mm_slli_si128(a, 2)`: the 2 is a generic parameter, already in `ga`.
+                let sig = if let CallableDefId::FunctionId(f) = def.0 { Some((f, hir_def::signatures::FunctionSignature::of(self.cx.db, f))) } else { None };
+                let consts = sig.filter(|(_, s)| args.len() > s.params.len() && !s.is_varargs()).and_then(|(f, s)| s.legacy_const_generics_indices(self.cx.db, f)).unwrap_or_default();
+                let ops = args.iter().enumerate().filter(|(i, _)| !consts.contains(&(*i as u32))).map(|(_, a)| self.operand(*a)).collect::<Res<Vec<_>>>()?;
+                match def.0 {
+                    CallableDefId::FunctionId(f) => self.call(Callee::Fn(f, ga), ops, dest)?,
+                    CallableDefId::StructId(s) => self.set(dest.p.clone(), Rvalue::Aggregate(Some(s.into()), ops)),
+                    CallableDefId::EnumVariantId(v) => self.set(dest.p.clone(), Rvalue::Aggregate(Some(v.into()), ops)),
+                }
+            }
+            TyKind::FnPtr(..) => {
+                let f = self.operand(callee)?;
+                let ops = args.iter().map(|a| self.operand(*a)).collect::<Res<Vec<_>>>()?;
+                self.call(Callee::Ptr(f), ops, dest)?;
+            }
+            k => bail!("call of {k:?}"),
+        }
+        Ok(())
+    }
+    /// `S { a, b, ..base }`, union included.
+    fn record(&mut self, dest: &Pl<'db>, e: ExprId, fields: &[hir_def::hir::RecordLitField], spread: &RecordSpread) -> Res<()> {
+        let Some(v) = self.infer.variant_resolution_for_expr(e) else { bail!("unresolved struct") };
+        let vf = v.fields(self.cx.db);
+        let mut ops: Vec<Option<Operand<'db>>> = vec![None; vf.fields().len()];
+        for f in fields.iter() {
+            let Some(i) = vf.field(&f.name) else { bail!("unknown field") };
+            ops[u32::from(i.into_raw()) as usize] = Some(self.operand(f.expr)?);
+        }
+        if let VariantId::UnionId(_) = v {
+            let Some((i, Some(o))) = ops.into_iter().enumerate().find(|(_, o)| o.is_some()) else { bail!("empty union") };
+            self.set(dest.p.clone(), Rvalue::Union(i as u32, o));
+            return Ok(());
+        }
+        match spread {
+            RecordSpread::Expr(b) => {
+                let base = self.place(*b)?;
+                for (i, o) in ops.iter_mut().enumerate().filter(|(_, o)| o.is_none()) {
+                    let f = self.project(&base, Proj::Field(None, i as u32))?;
+                    *o = Some(self.take(&f));
+                }
+            }
+            RecordSpread::None => {}
+            RecordSpread::FieldDefaults => bail!("default field values"),
+        }
+        let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() else { bail!("missing field") };
+        self.set(dest.p.clone(), Rvalue::Aggregate(Some(v), ops));
+        Ok(())
+    }
+    /// `!x` or `-x`.
+    fn unary(&mut self, dest: &Pl<'db>, e: ExprId, expr: ExprId, op: UnaryOp) -> Res<()> {
+        let scalar = self.ty(expr).is_scalar();
+        if let (false, Some((f, ga))) = (scalar, self.infer.method_resolution(e)) { let o = self.operand(expr)?; return self.call(Callee::Fn(f, self.cx.norm(ga)), vec![o], dest); }
+        let o = self.operand_adj(expr, &[])?;
+        if op == UnaryOp::Neg && let TyKind::Int(i) = self.ty(expr).kind() && !matches!(o, Operand::Const(..)) {
+            let bits = i.bit_width().unwrap_or(64);
+            let b = self.temp(self.bool_ty());
+            let min = self.bits(1u128 << (bits - 1), self.ty(expr));
+            self.set(b.p.clone(), Rvalue::Bin(Bin::Eq, o.clone(), min));
+            self.assert(Operand::Copy(b.p), false, Check::NegOverflow);
+        }
+        self.set(dest.p.clone(), Rvalue::Un(if op == UnaryOp::Not { Un::Not } else { Un::Neg }, o));
+        Ok(())
+    }
+    /// Value of a closure: its captures.
+    fn closure_value(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> {
+        let mut ops = vec![];
+        for c in self.infer.closures_data[&e].min_captures.values().flatten() {
+            let base = match c.place.base { PlaceBase::Local(b) | PlaceBase::Upvar { var_id: b, .. } => self.binding(b), _ => bail!("non-local capture") };
+            let mut p = base;
+            for x in self.capture_projs(&c.place)? { p = self.project(&p, x)?; }
+            ops.push(match c.info.capture_kind {
+                UpvarCapture::ByRef(_) => { let t = self.temp(self.cx.norm(c.captured_ty(self.cx.db))); self.set(t.p.clone(), Rvalue::Addr(p.p)); Operand::Copy(t.p) }
+                _ => self.take(&p),
+            });
+        }
+        self.set(dest.p.clone(), Rvalue::Aggregate(None, ops));
+        Ok(())
+    }
+    fn offset_of(&mut self, dest: &Pl<'db>, o: &hir_def::hir::OffsetOf) {
+        let generics = std::cell::OnceCell::new();
+        let def = self.owner.generic_def(self.cx.db);
+        let t = hir_ty::TyLoweringContext::new(self.cx.db, &self.owner.resolver(self.cx.db), self.owner.store_and_root_expr(self.cx.db).0, self.store_owner, def, &generics, hir_ty::LifetimeElisionKind::Infer, hir_ty::LifetimeLoweringMode::LateParam).lower_ty(o.container);
+        let t = self.cx.norm(t);
+        self.set(dest.p.clone(), Rvalue::Use(Operand::Const(Const::Offset(t, o.fields.iter().map(|n| n.as_str().to_owned()).collect()), dest.ty)));
+    }
+    /// Memory barrier of `event-listener`: `lock not` on the address given by `expr`.
+    fn lock_not(&mut self, expr: ExprId) -> Res<()> {
+        let p = self.to_temp(expr, self.adj(expr))?;
+        let TyKind::RawPtr(t, _) = p.ty.kind() else { bail!("address of a `lock not`: {:?}", p.ty) };
+        if self.cx.size(t)? != 8 { bail!("`lock not` on {t:?}"); }
+        let Some(xor) = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "atomic_xor"]) else { bail!("atomic_xor not found") };
+        let Some(hir_def::ModuleDefId::AdtId(order)) = crate::find::type_of(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "Ordering"]) else { bail!("Ordering not found") };
+        let seq = self.temp(Ty::new_adt(self.cx.it(), order, GenericArgs::empty()));
+        self.set(seq.p.clone(), Rvalue::Aggregate(Some(self.cx.variant(order, Some(4))?), vec![]));
+        let old = self.temp(t);
+        let all = Operand::Const(Const::Bits(u64::MAX as u128), t);
+        self.call(Callee::Fn(xor, GenericArgs::new_from_slice(&[t.into(), t.into()])), vec![Operand::Copy(p.p), all, Operand::Copy(seq.p)], &old)?;
         Ok(())
     }
 
