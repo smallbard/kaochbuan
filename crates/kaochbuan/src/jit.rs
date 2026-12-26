@@ -116,6 +116,12 @@ struct Gen<'a, 'db> {
     waiting: usize, epoch: usize,
     /// State of the thread (`sync::Thread`).
     ctx: Value,
+    /// The function without its instructions, and what is alive at the entry of each block.
+    ir: Ir<'db>, tr: crate::opt::Tracked, live: Vec<Vec<u64>>,
+    /// Compiled block of each block.
+    blocks: Vec<ir::Block>,
+    /// Blocks where the interpreter can arrive: their entry instruction, created on demand.
+    doors: BTreeMap<u32, usize>,
 }
 /// Function to call: known, or read at run time and with a shape to check.
 enum Who<'db> { Known(&'db Entry<'db>), Read(Value) }
@@ -569,17 +575,17 @@ impl<'db> Gen<'_, 'db> {
         self.b.ins().load(I64, MEM, c, entry as i32)
     }
     /// Tries a direct call; the current block is always terminated, at worst by a jump to `slow`.
-    fn try_direct(&mut self, op: &Op<'db>, next: &dyn Fn(u32) -> ir::Block, live: &[u32], pc: usize, slow: ir::Block) {
+    fn try_direct(&mut self, op: &Op<'db>, live: &[u32], pc: usize, slow: ir::Block) {
         match op {
             Op::Call { e, args, d, ret, next: n, .. } if let Some(c) = e.code.get() && c.ret == *ret && e.shape.get().is_none_or(|s| s == c.shape()) => {
                 // This shape is from now on the only one this function can publish.
                 e.fix(c);
-                self.direct(Who::Known(e), &c.args, *ret, &|g, at| g.pass(args, &c.args, at), Some(d), next(*n), live, pc, slow);
+                self.direct(Who::Known(e), &c.args, *ret, &|g, at| g.pass(args, &c.args, at), Some(d), self.blocks[*n as usize], live, pc, slow);
             }
             Op::CallPtr { f, args, d, ret, next: n, seen, .. } if let Some(c) = seen.get().and_then(|e| e.code.get()) && c.ret == *ret => {
                 let p = self.val(f, 8);
                 let e = self.decode(p, slow);
-                self.direct(Who::Read(e), &c.args, *ret, &|g, at| g.pass(args, &c.args, at), Some(d), next(*n), live, pc, slow);
+                self.direct(Who::Read(e), &c.args, *ret, &|g, at| g.pass(args, &c.args, at), Some(d), self.blocks[*n as usize], live, pc, slow);
             }
             Op::CallDyn(y) => {
                 let known: Vec<_> = y.seen.iter().filter_map(|(vt, e)| e.code.get().filter(|c| c.ret == y.ret && e.shape.get().is_none_or(|s| s == c.shape())).map(|c| (vt, e, c))).take(4).collect();
@@ -602,7 +608,7 @@ impl<'db> Gen<'_, 'db> {
                     self.b.ins().brif(hit, yes, &[], no, &[]);
                     self.b.switch_to_block(yes);
                     e.fix(c);
-                    self.direct(Who::Known(e), &c.args, y.ret, &|g, at| g.pass(&y.args, &c.args, at), Some(&y.d), next(y.next), live, pc, slow);
+                    self.direct(Who::Known(e), &c.args, y.ret, &|g, at| g.pass(&y.args, &c.args, at), Some(&y.d), self.blocks[y.next as usize], live, pc, slow);
                     self.b.switch_to_block(no);
                 }
                 self.b.ins().jump(slow, &[]);
@@ -614,7 +620,7 @@ impl<'db> Gen<'_, 'db> {
                     Some(e) => Who::Known(e),
                     None => {
                         let f = self.b.ins().load(I64, MEM, m, 0);
-                        let (some, n) = (self.b.create_block(), next(*n));
+                        let (some, n) = (self.b.create_block(), self.blocks[*n as usize]);
                         self.b.ins().brif(f, some, &[], n, &[]);
                         self.b.switch_to_block(some);
                         Who::Read(self.decode(f, slow))
@@ -622,7 +628,7 @@ impl<'db> Gen<'_, 'db> {
                 };
                 let args = c.unwrap_or_else(|| vec![(0, 8)]);
                 let (o, wide) = (args[0].0 as i32, args[0].1 == 16);
-                self.direct(who, &args, 0, &|g, at| { g.b.ins().store(MEM, a, at, o); if wide { g.b.ins().store(MEM, m, at, o + 8); } }, None, next(*n), live, pc, slow);
+                self.direct(who, &args, 0, &|g, at| { g.b.ins().store(MEM, a, at, o); if wide { g.b.ins().store(MEM, m, at, o + 8); } }, None, self.blocks[*n as usize], live, pc, slow);
             }
             _ => { self.b.ins().jump(slow, &[]); }
         }
@@ -660,6 +666,146 @@ impl<'db> Ir<'db> {
     }
 }
 
+/// Translation of the blocks.
+impl<'db> Gen<'_, 'db> {
+    /// Variables useful to what follows, among the registers alive `l`.
+    fn alive(&self, l: &[u64]) -> Vec<u32> { self.vars.iter().filter(|(at, (n, _))| self.ir.any_live(&self.tr, l, **at, *n)).map(|(at, _)| *at).collect() }
+    /// Instruction by which the interpreter enters the block `b`.
+    fn enter(&mut self, b: u32) -> u32 {
+        if let Some(pc) = self.doors.get(&b) { return *pc as u32; }
+        let l = self.alive(&self.live[b as usize]);
+        let pc = self.ops.len();
+        self.resume(self.blocks[b as usize], l);
+        self.doors.insert(b, pc);
+        pc as u32
+    }
+    /// Next instruction for the interpreter: come back to `to`.
+    fn resume(&mut self, to: ir::Block, live: Vec<u32>) {
+        self.ops.push(Op::Jit { f: 0, entry: self.entries.len() as u32 });
+        self.entries.push((to, live));
+    }
+    /// Lets a waiting thread through, then continues.
+    fn pause(&mut self, live: Vec<u32>) {
+        let (go, stop) = (self.b.create_block(), self.b.create_block());
+        let a = self.c(self.waiting as i64);
+        let w = self.b.ins().load(I64, MEM, a, 0);
+        self.b.ins().brif(w, stop, &[], go, &[]);
+        self.b.set_cold_block(stop);
+        self.b.switch_to_block(stop);
+        self.leave(&live, self.ops.len());
+        self.ops.push(Op::Yield);
+        self.resume(go, live);
+        self.b.switch_to_block(go);
+    }
+    /// Translates a block. `back`: whether a jump to this block goes backward. `None`: this function cannot be compiled.
+    fn block(&mut self, mut src: Vec<Op<'db>>, ret: usize, back: &dyn Fn(u32) -> bool) -> Option<()> {
+        // Alive before each instruction, and after the last one.
+        let mut before = vec![vec![]; src.len() + 1];
+        let mut l = vec![0u64; self.tr.words];
+        for k in (0..src.len()).rev() { before[k + 1] = l.clone(); self.ir.back(&mut src[k], &mut l, &self.live, &self.tr, ret); }
+        before[0] = l;
+        for (op, before) in src.iter().zip(&before) { self.op(op, before, back)?; }
+        Some(())
+    }
+    /// `before`: registers alive before the instruction.
+    fn op(&mut self, op: &Op<'db>, before: &[u64], back: &dyn Fn(u32) -> bool) -> Option<()> {
+        match op {
+            Op::Jump(_) | Op::Switch { .. } => {
+                // The jump itself is replayed after the pause: its operands are still alive.
+                if goes(op, back) { let l = self.alive(before); self.pause(l); }
+                self.jump(op)?;
+            }
+            Op::Assert { a, expected, fail } => {
+                let x = self.val(a, 1);
+                let ok = self.b.create_block();
+                let bad = self.blocks[*fail as usize];
+                if *expected { self.b.ins().brif(x, ok, &[], bad, &[]); } else { self.b.ins().brif(x, bad, &[], ok, &[]); }
+                self.b.switch_to_block(ok);
+            }
+            Op::Native { direct: Some(Direct::Nop), .. } => {}
+            Op::Native { direct: Some(Direct::Call(f, ret)), args, sizes, d, .. } if sizes.iter().all(|n| *n == 8) => {
+                let args: Vec<Value> = args.iter().map(|a| self.val(a, 8)).collect();
+                if let Some(r) = self.call(*f, &args, ret.then_some(I64)) { self.write(d, 8, r); }
+            }
+            Op::Native { direct: Some(Direct::Copy(n)), args, .. } => self.copy_many(args, *n),
+            Op::Native { direct: Some(Direct::Select(n)), args, d, .. } => self.select(args, *n, d),
+            Op::Native { .. } => self.native(op),
+            Op::Return => {
+                for at in self.alive(before) { self.spill(at); }
+                let r = self.b.ins().iconst(I32, DONE as i64);
+                self.b.ins().return_(&[r]);
+            }
+            op if is_end(op) => self.call_op(op, before),
+            Op::Yield => { let l = self.alive(before); self.pause(l); }
+            op => if !self.simple(op) { self.helped(op, pure_op as *const () as usize, None); },
+        }
+        Some(())
+    }
+    fn jump(&mut self, op: &Op<'db>) -> Option<()> {
+        match op {
+            Op::Jump(t) => { self.b.ins().jump(self.blocks[*t as usize], &[]); }
+            Op::Switch { a, t, cases, other } if int(t.size as usize).is_some() => {
+                let x = self.val(a, t.size as u32);
+                let mut s = Switch::new();
+                let mut seen = std::collections::HashSet::new();
+                for (c, to) in cases { let c = trunc(*c, t.size); if seen.insert(c) { s.set_entry(c, self.blocks[*to as usize]); } }
+                s.emit(&mut self.b, x, self.blocks[*other as usize]);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    /// Native function without a translation of its own.
+    fn native(&mut self, op: &Op<'db>) {
+        let failed = self.helped(op, native_op as *const () as usize, Some(I8)).unwrap();
+        let (ok, bad) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(failed, bad, &[], ok, &[]);
+        self.b.set_cold_block(bad);
+        self.b.switch_to_block(bad);
+        let pc = self.ops.len();
+        self.ops.push(Op::Failed);
+        self.leave(&[], pc);
+        self.b.switch_to_block(ok);
+    }
+    /// Call, or anything else that ends a block: directly if possible, otherwise by the interpreter.
+    fn call_op(&mut self, op: &Op<'db>, before: &[u64]) {
+        let mut op = op.clone();
+        let pc = self.ops.len();
+        self.ops.push(Op::Unreachable);
+        let l = self.alive(before);
+        let slow = self.b.create_block();
+        self.try_direct(&op, &l, pc, slow);
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        self.leave(&l, pc);
+        targets(&mut op, |t, _| *t = self.enter(*t));
+        self.ops[pc] = op;
+    }
+    /// Entry dispatch: reads the live variables again, then joins the block. `which`: number of the entry.
+    fn dispatch(&mut self, door: ir::Block, which: Value) {
+        let mut s = Switch::new();
+        let entries = std::mem::take(&mut self.entries);
+        let landing: Vec<ir::Block> = entries.iter().map(|_| self.b.create_block()).collect();
+        for (i, l) in landing.iter().enumerate() { s.set_entry(i as u128, *l); }
+        let never = self.b.create_block();
+        self.b.switch_to_block(door);
+        // A direct call always arrives through the first one.
+        let (start, others) = (landing[0], self.b.create_block());
+        self.b.ins().brif(which, others, &[], start, &[]);
+        self.b.switch_to_block(others);
+        s.emit(&mut self.b, which, never);
+        self.b.switch_to_block(never);
+        self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+        for ((to, l), here) in entries.into_iter().zip(landing) {
+            self.b.switch_to_block(here);
+            for at in l { self.fill(at); }
+            self.b.ins().jump(to, &[]);
+        }
+    }
+}
+/// Whether an instruction can jump to a block accepted by `to`.
+fn goes(op: &Op<'_>, to: &dyn Fn(u32) -> bool) -> bool { let mut r = false; targets(&mut op.clone(), |t, _| r |= to(*t)); r }
+
 /// Prepares the compilation of `old`, already optimized. `waiting`: address of the request to switch threads.
 pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pending<'db>> {
     let mut ir: Ir<'db> = (**old.opt.as_ref()?).clone();
@@ -686,154 +832,25 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let door = b.create_block();
     b.ins().jump(door, &[]);
     let blocks: Vec<ir::Block> = rank.iter().map(|_| b.create_block()).collect();
-    let mut g = Gen { b, base, ops: vec![Op::Unreachable], vars, entries: vec![], waiting, epoch, ctx };
-    let alive = |g: &Gen<'_, 'db>, ir: &Ir<'db>, l: &[u64]| -> Vec<u32> { g.vars.iter().filter(|(at, (n, _))| ir.any_live(&tr, l, **at, *n)).map(|(at, _)| *at).collect() };
-    // Blocks where the interpreter can arrive: their entry instruction, created on demand.
-    let mut doors: BTreeMap<u32, usize> = BTreeMap::new();
-    let enter = |g: &mut Gen<'_, 'db>, doors: &mut BTreeMap<u32, usize>, ir: &Ir<'db>, b: u32| -> u32 {
-        *doors.entry(b).or_insert_with(|| {
-            let l = alive(g, ir, &live[b as usize]);
-            g.entries.push((blocks[b as usize], l));
-            g.ops.push(Op::Jit { f: 0, entry: g.entries.len() as u32 - 1 });
-            g.ops.len() - 1
-        }) as u32
-    };
-    enter(&mut g, &mut doors, &ir, 0);
-    g.ops.swap(0, 1);
-    doors.insert(0, 0);
+    let mut code = std::mem::take(&mut ir.blocks);
+    let roots = std::mem::take(&mut ir.roots);
+    let mut g = Gen { b, base, ops: vec![], vars, entries: vec![], waiting, epoch, ctx, ir, tr, live, blocks, doors: BTreeMap::new() };
+    // A call arrives by the first instruction.
+    g.enter(0);
+    g.ops.push(Op::Unreachable);
 
     let mut heads = vec![];
     for (i, &bi) in order.iter().enumerate() {
-        let mut src = std::mem::take(&mut ir.blocks[bi as usize]);
-        // Alive before each instruction, and after the last one.
-        let mut before = vec![vec![]; src.len() + 1];
-        let mut l = vec![0u64; tr.words];
-        for k in (0..src.len()).rev() { before[k + 1] = l.clone(); ir.back(&mut src[k], &mut l, &live, &tr, old.ret); }
-        before[0] = l;
-        g.b.switch_to_block(blocks[bi as usize]);
-        for (k, op) in src.iter().enumerate() {
-            targets(&mut op.clone(), |t, _| if rank[*t as usize] <= i && !heads.contains(t) { heads.push(*t); });
-            match op {
-                Op::Jump(_) | Op::Switch { .. } => {
-                    // A backward jump first lets a waiting thread through.
-                    let mut back = vec![];
-                    targets(&mut op.clone(), |t, _| if rank[*t as usize] <= i { back.push(*t) });
-                    if !back.is_empty() {
-                        let (go, stop) = (g.b.create_block(), g.b.create_block());
-                        let a = g.c(g.waiting as i64);
-                        let w = g.b.ins().load(I64, MEM, a, 0);
-                        g.b.ins().brif(w, stop, &[], go, &[]);
-                        g.b.set_cold_block(stop);
-                        g.b.switch_to_block(stop);
-                        // The jump itself is replayed: its operands are still alive.
-                        let pc = g.ops.len();
-                        let l = alive(&g, &ir, &before[k]);
-                        g.leave(&l, pc);
-                        g.ops.push(Op::Yield);
-                        g.ops.push(Op::Jit { f: 0, entry: g.entries.len() as u32 });
-                        g.entries.push((go, l));
-                        g.b.switch_to_block(go);
-                    }
-                    match op {
-                        Op::Jump(t) => { g.b.ins().jump(blocks[*t as usize], &[]); }
-                        Op::Switch { a, t, cases, other } if int(t.size as usize).is_some() => {
-                            let x = g.val(a, t.size as u32);
-                            let mut s = Switch::new();
-                            let mut seen = std::collections::HashSet::new();
-                            for (c, to) in cases { let c = trunc(*c, t.size); if seen.insert(c) { s.set_entry(c, blocks[*to as usize]); } }
-                            s.emit(&mut g.b, x, blocks[*other as usize]);
-                        }
-                        _ => return None,
-                    }
-                }
-                Op::Assert { a, expected, fail } => {
-                    let x = g.val(a, 1);
-                    let ok = g.b.create_block();
-                    let bad = blocks[*fail as usize];
-                    if *expected { g.b.ins().brif(x, ok, &[], bad, &[]); } else { g.b.ins().brif(x, bad, &[], ok, &[]); }
-                    g.b.switch_to_block(ok);
-                }
-                Op::Native { direct: Some(Direct::Nop), .. } => {}
-                Op::Native { direct: Some(Direct::Call(f, ret)), args, sizes, d, .. } if sizes.iter().all(|n| *n == 8) => {
-                    let args: Vec<Value> = args.iter().map(|a| g.val(a, 8)).collect();
-                    if let Some(r) = g.call(*f, &args, ret.then_some(I64)) { g.write(d, 8, r); }
-                }
-                Op::Native { direct: Some(Direct::Copy(n)), args, .. } => g.copy_many(args, *n),
-                Op::Native { direct: Some(Direct::Select(n)), args, d, .. } => g.select(args, *n, d),
-                Op::Native { .. } => {
-                    let failed = g.helped(op, native_op as *const () as usize, Some(I8)).unwrap();
-                    let (ok, bad) = (g.b.create_block(), g.b.create_block());
-                    g.b.ins().brif(failed, bad, &[], ok, &[]);
-                    g.b.set_cold_block(bad);
-                    g.b.switch_to_block(bad);
-                    let pc = g.ops.len();
-                    g.ops.push(Op::Failed);
-                    g.leave(&[], pc);
-                    g.b.switch_to_block(ok);
-                }
-                Op::Return => {
-                    let l = alive(&g, &ir, &before[k]);
-                    for at in l { g.spill(at); }
-                    let r = g.b.ins().iconst(I32, DONE as i64);
-                    g.b.ins().return_(&[r]);
-                }
-                op if is_end(op) => {
-                    let mut op = op.clone();
-                    let pc = g.ops.len();
-                    g.ops.push(Op::Unreachable);
-                    let l = alive(&g, &ir, &before[k]);
-                    let slow = g.b.create_block();
-                    g.try_direct(&op, &|t| blocks[t as usize], &l, pc, slow);
-                    g.b.set_cold_block(slow);
-                    g.b.switch_to_block(slow);
-                    g.leave(&l, pc);
-                    targets(&mut op, |t, _| *t = enter(&mut g, &mut doors, &ir, *t));
-                    g.ops[pc] = op;
-                }
-                Op::Yield => {
-                    let pc = g.ops.len();
-                    let (go, stop) = (g.b.create_block(), g.b.create_block());
-                    let a = g.c(g.waiting as i64);
-                    let w = g.b.ins().load(I64, MEM, a, 0);
-                    g.b.ins().brif(w, stop, &[], go, &[]);
-                    g.b.set_cold_block(stop);
-                    g.b.switch_to_block(stop);
-                    let l = alive(&g, &ir, &before[k]);
-                    g.leave(&l, pc);
-                    g.ops.push(Op::Yield);
-                    g.ops.push(Op::Jit { f: 0, entry: g.entries.len() as u32 });
-                    g.entries.push((go, l));
-                    g.b.switch_to_block(go);
-                }
-                op => if !g.simple(op) { g.helped(op, pure_op as *const () as usize, None); },
-            }
-        }
-        ir.blocks[bi as usize] = src;
+        let src = std::mem::take(&mut code[bi as usize]);
+        for op in &src { targets(&mut op.clone(), |t, _| if rank[*t as usize] <= i && !heads.contains(t) { heads.push(*t); }); }
+        g.b.switch_to_block(g.blocks[bi as usize]);
+        g.block(src, old.ret, &|t| rank[t as usize] <= i)?;
     }
-    let osr = ir.roots.clone().into_iter().map(|(pc, b)| (pc, enter(&mut g, &mut doors, &ir, b))).collect();
-    let heads = heads.into_iter().map(|b| (b, enter(&mut g, &mut doors, &ir, b))).collect();
-
-    // Entry dispatch: read the live variables again, then join the block.
-    let mut s = Switch::new();
-    let entries = std::mem::take(&mut g.entries);
-    let landing: Vec<ir::Block> = entries.iter().map(|_| g.b.create_block()).collect();
-    for (i, l) in landing.iter().enumerate() { s.set_entry(i as u128, *l); }
-    let never = g.b.create_block();
-    g.b.switch_to_block(door);
-    // A direct call always arrives through the first one.
-    let (start, others) = (landing[0], g.b.create_block());
-    g.b.ins().brif(which, others, &[], start, &[]);
-    g.b.switch_to_block(others);
-    s.emit(&mut g.b, which, never);
-    g.b.switch_to_block(never);
-    g.b.ins().trap(ir::TrapCode::unwrap_user(1));
-    for ((to, l), here) in entries.into_iter().zip(landing) {
-        g.b.switch_to_block(here);
-        for at in l { g.fill(at); }
-        g.b.ins().jump(to, &[]);
-    }
+    let osr = roots.into_iter().map(|(pc, b)| (pc, g.enter(b))).collect();
+    let heads = heads.into_iter().map(|b| (b, g.enter(b))).collect();
+    g.dispatch(door, which);
     // Blocks never reached.
-    for (i, r) in rank.iter().enumerate() { if *r == usize::MAX { g.b.switch_to_block(blocks[i]); g.b.ins().trap(ir::TrapCode::unwrap_user(1)); } }
+    for (i, r) in rank.iter().enumerate() { if *r == usize::MAX { g.b.switch_to_block(g.blocks[i]); g.b.ins().trap(ir::TrapCode::unwrap_user(1)); } }
     g.b.seal_all_blocks();
     let ops = std::mem::take(&mut g.ops);
     g.b.finalize(isa().frontend_config());
