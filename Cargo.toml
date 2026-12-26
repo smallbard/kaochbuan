@@ -7,6 +7,7 @@ exclude = ["bench/conformance", "vendor"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT OR Apache-2.0"
 
 # rustc and rust-analyzer are pinned as a pair of versions (ADR 0001).
 [workspace.dependencies]
