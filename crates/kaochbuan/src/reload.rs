@@ -1,7 +1,7 @@
-//! Rechargement à chaud : applique des fichiers modifiés à une machine en marche.
+//! Hot reload: applies modified files to a running machine.
 //!
-//! rust-analyzer met sa base à jour, puis on compare l'IL des corps du workspace déjà traduits. Seuls ceux qui
-//! diffèrent changent : leur case de la table est vidée, et le prochain appel prend le nouveau code.
+//! rust-analyzer updates its database, then the IL of the workspace bodies already translated is compared. Only those
+//! that differ change: their slot of the table is emptied, and the next call takes the new code.
 use std::{cell::Cell, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, panic::{AssertUnwindSafe, catch_unwind}, sync::{Once, atomic::{AtomicUsize, Ordering::Relaxed}}, time::{Duration, Instant}};
 
 use base_db::{SourceDatabase, SourceRoot};
@@ -14,36 +14,36 @@ use syntax::{AstNode, Edition, SourceFile, SyntaxNode, WalkEvent, ast::{self, Ha
 
 use crate::{code::{Code, Entry, Op}, interp::{Key, Machine}, il::{Body, Callee, Inst, Term}};
 
-/// Modification d'un fichier source.
+/// Modification of a source file.
 pub struct Edit {
     pub file: vfs::FileId,
-    /// `None` : le fichier n'existe plus.
+    /// `None`: the file no longer exists.
     pub text: Option<String>,
-    /// Pour un fichier que rust-analyzer ne connaît pas encore : son chemin, et un fichier du même paquet.
+    /// For a file that rust-analyzer does not know yet: its path, and a file of the same package.
     pub new: Option<(vfs::VfsPath, vfs::FileId)>,
 }
 
-/// Effet d'un rechargement.
+/// Effect of a reload.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// Corps remplacés.
+    /// Replaced bodies.
     pub changed: Vec<String>,
-    /// Corps qui ne se traduisent plus : les appeler panique avec ce message.
+    /// Bodies that can no longer be translated: calling them panics with this message.
     pub broken: Vec<(String, String)>,
     pub warnings: Vec<String>,
-    /// Motif de redémarrage : rien d'autre n'a été fait que la mise à jour des sources.
+    /// Reason to restart: nothing was done but the update of the sources.
     pub restart: Option<String>,
-    /// Fonctions qui n'existent plus.
+    /// Functions that no longer exist.
     pub gone: Vec<FunctionId>,
-    /// Seuls des fichiers qu'aucun `mod` ne référence ont changé.
+    /// Only files that no `mod` references changed.
     pub idle: bool,
-    /// Tout le code du workspace est à retraduire, pas seulement les corps modifiés.
+    /// All the code of the workspace has to be translated again, not only the modified bodies.
     pub wide: bool,
-    /// Mise à jour des sources, comparaison, traduction.
+    /// Update of the sources, comparison, translation.
     pub times: [Duration; 3],
 }
 
-/// Ce qui décide de la portée d'un changement : les types d'un côté, le reste hors des corps de l'autre.
+/// What decides the reach of a change: the types on one side, the rest outside the bodies on the other.
 #[derive(PartialEq, Default)]
 struct Shape { types: BTreeMap<String, String>, rest: String }
 
@@ -62,32 +62,32 @@ fn shape(text: &str) -> Shape {
     let tree = SourceFile::parse(text, Edition::CURRENT).tree();
     let mut s = Shape::default();
     for n in tree.syntax().descendants().filter(is_type) {
-        // Chemin : les noms des éléments englobants.
+        // Path: the names of the enclosing items.
         let name = |n: &SyntaxNode| ast::AnyHasName::cast(n.clone()).and_then(|n| n.name()).map(|n| n.text().to_string());
         let path: Vec<String> = n.ancestors().filter_map(|a| name(&a)).collect();
         let mut t = String::new();
         tokens(&n, &|_| false, &mut t);
         s.types.entry(path.into_iter().rev().collect::<Vec<_>>().join("::")).or_default().push_str(&t);
     }
-    // Une fonction libre ou inhérente ne compte pas : ses appelants changent d'eux-mêmes avec elle.
+    // A free or inherent function does not count: its callers change by themselves along with it.
     let free = |n: &SyntaxNode| ast::Fn::can_cast(n.kind()) && !n.ancestors().skip(1).any(|a| ast::Trait::can_cast(a.kind()) || ast::Impl::cast(a).is_some_and(|i| i.trait_().is_some()));
     let skip = |n: &SyntaxNode| is_type(n) || free(n)
         || ast::BlockExpr::can_cast(n.kind()) && n.parent().is_some_and(|p| ast::Fn::can_cast(p.kind()))
         || ast::Expr::can_cast(n.kind()) && n.parent().is_some_and(|p| ast::Static::can_cast(p.kind()));
     tokens(tree.syntax(), &skip, &mut s.rest);
-    // Implémentations et constantes placées à l'intérieur des corps.
+    // Implementations and constants placed inside the bodies.
     for n in tree.syntax().descendants().filter(|n| (ast::Impl::can_cast(n.kind()) || ast::Const::can_cast(n.kind())) && n.ancestors().skip(1).any(|a| ast::BlockExpr::can_cast(a.kind()))) { tokens(&n, &skip, &mut s.rest); }
     s
 }
-/// Première erreur de syntaxe : (ligne, message).
+/// First syntax error: (line, message).
 pub fn syntax_error(text: &str) -> Option<(usize, String)> {
     let p = SourceFile::parse(text, Edition::CURRENT);
     let e = p.errors().into_iter().next()?;
     Some((text[..usize::from(e.range().start())].bytes().filter(|b| *b == b'\n').count() + 1, e.to_string()))
 }
 
-/// Ce qu'un type ou une instance peut mentionner.
-pub enum Def<'db> { Fn(FunctionId), Closure(InferBodyId<'db>), /// Futur d'un corps `async`, et son type.
+/// What a type or an instance can mention.
+pub enum Def<'db> { Fn(FunctionId), Closure(InferBodyId<'db>), /// Future of an `async` body, and its type.
     Future(InferBodyId<'db>, Ty<'db>), Item(InferBodyId<'db>), Type(AdtId) }
 fn def_of<'db>(m: &Machine<'db>, t: Ty<'db>) -> Option<Def<'db>> {
     let db = m.cx.db;
@@ -108,11 +108,11 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Find<'_, 'db> {
         if hit { ControlFlow::Break(()) } else { t.super_visit_with(self) }
     }
 }
-/// Où un corps est défini : son module, et les éléments de syntaxe qui l'entourent, lui compris.
+/// Where a body is defined: its module, and the syntax items around it, itself included.
 struct Place { krate: base_db::Crate, module: ModuleId, nodes: Vec<(HirFileId, span::ErasedFileAstId)> }
 
-/// Corps et types du workspace dont la machine parle, et ce qui a déjà été parcouru pour les trouver : d'un
-/// rechargement à l'autre, seul ce qui est nouveau est examiné.
+/// Bodies and types of the workspace that the machine mentions, and what was already traversed to find them: from one
+/// reload to the next, only what is new is examined.
 #[derive(Default)]
 pub struct Known<'db> {
     bodies: HashMap<InferBodyId<'db>, Place>,
@@ -122,7 +122,7 @@ pub struct Known<'db> {
     seen_types: HashSet<Ty<'db>>,
     seen_insts: HashSet<Inst<'db>>,
 }
-/// Parcourt les types une seule fois chacun.
+/// Traverses the types only once each.
 struct Note<'a, 'db> { m: &'a Machine<'db>, k: &'a mut Known<'db> }
 impl<'db> Note<'_, 'db> {
     fn note(&mut self, d: Def<'db>) {
@@ -163,7 +163,7 @@ impl<'db> TypeVisitor<DbInterner<'db>> for Note<'_, 'db> {
 }
 
 thread_local!(static QUIET: Cell<bool> = const { Cell::new(false) });
-/// Exécute `f`, faux si elle panique, sans rien afficher.
+/// Runs `f`, false if it panics, without printing anything.
 fn holds(f: impl FnOnce()) -> bool {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| { let old = std::panic::take_hook(); std::panic::set_hook(Box::new(move |i| if !QUIET.get() { old(i) })); });
@@ -172,27 +172,27 @@ fn holds(f: impl FnOnce()) -> bool {
     QUIET.set(false);
     r
 }
-/// Fait revérifier ces corps par rust-analyzer sur plusieurs threads. Quand la liste des éléments d'une crate
-/// change, il réanalyse tous ses corps : c'est l'essentiel du délai. Les résultats restent dans la base commune.
-fn analyse(db: &RootDatabase, bodies: Vec<InferBodyId<'_>>) {
+/// Has rust-analyzer verify these bodies again on several threads. When the list of items of a crate
+/// changes, it analyzes all its bodies again: this is most of the delay. The results stay in the shared database.
+fn analyze(db: &RootDatabase, bodies: Vec<InferBodyId<'_>>) {
     struct Share<T>(T);
-    // Des identifiants, et une poignée de la base par thread : rust-analyzer est prévu pour.
+    // Identifiers, and one handle on the database per thread: rust-analyzer is designed for this.
     unsafe impl<T> Send for Share<T> {}
     unsafe impl<T> Sync for Share<T> {}
     let (bodies, next) = (Share(bodies), AtomicUsize::new(0));
     let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(bodies.0.len() / 16);
     std::thread::scope(|s| for _ in 0..n {
         let (db, bodies, next) = (Share(db.clone()), &bodies, &next);
-        std::thread::Builder::new().name("analyse".into()).stack_size(256 << 20).spawn_scoped(s, move || {
+        std::thread::Builder::new().name("analyze".into()).stack_size(256 << 20).spawn_scoped(s, move || {
             let db = db;
             let db = &db.0;
             hir_ty::attach_db(db, || while let Some(o) = bodies.0.get(next.fetch_add(1, Relaxed)) {
-                // La durée de vie d'un identifiant est celle de la base, que toutes les poignées partagent.
+                // The lifetime of an identifier is that of the database, which all the handles share.
                 let o: InferBodyId<'_> = unsafe { std::mem::transmute(*o) };
                 expr_store::ExpressionStore::of(db, o.expression_store_owner(db));
                 InferenceResult::of(db, o);
             });
-        }).expect("thread d'analyse");
+        }).expect("analysis thread");
     });
 }
 fn owner_crate(m: &Machine<'_>, o: InferBodyId<'_>) -> base_db::Crate { o.expression_store_owner(m.cx.db).krate(m.cx.db) }
@@ -220,11 +220,11 @@ impl<'db> Machine<'db> {
     fn def_crate(&self, d: Def<'db>) -> base_db::Crate {
         match d { Def::Fn(f) => f.krate(self.cx.db), Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => owner_crate(self, o), Def::Type(a) => a.module(self.cx.db).krate(self.cx.db) }
     }
-    /// Vrai pour le code que l'utilisateur peut modifier : il ne doit pas être recopié chez ses appelants.
+    /// True for the code that the user can modify: it must not be copied into its callers.
     pub fn editable(&self, i: &Inst<'db>) -> bool { self.live && matches!(*i, Inst::Fn(f, _) if self.is_local(f.krate(self.cx.db))) }
 
     fn owner(&self, k: &Key<'db>) -> InferBodyId<'db> { match *k { Key::Item(o) | Key::Inline(o, ..) => o, Key::Closure(c) => c.loc(self.cx.db).owner } }
-    /// Adresses des résultats de rust-analyzer pour ce corps : elles ne bougent que s'il l'a recalculé.
+    /// Addresses of rust-analyzer's results for this body: they move only if it computed it again.
     fn stamp(&self, o: InferBodyId<'db>) -> (usize, usize) {
         let db = self.cx.db;
         (expr_store::ExpressionStore::of(db, o.expression_store_owner(db)) as *const _ as usize, InferenceResult::of(db, o) as *const _ as usize)
@@ -263,7 +263,7 @@ impl<'db> Machine<'db> {
     }
     fn around(&self, mut module: ModuleId, mut nodes: Vec<(HirFileId, span::ErasedFileAstId)>) -> Place {
         let db = self.cx.db;
-        // Un élément défini dans un corps dépend aussi du bloc qui le contient.
+        // An item defined in a body also depends on the block that contains it.
         while let Some(b) = module.block(db) {
             let a = b.ast_id(db);
             nodes.push((a.file_id, a.value.erase()));
@@ -271,7 +271,7 @@ impl<'db> Machine<'db> {
         }
         Place { krate: module.krate(db), module, nodes }
     }
-    /// Relève ce dont la machine parle depuis la dernière fois.
+    /// Collects what the machine mentions since the last time.
     fn survey(&self) {
         let mut k = self.known.borrow_mut();
         let mut n = Note { m: self, k: &mut k };
@@ -295,25 +295,25 @@ impl<'db> Machine<'db> {
     fn node_exists(&self, f: HirFileId, id: span::ErasedFileAstId) -> bool {
         if !self.file_exists(f) { return false; }
         let map = f.ast_id_map(self.cx.db);
-        // Seule façon de poser la question : cette recherche panique si l'élément est absent.
+        // Only way to ask the question: this lookup panics if the item is absent.
         holds(|| { map.get_erased(id); })
     }
-    /// Vrai si un `mod` mène à ce fichier.
+    /// True if a `mod` leads to this file.
     fn is_module(&self, f: vfs::FileId) -> bool {
         let db = self.cx.db;
         base_db::relevant_crates(db, f).iter().any(|k| crate_def_map(db, *k).modules_for_file(db, f).next().is_some())
     }
 
-    /// Applique ces modifications. `None` : à retenter, une traduction est en cours.
+    /// Applies these modifications. `None`: to be tried again, a translation is in progress.
     ///
     /// # Safety
-    /// `db` doit être la base de cette machine, sans autre poignée ; aucun autre code ne doit s'en servir
-    /// en dehors de la machine.
+    /// `db` must be the database of this machine, without any other handle; no other code may use it
+    /// outside the machine.
     pub unsafe fn reload(&self, db: *mut RootDatabase, files: &[Edit]) -> Option<Report> {
         self.alone(|| unsafe { self.reload_alone(db, files) })
     }
-    /// Traduit, tant que l'ancienne source est connue, le code que les futurs de ces fichiers n'ont pas encore
-    /// atteint : leur fin ou leur destruction en aura besoin après le rechargement.
+    /// Translates, while the old source is still known, the code that the futures of these files have not reached
+    /// yet: their end or their drop will need it after the reload.
     fn settle(&self, files: &[Edit]) {
         const MOST: usize = 4000;
         let mut tried: HashSet<Inst<'db>> = HashSet::new();
@@ -342,18 +342,18 @@ impl<'db> Machine<'db> {
                 _ => false,
             }).collect();
             if todo.is_empty() { return; }
-            // Une erreur ne concerne que le code qui l'atteindrait.
+            // An error only concerns the code that would reach it.
             for (i, e) in todo { tried.insert(i); let _ = self.code(e); }
         }
     }
     fn output(&self, f: FunctionId, a: hir_ty::next_solver::GenericArgs<'db>) -> Ty<'db> {
         self.cx.norm(self.cx.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate(self.cx.it(), a).skip_norm_wip().skip_binder().output())
     }
-    /// Rend au système la mémoire de l'analyse qui ne sert plus. rust-analyzer n'oublie ses résultats en trop qu'à
-    /// la modification suivante : on lui en simule une. Faux si une traduction est en cours : à retenter.
+    /// Gives back to the system the memory of the analysis that is no longer used. rust-analyzer only forgets its surplus
+    /// results at the next modification: one is simulated for it. False if a translation is in progress: to be tried again.
     ///
     /// # Safety
-    /// Comme `reload`.
+    /// Like `reload`.
     pub unsafe fn tidy(&self, db: *mut RootDatabase) -> bool {
         let done = self.alone(|| unsafe { salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW); self.version.set(self.version.get() + 1); self.cx.refresh(); }).is_some();
         if done { unsafe { libc::malloc_trim(0); } }
@@ -366,7 +366,7 @@ impl<'db> Machine<'db> {
         let before = self.stamps();
         self.survey();
         let mut change = ChangeWithProcMacros::default();
-        // Fichiers ajoutés ou retirés, et si un `mod` y menait.
+        // Files added or removed, and whether a `mod` led to them.
         let mut moved = vec![];
         r.idle = true;
         for Edit { file: f, text, new } in files {
@@ -380,14 +380,14 @@ impl<'db> Machine<'db> {
             let text = text.as_deref().unwrap_or_default();
             let (old, new) = (shape(self.cx.db.file_text(*f).text(self.cx.db)), shape(text));
             for (name, def) in &old.types {
-                if new.types.get(name) != Some(def) { r.restart = Some(format!("le type {name} a changé")); }
+                if new.types.get(name) != Some(def) { r.restart = Some(format!("type {name} changed")); }
             }
             r.wide |= old.rest != new.rest;
-            // Le code compilé d'une dépendance native ne se remplace pas.
-            if let Some(b) = &self.bridge && base_db::relevant_crates(self.cx.db, *f).iter().any(|k| b.runs(*k)) { r.restart = Some("une dépendance exécutée en natif a changé".into()); }
+            // The compiled code of a native dependency cannot be replaced.
+            if let Some(b) = &self.bridge && base_db::relevant_crates(self.cx.db, *f).iter().any(|k| b.runs(*k)) { r.restart = Some("a dependency that runs natively changed".into()); }
             change.change_file(*f, Some(crate::project::fix(self.cx.db, *f, text).unwrap_or_else(|| text.to_owned())));
         }
-        // Les autres threads attendent le verrou, hors de toute requête : la base est à nous.
+        // The other threads wait for the lock, outside any query: the database is ours.
         unsafe { (*db).apply_change(change); }
         r.times[0] = start.elapsed();
         if r.restart.is_some() { return r; }
@@ -395,20 +395,20 @@ impl<'db> Machine<'db> {
             if used || self.is_module(f) { r.wide = true; r.idle = false; }
             else if files.iter().any(|e| e.file == f && e.text.is_some()) {
                 let path = files.iter().find_map(|e| if e.file == f { e.new.as_ref() } else { None }).map(|n| n.0.to_string()).unwrap_or_default();
-                r.warnings.push(format!("aucun `mod` ne mène à {path}"));
+                r.warnings.push(format!("no `mod` leads to {path}"));
             }
         }
         self.version.set(self.version.get() + 1);
         self.cx.refresh();
-        // Corps disparus : interroger rust-analyzer à leur sujet le ferait paniquer. Une dépendance ne perd rien, et le
-        // vérifier referait l'arbre de tous ses fichiers.
+        // Bodies that are gone: asking rust-analyzer about them would make it panic. A dependency loses nothing, and
+        // checking it would rebuild the tree of all its files.
         let mut modules: HashMap<base_db::Crate, HashSet<ModuleId>> = HashMap::new();
         let mut nodes: HashMap<(HirFileId, span::ErasedFileAstId), bool> = HashMap::new();
         let mut lost = |p: &Place| self.is_local(p.krate) && (!modules.entry(p.krate).or_insert_with(|| crate_def_map(self.cx.db, p.krate).modules().map(|m| m.0).collect()).contains(&p.module) || !p.nodes.iter().rev().all(|n| *nodes.entry(*n).or_insert_with(|| self.node_exists(n.0, n.1))));
         let mut known = self.known.borrow_mut();
-        if known.types.values().any(&mut lost) { r.restart = Some("un type utilisé a disparu".into()); return r; }
+        if known.types.values().any(&mut lost) { r.restart = Some("a type in use is gone".into()); return r; }
         let gone: HashSet<InferBodyId<'db>> = known.bodies.iter().filter(|(_, p)| lost(p)).map(|p| *p.0).collect();
-        // S'ils reviennent, ils seront à relever de nouveau.
+        // If they come back, they will have to be collected again.
         if !gone.is_empty() {
             known.bodies.retain(|o, _| !gone.contains(o));
             known.seen.retain(|o| !gone.contains(o));
@@ -423,12 +423,12 @@ impl<'db> Machine<'db> {
         self.tracked.borrow_mut().retain(|f, _| !gone.contains(&InferBodyId::from(*f)));
         self.tracked.borrow_mut().retain(|f, _| !self.is_local(f.krate(self.cx.db)));
 
-        // Corps recalculés, puis ceux dont l'IL diffère vraiment.
+        // Bodies computed again, then those whose IL really differs.
         let start = Instant::now();
-        unsafe { analyse(&*db, before.keys().filter(|o| !gone.contains(o)).copied().collect()); }
+        unsafe { analyze(&*db, before.keys().filter(|o| !gone.contains(o)).copied().collect()); }
         let touched: HashSet<InferBodyId<'db>> = before.iter().filter(|(o, s)| !gone.contains(o) && self.stamp(**o) != **s).map(|(o, _)| *o).collect();
         let keys: Vec<Key<'db>> = self.bodies.borrow().keys().filter(|k| touched.contains(&self.owner(k))).copied().collect();
-        // Un corps modifié entraîne ses closures et ses constantes : leurs numéros n'ont plus le même sens.
+        // A modified body takes its closures and constants along: their numbers no longer have the same meaning.
         let mut changed: HashSet<InferBodyId<'db>> = HashSet::new();
         let mut resigned: HashSet<FunctionId> = HashSet::new();
         for k in keys.iter().filter(|k| matches!(k, Key::Item(_))) {
@@ -453,7 +453,7 @@ impl<'db> Machine<'db> {
         }
         self.bodies.borrow_mut().retain(|k, _| matches!(k, Key::Item(_)) || !changed.contains(&self.owner(k)));
         self.cx.coroutines.borrow_mut().retain(|k, _| !changed.contains(&body_of(&k.0)));
-        // Un futur contient ceux qu'il attend : si l'un d'eux change, sa disposition n'est plus la même.
+        // A future contains those it awaits: if one of them changes, its layout is no longer the same.
         let mut dead: HashSet<Ty<'db>> = HashSet::new();
         let base = |d: &Def<'db>| match d { Def::Closure(o) | Def::Future(o, _) => changed.contains(o) || gone.contains(o), Def::Fn(f) => resigned.contains(f) || gone.contains(&InferBodyId::from(*f)), Def::Item(o) => gone.contains(o), Def::Type(_) => false };
         let known: Vec<_> = self.cx.futures.borrow().iter().map(|(t, f)| (*t, f.clone())).collect();
@@ -465,14 +465,14 @@ impl<'db> Machine<'db> {
         }
         self.cx.futures.borrow_mut().retain(|t, _| !r.wide && !dead.contains(t));
         if !dead.is_empty() {
-            // rust-analyzer a parfois remplacé `impl Future` par le futur lui-même, dont le numéro a changé.
+            // rust-analyzer sometimes replaced `impl Future` by the future itself, whose number changed.
             let hit = |d: Def<'db>| base(&d);
             let stale = |b: &Body<'db>| b.locals.iter().any(|t| self.mentions(*t, &hit)) || b.blocks.iter().any(|b| matches!(&b.term, Term::Call { func: Callee::Fn(_, a), .. } if self.mentions(*a, &hit)));
             let mine = |o: InferBodyId<'db>| self.is_local(owner_crate(self, o));
             self.bodies.borrow_mut().retain(|k, b| !(mine(self.owner(k)) && b.as_ref().as_ref().is_ok_and(stale)));
             self.cx.coroutines.borrow_mut().retain(|k, c| !(mine(body_of(&k.0)) && c.as_ref().is_ok_and(|c| stale(&c.poll) || stale(&c.drop) || c.fields.iter().any(|t| self.mentions(*t, &hit)))));
         }
-        // Les futurs restants doivent rester connus : le prochain rechargement partira d'eux.
+        // The remaining futures must stay known: the next reload will start from them.
         if r.wide { for (t, _) in known.iter().filter(|k| !dead.contains(&k.0)) { let _ = self.cx.future(*t); } }
         let polls: HashSet<_> = dead.iter().filter_map(|t| crate::coroutine::of(*t)).collect();
         let polled = |i: &Inst<'db>| matches!(*i, Inst::Poll(c, m, a) if polls.contains(&(c, m, a)));
@@ -481,18 +481,18 @@ impl<'db> Machine<'db> {
                 InferBodyId::DefWithBodyId(DefWithBodyId::FunctionId(f)) => {
                     let s = FunctionSignature::of(self.cx.db, f);
                     r.changed.push(s.name.as_str().to_owned());
-                    // Une fonction peut servir à calculer une constante, ou cacher un type `impl Trait`.
+                    // A function can be used to compute a constant, or hide an `impl Trait` type.
                     r.wide |= s.is_const() || self.returns_opaque(f);
                 }
                 InferBodyId::DefWithBodyId(DefWithBodyId::StaticId(s)) => {
                     let name = StaticSignature::of(self.cx.db, s).name.as_str().to_owned();
-                    if self.constants.borrow().contains_key(&Inst::Static(s)) { r.warnings.push(format!("la nouvelle valeur initiale de {name} attend un redémarrage")); }
+                    if self.constants.borrow().contains_key(&Inst::Static(s)) { r.warnings.push(format!("the new initial value of {name} needs a restart")); }
                 }
                 _ => r.wide = true,
             }
         }
         if r.wide { self.epoch.set(self.epoch.get() + 1); }
-        // Un type qui dépend d'une constante ou d'un `impl` peut avoir bougé sans que sa définition change.
+        // A type that depends on a constant or an `impl` may have moved without its definition changing.
         if r.wide {
             let lost = |d: Def<'db>| match d { Def::Fn(f) => gone.contains(&InferBodyId::from(f)), Def::Closure(o) | Def::Future(o, _) | Def::Item(o) => gone.contains(&o), Def::Type(_) => false };
             self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
@@ -501,10 +501,10 @@ impl<'db> Machine<'db> {
             for (t, _) in &old { self.cx.layouts.borrow_mut().remove(t); }
             for (t, l) in old {
                 if self.mentions(t, &|d| matches!(d, Def::Closure(o) | Def::Future(o, _) if changed.contains(&o)) || matches!(d, Def::Future(_, t) if dead.contains(&t))) { continue; }
-                if self.cx.layout(t).is_ok_and(|n| n != l) { r.restart = Some(format!("la disposition de {t:?} a changé")); return r; }
+                if self.cx.layout(t).is_ok_and(|n| n != l) { r.restart = Some(format!("the layout of {t:?} changed")); return r; }
             }
         }
-        // Les valeurs de closures existantes gardent l'ancien code : le nouveau prend de nouvelles cases.
+        // The existing closure values keep the old code: the new one takes new slots.
         let retire = |d: Def<'db>| base(&d) || matches!(d, Def::Future(_, t) if dead.contains(&t));
         let ended = |d: Def<'db>| matches!(d, Def::Future(o, t) if dead.contains(&t) || changed.contains(&o) || gone.contains(&o));
         let workspace = |d: Def<'db>| self.in_workspace(d);
@@ -513,7 +513,7 @@ impl<'db> Machine<'db> {
             let mut entries = self.entries.borrow_mut();
             let mut out = vec![];
             for (i, e) in entries.iter() {
-                // Les futurs existants ont une place pour l'ancien résultat de cette fonction : elle reste la leur.
+                // The existing futures have a place for the old result of this function: it stays theirs.
                 let gives = !dead.is_empty() && match (e.gives.get(), i) {
                     (Some(t), _) => self.mentions(t, &ended),
                     (None, Inst::Fn(f, a)) if e.code.get().is_none() && self.returns_opaque(*f) => {
@@ -527,7 +527,7 @@ impl<'db> Machine<'db> {
                     if let Some(c) = e.code.replace(None) { c.stale.set(true); if hit { again.push(*e); } }
                 } else if r.wide && let Some(c) = e.code.get() {
                     c.forget_targets();
-                    // Le code machine contient ses cibles virtuelles : les prochains appels en auront un neuf.
+                    // The machine code contains its virtual targets: the next calls will have a new one.
                     if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) { e.code.set(None); c.stale.set(true); }
                 }
             }
@@ -535,18 +535,18 @@ impl<'db> Machine<'db> {
             for i in out {
                 let Some(e) = entries.remove(&i) else { continue };
                 old.insert(i, e);
-                if let Inst::Poll(c, ..) = i && e.code.get().is_some() && changed.contains(&body_of(&c)) { r.warnings.push(format!("les futurs déjà créés gardent l'ancien code de {}", self.owner_name(body_of(&c)))); }
+                if let Inst::Poll(c, ..) = i && e.code.get().is_some() && changed.contains(&body_of(&c)) { r.warnings.push(format!("futures already created keep the old code of {}", self.owner_name(body_of(&c)))); }
                 if matches!(i, Inst::Fn(f, _) if changed.contains(&InferBodyId::from(f)) && !resigned.contains(&f)) { renewed.push(i); }
                 match e.code.get() {
                     Some(c) => c.stale.set(true),
-                    // Jamais traduite, et sa source n'existe plus : l'ancien code peut encore l'appeler.
-                    None if matches!(i, Inst::Fn(f, _) if gone.contains(&InferBodyId::from(f))) => e.code.set(Some(Box::leak(Box::new(Code::trap("{fonction supprimée}".into(), "fonction supprimée".into()))))),
-                    // Traduite maintenant, elle croirait que le futur a sa nouvelle disposition.
+                    // Never translated, and its source no longer exists: the old code can still call it.
+                    None if matches!(i, Inst::Fn(f, _) if gone.contains(&InferBodyId::from(f))) => e.code.set(Some(Box::leak(Box::new(Code::trap("{removed function}".into(), "removed function".into()))))),
+                    // Translated now, it would believe that the future has its new layout.
                     None if !dead.is_empty() && (e.gives.get().is_some() || polled(&i) || self.inst_mentions(&i, &ended) || matches!(i, Inst::Fn(f, _) if self.returns_opaque(f))) => e.code.set(Some(self.outdated(e))),
                     None => {}
                 }
             }
-            // Un ancien `dyn` garde ses anciennes méthodes.
+            // An old `dyn` keeps its old methods.
             let old = std::rc::Rc::new(old);
             for (t, v) in self.vtables.borrow().iter() { if self.mentions(*t, &retire) { unsafe { (**v).old.set(Some(Box::leak(Box::new(old.clone())))); } } }
         }
@@ -558,7 +558,7 @@ impl<'db> Machine<'db> {
         self.move_locations(&moved, &changed.union(&gone).copied().collect());
         r.times[1] = start.elapsed();
 
-        // Traduire tout de suite montre les erreurs sans attendre le prochain appel.
+        // Translating right away shows the errors without waiting for the next call.
         let start = Instant::now();
         for e in again {
             match self.code(e) { Ok(_) => {} Err(m) => r.broken.push((self.name(&e.inst), m)) }
@@ -571,8 +571,8 @@ impl<'db> Machine<'db> {
         r.times[2] = start.elapsed();
         r
     }
-    /// Passe à un autre projet chargé dans la même base. Seul reste ce qui ne dépend que des crates de `kept`, que les
-    /// deux projets voient de la même façon. Aucun programme ne doit tourner.
+    /// Switches to another project loaded in the same database. Only what depends solely on the crates of `kept`, which both
+    /// projects see the same way, remains. No program must be running.
     pub fn switch(&mut self, project: &std::path::Path, krate: base_db::Crate, kept: &HashSet<base_db::Crate>) {
         self.set_libs(Some(project));
         let (layouts, coroutines, futures) = (std::mem::take(&mut self.cx.layouts), std::mem::take(&mut self.cx.coroutines), std::mem::take(&mut self.cx.futures));
@@ -580,7 +580,7 @@ impl<'db> Machine<'db> {
         (self.cx.layouts, self.cx.coroutines, self.cx.futures) = (layouts, coroutines, futures);
         self.version.set(self.version.get() + 1);
         self.epoch.set(self.epoch.get() + 1);
-        // Un module absent du nouveau projet n'a même plus de crate : ce qu'il définissait est perdu.
+        // A module absent from the new project no longer even has a crate: what it defined is lost.
         let keeps = |k: &mut dyn FnMut() -> base_db::Crate| { let mut found = None; holds(|| found = Some(k())); found.is_some_and(|k| kept.contains(&k)) };
         let lost = |d: Def<'db>| { let mut d = Some(d); !keeps(&mut || self.def_crate(d.take().unwrap())) };
         *self.known.borrow_mut() = Default::default();
@@ -592,11 +592,11 @@ impl<'db> Machine<'db> {
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.coroutines.borrow_mut().retain(|k, _| keeps(&mut || owner_crate(self, k.0.loc(self.cx.db).owner)));
-        // Un rechargement cherche ici quels futurs en contiennent d'autres : ceux dont la disposition reste doivent rester.
+        // A reload looks here for which futures contain others: those whose layout remains must remain.
         self.cx.futures.borrow_mut().retain(|t, f| !self.mentions(*t, &lost) && !f.iter().any(|f| self.mentions(*f, &lost)));
     }
-    /// Reconnaît une fonction d'un processus à l'autre, quels que soient ses paramètres génériques. `None` pour ce que
-    /// le compilateur ajoute, qui suit le reste.
+    /// Recognizes a function from one process to another, whatever its generic parameters. `None` for what
+    /// the compiler adds, which follows the rest.
     fn footprint(&self, i: &Inst<'db>) -> Option<u64> {
         let db = self.cx.db;
         let o = match *i { Inst::Fn(f, _) => InferBodyId::from(f), Inst::Closure(c, _) => c.loc(db).owner, Inst::Poll(c, ..) => c.loc(db).owner, _ => return None };
@@ -605,7 +605,7 @@ impl<'db> Machine<'db> {
         let path = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).path_for_file(&file)?.to_string();
         Some(crate::project::digest(format!("{path} {}", id.into_raw()).as_bytes()))
     }
-    /// Fonctions traduites, donc appelées au moins une fois ou préparées, pour `prepare`.
+    /// Translated functions, hence called at least once or prepared, for `prepare`.
     pub fn used(&self) -> Vec<u64> {
         self.locked(|| {
             let mut v: Vec<u64> = self.entries.borrow().values().filter(|e| e.code.get().is_some()).filter_map(|e| self.footprint(&e.inst)).collect();
@@ -614,10 +614,10 @@ impl<'db> Machine<'db> {
             v
         })
     }
-    /// Change de projet pour les bibliothèques C.
+    /// Changes project for the C libraries.
     pub fn set_libs(&mut self, project: Option<&std::path::Path>) { self.libs = project.map(crate::libs::Libs::of).unwrap_or_default(); }
-    /// Traduit d'avance les fonctions de `wanted`, pendant environ `budget`. Vrai quand il ne reste rien.
-    /// N'exécute que des constantes. `tried` : ce qui a déjà été vu, y compris les échecs, qui seront retentés à l'appel.
+    /// Translates ahead of time the functions of `wanted`, for about `budget`. True when nothing remains.
+    /// Only runs constants. `tried`: what has already been seen, failures included: those will be tried again at the call.
     pub fn prepare(&self, main: FunctionId, budget: std::time::Duration, wanted: &HashSet<u64>, tried: &mut HashSet<usize>) -> bool {
         let end = Instant::now() + budget;
         self.preparing.set(true);
@@ -642,7 +642,7 @@ impl<'db> Machine<'db> {
         self.preparing.set(false);
         done
     }
-    /// Ajoute ou retire un fichier de la racine de son paquet, sans toucher aux autres racines.
+    /// Adds or removes a file from the root of its package, without touching the other roots.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {
         let shared = self.cx.db;
         let id = shared.file_source_root(new.map_or(f, |n| n.1)).source_root_id(shared);
@@ -656,9 +656,9 @@ impl<'db> Machine<'db> {
             (*db).set_source_root_with_durability(id, triomphe::Arc::new(root), d);
         }
     }
-    /// Code d'une fonction jamais exécutée, dont la version connue des anciens futurs n'existe plus.
-    fn outdated(&self, e: &'db Entry<'db>) -> &'db Code<'db> { Box::leak(Box::new(Code::trap(self.name(&e.inst), "cette version, attendue par un futur créé avant le rechargement, n'avait jamais été exécutée : relancer le programme".into()))) }
-    /// Méthode d'un ancien `dyn` : celle qu'il avait avant le rechargement.
+    /// Code of a function never run, whose version known to the old futures no longer exists.
+    fn outdated(&self, e: &'db Entry<'db>) -> &'db Code<'db> { Box::leak(Box::new(Code::trap(self.name(&e.inst), "this version, needed by a future created before the reload, had never run: restart the program".into()))) }
+    /// Method of an old `dyn`: the one it had before the reload.
     pub fn old_method(&self, old: &HashMap<Inst<'db>, &'db Entry<'db>>, i: Inst<'db>) -> &'db Entry<'db> {
         if let Some(e) = old.get(&i) { return e; }
         let e: &'db Entry<'db> = Box::leak(Box::new(Entry::new(i)));

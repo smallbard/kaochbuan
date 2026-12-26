@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# rustc et rust-analyzer sont figés par paire de versions (ADR 0001).
+# rustc and rust-analyzer are pinned as a pair of versions (ADR 0001).
 [workspace.dependencies]
 anyhow = "1"
 base-db = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
@@ -25,7 +25,7 @@ span = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" 
 syntax = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 vfs = { git = "https://github.com/rust-lang/rust-analyzer", tag = "2026-12-21" }
 
-# Copies corrigées, voir vendor/README.md.
+# Patched copies, see vendor/README.md.
 [patch."https://github.com/rust-lang/rust-analyzer"]
 hir-def = { path = "vendor/hir-def" }
 hir-expand = { path = "vendor/hir-expand" }

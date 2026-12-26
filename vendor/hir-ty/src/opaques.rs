@@ -40,7 +40,7 @@ pub(crate) fn opaque_types_defined_by<'db>(
         );
     }
 
-    // kaochbuan : `#[define_opaque]`.
+    // kaochbuan: `#[define_opaque]`.
     if let Some(func) = def_id.as_function() {
         for &alias in defined_opaques(db, func) {
             extend_with_opaques(
@@ -228,7 +228,7 @@ fn tait_defining_bodies(
     general_tait_definers(db, loc)
 }
 
-/// kaochbuan : alias nommés par le `#[define_opaque(…)]` de cette fonction.
+/// kaochbuan: aliases named by the `#[define_opaque(…)]` of this function.
 #[salsa::tracked(returns(ref))]
 fn defined_opaques(db: &dyn HirDatabase, func: FunctionId) -> Box<[TypeAliasId]> {
     let loc = func.loc(db);
@@ -239,7 +239,7 @@ fn defined_opaques(db: &dyn HirDatabase, func: FunctionId) -> Box<[TypeAliasId]>
     }
     let resolver = func.resolver(db);
     let mut result = Vec::new();
-    // `define_opaque` est une macro d'attribut : la fonction est dans ce qu'elle produit, l'attribut dans son appel.
+    // `define_opaque` is an attribute macro: the function is in what it produces, the attribute in its call.
     let mut attrs: Vec<ast::Attr> = loc.source(db).value.attrs().collect();
     let mut file = loc.id.file_id;
     while let Some(call) = file.macro_file()
@@ -279,12 +279,12 @@ fn defined_opaques(db: &dyn HirDatabase, func: FunctionId) -> Box<[TypeAliasId]>
     result.into_boxed_slice()
 }
 
-/// Évite de lire les attributs de toutes les fonctions.
+/// Avoids reading the attributes of all functions.
 fn mentions_define_opaque(db: &dyn HirDatabase, file: HirFileId) -> bool {
     db.file_text(file.original_file(db).file_id(db)).text(db).contains("define_opaque")
 }
 
-/// Fonctions du même fichier, ou définies dans leurs corps, qui donnent son type à cet alias.
+/// Functions of the same file, or defined in their bodies, that give this alias its type.
 fn general_tait_definers(db: &dyn HirDatabase, loc: &AssocItemLoc<ast::TypeAlias>) -> Vec<DefWithBodyId> {
     let alias = loc.id;
     let file = alias.file_id.original_file(db);

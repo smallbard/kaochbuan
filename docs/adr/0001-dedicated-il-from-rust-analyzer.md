@@ -121,11 +121,11 @@ the same versions, options and `cfg` as the project, but optimized. Each functio
 `extern "C" fn(args: *const *mut u8, ret: *mut u8, …) -> u8`. On loading, the VM compares the size and
 alignment of each type with its own and refuses the functions that differ.
 
-- **Choice:** only the dependencies named by `--natif` are concerned, and only their hot functions.
+- **Choice:** only the dependencies named by `--native` are concerned, and only their hot functions.
 - **On demand:** a missing bridge is compiled in the background, then reused in later runs. In the
   meantime, the function is interpreted.
 - **Statics:** a function that touches a mutable `static` or a `thread_local` remains interpreted, because there
-  would be two copies of it. `--natif name!` lifts this rule for a dependency.
+  would be two copies of it. `--native name!` lifts this rule for a dependency.
 - **`dyn Trait`:** an object of the program is presented to native code by a proxy, which calls back the VM for
   each method. Accepted only as an argument, for a trait without parameters or associated types.
 - **Panics:** the wrapper stops them and returns a code. The VM raises them again on its side, with their payload if it
@@ -142,7 +142,7 @@ pays nothing; the others, about 65 ms per launch.
 
 - **Hidden symbols:** many archives hide their symbols from other objects. The VM reads them from the full
   table of the gathered object, without confusing them with C `static` functions.
-- **`--natif`:** a function that calls this C code directly remains interpreted, because the bridge would link a second copy of it.
+- **`--native`:** a function that calls this C code directly remains interpreted, because the bridge would link a second copy of it.
 - **Modification:** a modified C file or `build.rs` restarts the program.
 
 Tried with SQLite (`rusqlite`), zlib, `pcre2` and its JIT, `libgit2`, `stacker`, `ring` (AES-GCM,

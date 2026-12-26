@@ -22,7 +22,7 @@ C code compiled by the dependencies' `build.rs` is loaded on demand (this needs 
 | Option | Effect |
 |---|---|
 | `--no-check` | Does not run `cargo check` in the background: code that rustc would reject is no longer reported |
-| `--natif a,b` | Runs the hot functions of these dependencies as optimized code; `a!` also accepts those that have global state |
+| `--native a,b` | Runs the hot functions of these dependencies as optimized code; `a!` also accepts those that have global state |
 | `--eco` | Limits memory use during launch, which then takes longer |
 | `--quiet` | Hides loading messages |
 

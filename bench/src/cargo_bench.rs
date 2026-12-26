@@ -16,13 +16,13 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     println!("== cargo {}", cargo_args.join(" "));
     let t = Instant::now();
     cargo()?;
-    println!("  préparation (à froid si target vide) : {:.1?}", t.elapsed());
+    println!("  preparation (cold if target is empty) : {:.1?}", t.elapsed());
     let t = Instant::now();
     cargo()?;
-    println!("  sans changement                      : {:.1?}", t.elapsed());
+    println!("  no change                             : {:.1?}", t.elapsed());
     for s in scenarios {
         let file = Restore::new(project.join(&s.file))?;
-        // Le premier tour, non compté, amène le cache incrémental dans l'état « en cours d'édition ».
+        // The first round, not counted, brings the incremental cache to the "being edited" state.
         let mut times = vec![];
         for i in 0..=iterations {
             file.write(&s.edited(&file.original, i)?)?;

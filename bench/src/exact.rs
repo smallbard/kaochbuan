@@ -1,5 +1,5 @@
-//! Exécute chaque cas du corpus en natif et par la VM (ou par le MIR de rust-analyzer, `--ra`),
-//! puis compare les traces.
+//! Runs each case of the corpus natively and through the VM (or through rust-analyzer's MIR, `--ra`),
+//! then compares the traces.
 use std::{collections::HashMap, panic::{AssertUnwindSafe, catch_unwind}, path::Path, process::Command, time::Instant};
 
 use anyhow::{Context, bail};
@@ -19,7 +19,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
     let out = Command::new("cargo").args(["run", "-q"]).current_dir(project).output()?;
     if !out.status.success() { bail!("{}", String::from_utf8_lossy(&out.stderr)); }
     let native = String::from_utf8(out.stdout)?;
-    let native: Vec<(&str, &str)> = native.lines().map(|l| l.split_once(' ').context("ligne")).collect::<Result<_, _>>()?;
+    let native: Vec<(&str, &str)> = native.lines().map(|l| l.split_once(' ').context("line")).collect::<Result<_, _>>()?;
 
     let Front { db, .. } = load(project)?;
     let mut verdicts: HashMap<&str, usize> = HashMap::new();
@@ -34,16 +34,16 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                 }
             }
         }
-        let krate = fns.values().next().context("aucune fonction")?.module(&db).krate(&db);
+        let krate = fns.values().next().context("no function")?.module(&db).krate(&db);
         let vm = Machine::new(&db, krate.into());
-        // Chaque cas passe aussi, plusieurs fois, par une machine qui optimise tout de suite.
+        // Each case also goes, several times, through a machine that optimizes right away.
         let eager = Machine::new(&db, krate.into()).eager();
         for (name, expected) in native.iter().filter(|(n, _)| n.contains(filter)) {
-            let f = *fns.get(*name).with_context(|| format!("{name} introuvable"))?;
-            let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("pas de corps")?;
-            let DefWithBodyId::FunctionId(fid) = id else { bail!("fonction attendue") };
+            let f = *fns.get(*name).with_context(|| format!("{name} not found"))?;
+            let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("no body")?;
+            let DefWithBodyId::FunctionId(fid) = id else { bail!("function expected") };
             let t = Instant::now();
-            // Err = pas de résultat ; le texte garde la cause la plus profonde.
+            // Err = no result; the text keeps the deepest cause.
             let got = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
                 let words = |b: &[u8]| b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()).to_string()).collect::<Vec<_>>().join(" ");
                 if !use_ra {
@@ -51,28 +51,28 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                         Ok(b) => Ok(words(&b)),
                         Err(Fault::Panic(m)) => Err(format!("Panic({m})")),
                         Err(Fault::Error(m)) => Err(m),
-                        Err(Fault::Exit(c)) => Err(format!("sortie {c}")),
+                        Err(Fault::Exit(c)) => Err(format!("exit {c}")),
                     };
                     let first = run(&vm);
-                    // Une erreur de la VM est déjà un échec : inutile d'insister.
+                    // An error of the VM is already a failure: no need to insist.
                     if matches!(&first, Err(e) if !e.starts_with("Panic(")) { return first; }
                     for i in 0..6 {
                         let r = run(&eager);
-                        if r != first { return Ok(format!("{} (optimisé, passage {i})", r.unwrap_or_else(|e| e))); }
+                        if r != first { return Ok(format!("{} (optimized, round {i})", r.unwrap_or_else(|e| e))); }
                     }
                     return first;
                 }
-                let body = db.mir_body(InferBodyId::from(id)).map_err(|e| format!("MIR : {e:?}"))?;
+                let body = db.mir_body(InferBodyId::from(id)).map_err(|e| format!("MIR: {e:?}"))?;
                 let (r, _) = interpret_mir(&db, body, false, None).map_err(|e| describe(&db, e))?;
                 Ok(words(&r.map_err(|e| describe(&db, e))?.memory))
-            })).unwrap_or_else(|_| Err("panique interne".into()));
+            })).unwrap_or_else(|_| Err("internal panic".into()));
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let trim = |s: &str| s.trim_end_matches(" 0").to_owned();
             let (verdict, detail) = match &got {
-                Ok(v) if v == expected => ("identique", String::new()),
-                Ok(v) => ("DIVERGENT", format!("\n      natif : {}\n      obtenu : {}", trim(expected), trim(v))),
-                Err(e) if *expected == "panic" && if use_ra { e.contains("Panic") } else { e.starts_with("Panic(") } => ("identique", " (panic)".into()),
-                Err(e) => ("échec", format!("\n      {}", e.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(420).collect::<String>())),
+                Ok(v) if v == expected => ("identical", String::new()),
+                Ok(v) => ("DIVERGENT", format!("\n      native: {}\n      got:    {}", trim(expected), trim(v))),
+                Err(e) if *expected == "panic" && if use_ra { e.contains("Panic") } else { e.starts_with("Panic(") } => ("identical", " (panic)".into()),
+                Err(e) => ("failure", format!("\n      {}", e.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(420).collect::<String>())),
             };
             *verdicts.entry(verdict).or_default() += 1;
             println!("  {verdict:<10} {name:<34} {ms:>8.1} ms{detail}");
@@ -82,18 +82,18 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
         }
         Ok(())
     })?;
-    println!("bilan : {verdicts:?}, {compiled} fonctions compilées");
+    println!("summary: {verdicts:?}, {compiled} compiled functions");
     Ok(())
 }
 
-/// Cause la plus profonde, avec la fonction où elle s'est produite.
+/// Deepest cause, with the function where it happened.
 fn describe(db: &ide_db::RootDatabase, mut e: MirEvalError<'_>) -> String {
     let mut at = String::new();
     while let MirEvalError::InFunction(inner, stack) = e {
         if let Some(f) = stack.iter().find_map(|(f, ..)| f.as_ref().left()) {
             let f = hir::Function::from(*f);
             let krate = f.module(db).krate(db).display_name(db).map_or("?".into(), |n| n.to_string());
-            at = format!(" dans {krate}::{}", f.name(db).as_str());
+            at = format!(" in {krate}::{}", f.name(db).as_str());
         }
         e = *inner;
     }

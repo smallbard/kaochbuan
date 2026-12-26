@@ -31,7 +31,7 @@ The programs are in `conformance/src/speed.rs`. "jit" = functions compiled to ma
 
 `conformance/` contains cases that return a trace (values, drop order). Each case is run
 natively, then by the VM. "DIVERGENT" = wrong result without an error;
-"échec" (failure) = no result. A divergence can come from the translation **or** from the interpreter: read the IL to decide.
+"failure" = no result. A divergence can come from the translation **or** from the interpreter: read the IL to decide.
 
 Each case also goes through a machine that optimizes and compiles everything from the second call on.
 
@@ -43,10 +43,10 @@ Useful variables, also for `kaochbuan`:
 | Variable | Effect |
 |---|---|
 | `KAO_NO_OPT=1`, `KAO_NO_JIT=1` | Without the optimizer (hence without the JIT), or without the JIT |
-| `KAO_TRACE=fin` | Keeps the last 40 calls and each thread's stack, printed on a memory fault (5 to 30 times slower) |
-| `KAO_PILE=n` | Prints `n` functions of the stack with each error, and the stack of each panic |
+| `KAO_TRACE=last` | Keeps the last 40 calls and each thread's stack, printed on a memory fault (5 to 30 times slower) |
+| `KAO_STACK=n` | Prints `n` functions of the stack with each error, and the stack of each panic |
 | `KAO_THREADS=n` | Number of threads used to resolve names (at most 8 by default); 1: everything in sequence |
 | `KAO_OPT_MAX=n` | Optimizes only n functions, to isolate a defect |
 | `KAO_CODE=name` | Prints the code of a function, before and after optimization |
-| `KAO_JIT_LOG=1`, `KAO_PONT_LOG=1` | JIT failures; functions accepted or refused by the bridge |
+| `KAO_JIT_LOG=1`, `KAO_BRIDGE_LOG=1` | JIT failures; functions accepted or refused by the bridge |
 | `MALLOC_PERTURB_=170` | (glibc) Scribbles over freed memory: reveals reads after free |

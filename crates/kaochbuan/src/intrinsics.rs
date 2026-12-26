@@ -1,4 +1,4 @@
-//! Intrinsèques et fonctions de l'allocateur, réalisées par la machine.
+//! Intrinsics and functions of the allocator, implemented by the machine.
 use std::rc::Rc;
 
 use hir_ty::next_solver::{GenericArgs, Ty, TyKind};
@@ -6,24 +6,24 @@ use rustc_type_ir::inherent::IntoKind;
 
 use crate::{Res, code::{Kind, Lp, Op, Step, Val, discriminants, num, tag_of}, il::Bin, interp::{Machine, VTable, arith, get_variant, load, sext, wr}};
 
-/// Reçoit l'adresse de chaque argument et celle du résultat.
+/// Receives the address of each argument and that of the result.
 pub type NativeFn = std::rc::Rc<dyn Fn(&[*mut u8], *mut u8) -> Res<()>>;
 
-/// Ce que le code machine fait lui-même, sans passer par la closure. Rien de tout cela n'échoue.
+/// What the machine code does itself, without going through the closure. None of this fails.
 #[derive(Clone, Copy)]
-pub enum Direct { Nop, /// Adresse d'une fonction dont chaque argument tient dans un registre de 8 octets, et si elle rend une valeur.
-    Call(usize, bool), /// Copie d'éléments de cette taille, qui peuvent se recouvrir.
-    Copy(usize), /// Choix entre deux valeurs de cette taille : 1, 2, 4, 8 ou 16.
+pub enum Direct { Nop, /// Address of a function whose arguments each fit in an 8-byte register, and whether it returns a value.
+    Call(usize, bool), /// Copy of elements of this size, which may overlap.
+    Copy(usize), /// Choice between two values of this size: 1, 2, 4, 8 or 16.
     Select(usize) }
 
-/// Pour l'allocateur, la taille et l'alignement sont valides : la bibliothèque standard s'en est assurée.
+/// For the allocator, the size and the alignment are valid: the standard library made sure of it.
 pub fn direct<'db>(cx: &crate::ty::Cx<'db>, name: &str, ga: GenericArgs<'db>) -> Res<Option<Direct>> {
     use std::alloc::Layout;
     unsafe extern "C" fn alloc(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn zeroed(n: usize, a: usize) -> *mut u8 { unsafe { std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn dealloc(p: *mut u8, n: usize, a: usize) { unsafe { std::alloc::dealloc(p, Layout::from_size_align_unchecked(n, a)) } }
     unsafe extern "C" fn realloc(p: *mut u8, n: usize, a: usize, new: usize) -> *mut u8 { unsafe { std::alloc::realloc(p, Layout::from_size_align_unchecked(n, a), new) } }
-    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type attendu")?);
+    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type expected")?);
     Ok(Some(match name {
         "copy" | "copy_nonoverlapping" => Direct::Copy(size()?),
         "select_unpredictable" => match size()? { 0 => Direct::Nop, n @ (1 | 2 | 4 | 8 | 16) => Direct::Select(n), _ => return Ok(None) },
@@ -36,14 +36,14 @@ pub fn direct<'db>(cx: &crate::ty::Cx<'db>, name: &str, ga: GenericArgs<'db>) ->
     }))
 }
 
-/// `None` : pas d'implémentation ici, le corps de secours de la bibliothèque sert.
-/// `syscall0` à `syscall6` de `rustix`, avec leurs variantes.
+/// `None`: no implementation here, the fallback body of the library is used.
+/// `syscall0` to `syscall6` of `rustix`, with their variants.
 pub fn raw_syscall(name: &str) -> bool { name.strip_prefix("syscall").is_some_and(|n| matches!(n.strip_suffix("_readonly").unwrap_or(n), "0" | "1" | "2" | "3" | "4" | "5" | "6")) }
 
 pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<NativeFn>> {
     let cx = &m.cx;
     let t0 = ga.as_slice().iter().find_map(|a| a.ty());
-    let ty = || t0.ok_or_else(|| format!("{name} : type attendu"));
+    let ty = || t0.ok_or_else(|| format!("{name}: type expected"));
     let size = || cx.size(ty()?);
     fn konst(v: u128, n: usize) -> NativeFn { Rc::new(move |_, d| { unsafe { wr(d, v, n as u8) }; Ok(()) }) }
     fn nop() -> NativeFn { Rc::new(|_, _| Ok(())) }
@@ -63,7 +63,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         Ok(if cx.size(tys[0])? == 4 { Rc::new(move |a, d| unsafe { *(d as *mut f32) = g(*(a[0] as *const f32), *(a[1] as *const f32)); Ok(()) }) }
         else { Rc::new(move |a, d| unsafe { *(d as *mut f64) = f(*(a[0] as *const f64), *(a[1] as *const f64)); Ok(()) }) })
     };
-    // Lecture, modification, écriture : atomique aussi pour le code natif qui partage la mémoire.
+    // Read, modify, write: atomic also for the native code that shares the memory.
     let rmw = |f: fn(u128, u128, u8) -> u128| -> Res<NativeFn> {
         let n = cx.size(tys[1])? as u8;
         Ok(Rc::new(move |a, d| unsafe {
@@ -103,17 +103,17 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         }
         "write_via_move" | "volatile_store" | "unaligned_volatile_store" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); Ok(()) }) }
         "write_box_via_move" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(a[1], ptr!(a[0]), n); us_w(d, us!(a[0])); Ok(()) }) }
-        // Rend la charge rangée dans une boîte par le déroulement.
+        // Returns the payload put in a box by the unwinding.
         "__rust_panic_cleanup" => Rc::new(|a, d| unsafe { *(d as *mut [usize; 2]) = *Box::from_raw(ptr!(a[0]) as *mut [usize; 2]); Ok(()) }),
         "forget" | "assume" | "miri_promise_symbolic_alignment" | "cold_path" | "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid"
         | "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
-        // Un appel natif arrête déjà le compilateur : seul le processeur reste à ordonner.
+        // A native call already stops the compiler: only the processor remains to be ordered.
         "atomic_singlethreadfence" => nop(),
         "atomic_fence" => Rc::new(|_, _| { std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst); Ok(()) }),
         "likely" | "unlikely" => Rc::new(|a, d| unsafe { *d = *a[0]; Ok(()) }),
         "ub_checks" | "contract_checks" | "is_val_statically_known" => konst(0, 1),
         "overflow_checks" => konst(1, 1),
-        "abort" | "unreachable" => { let n = name.to_owned(); Rc::new(move |_, _| Err(format!("{n}() exécuté"))) }
+        "abort" | "unreachable" => { let n = name.to_owned(); Rc::new(move |_, _| Err(format!("{n}() executed"))) }
         "select_unpredictable" => { let n = size()?; Rc::new(move |a, d| unsafe { std::ptr::copy(if *a[0] != 0 { a[1] } else { a[2] }, d, n); Ok(()) }) }
         "copy" | "copy_nonoverlapping" | "volatile_copy_memory" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::copy(ptr!(a[0]), ptr!(a[1]), us!(a[2]) * n); Ok(()) }) }
         "write_bytes" => { let n = size()?; Rc::new(move |a, _| unsafe { std::ptr::write_bytes(ptr!(a[0]), *a[1], us!(a[2]) * n); Ok(()) }) }
@@ -134,7 +134,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         "ptr_metadata" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { std::ptr::copy(a[0].add(8), d, n); Ok(()) }) }
         "aggregate_raw_ptr" => { let n = cx.size(ret)?; Rc::new(move |a, d| unsafe { us_w(d, us!(a[0])); if n == 16 { us_w(d.add(8), us!(a[1])); } Ok(()) }) }
         "slice_get_unchecked" => {
-            let e = match cx.deref_ty(ret)?.kind() { _ if cx.size(ret)? == 8 => cx.size(cx.deref_ty(ret)?)?, k => return Err(format!("slice_get_unchecked vers {k:?}")) };
+            let e = match cx.deref_ty(ret)?.kind() { _ if cx.size(ret)? == 8 => cx.size(cx.deref_ty(ret)?)?, k => return Err(format!("slice_get_unchecked to {k:?}")) };
             Rc::new(move |a, d| unsafe { us_w(d, us!(a[0]) + us!(a[1]) * e); Ok(()) })
         }
         "vtable_size" => Rc::new(|a, d| unsafe { us_w(d, (*(us!(a[0]) as *const VTable<'_>)).size); Ok(()) }),
@@ -146,7 +146,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         }
         "variant_count" => konst(discriminants(cx, ty()?)?.len() as u128, 8),
         "type_id" => {
-            // Identifiant propre à la machine : l'adresse du type internalisé suffit à le distinguer.
+            // Identifier specific to the machine: the address of the interned type is enough to distinguish it.
             let t = ty()?;
             let p = m.leak(format!("{t:?}").as_bytes()) as u128;
             let n = cx.size(ret)?;
@@ -244,9 +244,9 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
         }) }
         "__rust_dealloc" => Rc::new(|a, _| unsafe { std::alloc::dealloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?); Ok(()) }),
         "__rust_realloc" => Rc::new(|a, d| unsafe { us_w(d, std::alloc::realloc(ptr!(a[0]), std::alloc::Layout::from_size_align(us!(a[1]), us!(a[2])).map_err(|e| e.to_string())?, us!(a[3])) as usize); Ok(()) }),
-        // Aucune extension du processeur annoncée : les crates gardent leur version de base (SSE2).
+        // No processor extension announced: the crates keep their base version (SSE2).
         "__cpuid" | "__cpuid_count" | "_xgetbv" => { let n = cx.size(ret)?; Rc::new(move |_, d| unsafe { std::ptr::write_bytes(d, 0, n); Ok(()) }) }
-        // L'interpréteur a besoin de plus de pile que le programme n'en demande.
+        // The interpreter needs more stack than the program asks for.
         "pthread_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe { *(d as *mut i32) = crate::sync::create(h, a); Ok(()) }) }
         "pthread_key_create" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, d| unsafe {
             let r = libc::pthread_key_create(*(a[0] as *const _), None);
@@ -258,7 +258,7 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
             h.get().keys.lock().unwrap().retain(|x| x.0 != k);
             *(d as *mut i32) = libc::pthread_key_delete(k); Ok(())
         }) }
-        "exit" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, _| { let m = h.get(); if m.live && *m.main_thread.lock().unwrap() == Some(std::thread::current().id()) { m.thread().exiting.set(Some(unsafe { *(a[0] as *const i32) })); return Err("sortie".into()); } m.outside(|| { h.get().finish_thread(); unsafe { libc::exit(*(a[0] as *const i32)) } }); Ok(()) }) }
+        "exit" => { let h = crate::interp::Handle::new(m); Rc::new(move |a, _| { let m = h.get(); if m.live && *m.main_thread.lock().unwrap() == Some(std::thread::current().id()) { m.thread().exiting.set(Some(unsafe { *(a[0] as *const i32) })); return Err("exit".into()); } m.outside(|| { h.get().finish_thread(); unsafe { libc::exit(*(a[0] as *const i32)) } }); Ok(()) }) }
         "miri_spin_loop" => Rc::new(|_, _| { std::hint::spin_loop(); Ok(()) }),
         "min_stack_size" => konst(libc::PTHREAD_STACK_MIN as u128, 8),
         "pthread_attr_setstacksize" => Rc::new(|a, d| unsafe { *(d as *mut i32) = libc::pthread_attr_setstacksize(ptr!(a[0]) as *mut _, us!(a[1]).max(256 << 20)); Ok(()) }),
@@ -275,13 +275,13 @@ pub fn native<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, tys: &[Ty
     }))
 }
 
-/// Échange atomique si la valeur est encore `old`.
+/// Atomic exchange if the value is still `old`.
 unsafe fn swap(p: *mut u8, old: u128, new: u128, n: u8) -> Result<u128, u128> {
     use std::sync::atomic::{Ordering::SeqCst, *};
     macro_rules! go { ($a:ty, $t:ty) => { unsafe { (*(p as *const $a)).compare_exchange(old as $t, new as $t, SeqCst, SeqCst).map(|v| v as u128).map_err(|v| v as u128) } } }
     match n { 1 => go!(AtomicU8, u8), 2 => go!(AtomicU16, u16), 4 => go!(AtomicU32, u32), 8 => go!(AtomicU64, u64), _ => unsafe { let v = load(p, n); if v == old { wr(p, new, n); Ok(v) } else { Err(v) } } }
 }
-/// Adresses alignées, tailles 1, 2, 4 ou 8 : les seules que `core` propose sur ce processeur.
+/// Aligned addresses, sizes 1, 2, 4 or 8: the only ones `core` offers on this processor.
 pub unsafe fn atomic_load(p: *const u8, d: *mut u8, n: u8) {
     use std::sync::atomic::{Ordering::SeqCst, *};
     macro_rules! go { ($a:ty, $t:ty) => { unsafe { (d as *mut $t).write_unaligned((*(p as *const $a)).load(SeqCst)) } } }
@@ -294,7 +294,7 @@ pub unsafe fn atomic_store(p: *mut u8, s: *const u8, n: u8) {
 }
 unsafe fn us_w(d: *mut u8, v: usize) { unsafe { (d as *mut usize).write_unaligned(v) } }
 
-/// Intrinsèques qui sont de simples instructions : l'optimiseur peut alors les comprendre.
+/// Intrinsics that are simple instructions: the optimizer can then understand them.
 #[allow(clippy::too_many_arguments)]
 pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[Val], tys: &[Ty<'db>], d: &Lp, ret: Ty<'db>) -> Res<Option<Vec<Op<'db>>>> {
     let cx = &m.cx;
@@ -305,9 +305,9 @@ pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[V
     let slot = |v: &Val| match v { Val::P(p) if p.steps.is_empty() => Some(p.base), _ => None };
     let bin = |op: Bin| -> Res<Option<Vec<Op<'db>>>> { Ok(Some(vec![Op::Bin { op, t: num(cx, tys[0])?, u: num(cx, tys[1])?, d: d.clone(), a: args[0].clone(), b: args[1].clone() }])) };
     let konst = |c: u128, n: usize| Ok(Some(vec![Op::Copy { d: d.clone(), s: Val::C(c), n }]));
-    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type attendu")?);
+    let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type expected")?);
     match name {
-        // Les deux moitiés d'un pointeur large : `len`, `from_raw_parts`, découpage d'une slice.
+        // The two halves of a wide pointer: `len`, `from_raw_parts`, slicing.
         "ptr_metadata" => Ok(match cx.size(ret)? {
             0 => Some(vec![]),
             8 => Some(vec![Op::Copy { d: d.clone(), s: match &args[0] { Val::C(c) => Val::C(c >> 64), Val::M(p) => Val::M(p.wrapping_add(8)), Val::P(p) => Val::P(crate::opt::at(p, 8)) }, n: 8 }]),
@@ -316,7 +316,7 @@ pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[V
         "aggregate_raw_ptr" => {
             let first = Op::Copy { d: d.clone(), s: args[0].clone(), n: 8 };
             if cx.size(ret)? == 8 { return Ok(Some(vec![first])); }
-            // La première copie ne doit pas écraser la métadonnée.
+            // The first copy must not overwrite the metadata.
             let apart = match &args[1] { Val::P(p) => d.steps.is_empty() && p.steps.is_empty() && (p.base + 8 <= d.base || p.base >= d.base + 8), _ => true };
             Ok(apart.then(|| vec![first, Op::Copy { d: crate::opt::at(d, 8), s: args[1].clone(), n: 8 }]))
         }
@@ -342,7 +342,7 @@ pub fn simple<'db>(m: &Machine<'db>, name: &str, ga: GenericArgs<'db>, args: &[V
         "transmute" | "transmute_unchecked" | "black_box" => Ok(Some(vec![Op::Copy { d: d.clone(), s: args[0].clone(), n: cx.size(ret)? }])),
         "atomic_load" => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: cx.size(ret)? as u8 }])),
         "atomic_store" => Ok(Some(vec![Op::Store { p: args[0].clone(), s: args[1].clone(), n: cx.size(tys[1])? as u8 }])),
-        // Une lecture volatile de la taille d'un mot ne doit pas être coupée : un autre thread peut écrire.
+        // A volatile read of the size of a word must not be split: another thread may be writing.
         "volatile_load" if matches!(cx.size(ret)?, 1 | 2 | 4 | 8) => Ok(Some(vec![Op::Load { d: d.clone(), p: args[0].clone(), n: cx.size(ret)? as u8 }])),
         "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => { let n = cx.size(ret)?; Ok(deref(&args[0]).map(|p| vec![Op::Copy { d: d.clone(), s: Val::P(p), n }])) }
         "write_via_move" | "volatile_store" | "unaligned_volatile_store" => { let n = cx.size(tys[1])?; Ok(deref(&args[0]).map(|p| vec![Op::Copy { d: p, s: args[1].clone(), n }])) }

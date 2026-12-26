@@ -1372,8 +1372,8 @@ impl<'db, D: Delegate<'db>> ExprUseVisitor<'_, 'db, D> {
                     (Some(ValueNs::LocalBinding(var_id)), None) => {
                         self.cat_local(expr.into(), expr_ty, var_id)
                     }
-                    // kaochbuan : variante écrite par un alias de type (`type A = Cow<str>; A::Borrowed`). L'erreur
-                    // faisait perdre toutes les captures suivantes.
+                    // kaochbuan: variant written through a type alias (`type A = Cow<str>; A::Borrowed`). The error
+                    // lost all the following captures.
                     (None, None) if self.cx.result.variant_resolution_for_expr(expr).is_some() => {
                         Ok(self.cat_rvalue(expr.into(), expr_ty))
                     }

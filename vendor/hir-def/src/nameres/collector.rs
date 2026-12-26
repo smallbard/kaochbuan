@@ -2140,7 +2140,7 @@ impl ModCollector<'_, '_> {
                         StructValueNsCtor::ValueNsCtorWithMinVis(multiple) => multiple
                             .iter()
                             .map(|&vis| resolve_vis(def_map, local_def_map, &self.item_tree[vis]))
-                            // kaochbuan : `fold(None, …)` rendait toujours `None`, et le constructeur disparaissait.
+                            // kaochbuan: `fold(None, …)` always returned `None`, and the constructor disappeared.
                             .reduce(|a, b| a.min(db, b, def_map).unwrap_or(a)),
                     };
                     let interned = StructLoc {

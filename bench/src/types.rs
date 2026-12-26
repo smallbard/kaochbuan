@@ -1,4 +1,4 @@
-//! Expressions dont rust-analyzer ne trouve pas le type, dans le code local d'un projet : la VM ne peut pas les exécuter.
+//! Expressions whose type rust-analyzer does not find, in the local code of a project: the VM cannot run them.
 use std::{path::Path, sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 use hir::{Crate, DefWithBody, InFile};
@@ -8,7 +8,7 @@ use ide_db::{RootDatabase, base_db::SourceDatabase};
 
 use crate::ra_bench::{Front, functions, load};
 
-/// Seuls les threads de `run`, qui finissent avant la base, reçoivent ces valeurs.
+/// Only the threads of `run`, which finish before the database, receive these values.
 struct Share<T>(T);
 unsafe impl<T> Send for Share<T> {}
 unsafe impl<T> Sync for Share<T> {}
@@ -29,16 +29,16 @@ pub fn run(project: &Path, filter: &str) -> anyhow::Result<()> {
             hir::attach_db(db, || while let Some((f, id)) = bodies.0.get(next.fetch_add(1, Relaxed)) {
                 if let Some(x) = unknown(db, &vfs.0, *id) { found.lock().unwrap().push(format!("{x}  [{}]", f.name(db).as_str())); }
             });
-        }).expect("thread d'analyse");
+        }).expect("analysis thread");
     });
     let mut found = found.into_inner().unwrap();
     found.sort();
     for f in &found { println!("{f}"); }
-    println!("bilan : {} fonctions, {} avec un type inconnu", bodies.0.len(), found.len());
+    println!("summary: {} functions, {} with an unknown type", bodies.0.len(), found.len());
     Ok(())
 }
 
-/// La première expression de type inconnu, avec sa place et son texte.
+/// The first expression of unknown type, with its place and its text.
 fn unknown(db: &RootDatabase, vfs: &vfs::Vfs, id: DefWithBodyId) -> Option<String> {
     let infer = InferenceResult::of(db, InferBodyId::from(id));
     let bad: Vec<_> = infer.expression_types().filter(|(_, t)| t.references_non_lt_error()).map(|x| x.0).collect();
@@ -51,8 +51,8 @@ fn unknown(db: &RootDatabase, vfs: &vfs::Vfs, id: DefWithBodyId) -> Option<Strin
         let file = real.file_id.file_id(db);
         let line = db.file_text(file).text(db)[..real.range.start().into()].lines().count().max(1);
         let text: String = node.text().to_string().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect();
-        Some((node.text().len(), format!("{}:{line} : {text}", vfs.file_path(file))))
+        Some((node.text().len(), format!("{}:{line}: {text}", vfs.file_path(file))))
     };
-    // La plus courte est en général la cause des autres.
-    Some(bad.into_iter().filter_map(place).min().map_or("(sans texte)".into(), |x| x.1))
+    // The shortest one is usually the cause of the others.
+    Some(bad.into_iter().filter_map(place).min().map_or("(no text)".into(), |x| x.1))
 }

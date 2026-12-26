@@ -398,7 +398,7 @@ impl<'db> InferenceContext<'db> {
                 continue;
             }
 
-            // kaochbuan : la valeur était remplacée par une erreur (`_mm_slli_si128(a, 2)`).
+            // kaochbuan: the value was replaced by an error (`_mm_slli_si128(a, 2)`).
             let arg = args[arg_idx as usize];
             let Some(&const_param) = const_params.get(const_idx) else {
                 self.infer_expr(arg, &Expectation::None, ExprIsRead::Yes);

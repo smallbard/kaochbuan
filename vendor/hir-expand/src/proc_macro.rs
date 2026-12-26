@@ -92,7 +92,7 @@ impl ProcMacrosBuilder {
             .map(|(krate, proc_macro)| (crates_id_map[&krate], proc_macro))
             .collect::<FxHashMap<_, _>>();
         map.shrink_to_fit();
-        // kaochbuan : réécrire la même table ferait revérifier toutes les dépendances.
+        // kaochbuan: writing the same table again would have all the dependencies verified again.
         if ProcMacros::try_get(db).is_some_and(|m| *m.by_crate(db) == map) {
             return;
         }

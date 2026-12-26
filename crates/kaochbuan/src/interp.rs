@@ -1,4 +1,4 @@
-//! La machine : table des fonctions, constantes, et boucle d'exécution sur mémoire native.
+//! The machine: function table, constants, and execution loop on native memory.
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
 use base_db::Crate;
@@ -8,22 +8,22 @@ use hir_ty::{InferBodyId, db::HirDatabase, next_solver::{GenericArgs, Ty}};
 
 use crate::{Res, sync::Thread, code::*, il::*, lower::{self, Root}, opt, shims, ty::Cx};
 
-/// Pourquoi l'exécution s'est arrêtée.
+/// Why the execution stopped.
 #[derive(Debug, Clone)]
-pub enum Fault { Panic(String), Error(String), /// Le programme a appelé `exit`.
+pub enum Fault { Panic(String), Error(String), /// The program called `exit`.
     Exit(i32) }
 impl From<String> for Fault { fn from(s: String) -> Fault { Fault::Error(s) } }
 
-/// Même début que `core::panic::Location` : le nom du fichier, la ligne et la colonne.
+/// Same beginning as `core::panic::Location`: the file name, the line and the column.
 #[repr(C)]
 struct Location<'db> { file: *const u8, len: usize, line: u32, col: u32, owner: InferBodyId<'db>, expr: ExprId }
 #[repr(C)]
 struct Unknown { file: &'static str, line: u32, col: u32 }
 
-/// Table virtuelle. Les méthodes sont cherchées par type concret au premier appel.
+/// Virtual table. The methods are looked up by concrete type at the first call.
 #[repr(C)]
 pub struct VTable<'db> { pub drop: usize, pub size: usize, pub align: usize, pub ty: Ty<'db>,
-    /// Après un rechargement qui a changé ce type : les méthodes d'avant.
+    /// After a reload that changed this type: the methods from before.
     pub old: Cell<Option<&'db Old<'db>>> }
 type Old<'db> = Rc<HashMap<Inst<'db>, &'db Entry<'db>>>;
 
@@ -39,59 +39,59 @@ pub struct Machine<'db> {
     pub constants: RefCell<HashMap<Inst<'db>, *mut u8>>,
     pub vtables: RefCell<HashMap<Ty<'db>, *const VTable<'db>>>,
     bytes: RefCell<HashMap<Box<[u8]>, *const u8>>,
-    /// Threads, arrêt général et verrou de traduction (voir `sync`), qui protège les tables ci-dessus.
+    /// Threads, general stop and translation lock (see `sync`), which protects the tables above.
     pub world: std::sync::Arc<crate::sync::World>,
-    /// Un seul rechargement à la fois.
+    /// A single reload at a time.
     pub stopping: std::sync::Mutex<()>,
-    /// Clés `pthread` du programme et leur destructeur.
+    /// `pthread` keys of the program and their destructor.
     pub keys: std::sync::Mutex<Vec<(libc::pthread_key_t, usize)>>,
     pointers: RefCell<crate::ffi::Pointers>,
-    /// Faux avec `KAO_NO_OPT=1`, ou pour une trace complète.
+    /// False with `KAO_NO_OPT=1`, or for a complete trace.
     optimize: bool,
-    /// Appels et tours de boucle avant d'optimiser.
+    /// Calls and loop turns before optimizing.
     hot: (u32, u32),
-    /// Le programme peut être rechargé : son code n'est pas intégré chez les appelants, et une erreur de
-    /// traduction devient une panique au lieu d'arrêter la machine.
+    /// The program can be reloaded: its code is not inlined in the callers, and a translation
+    /// error becomes a panic instead of stopping the machine.
     pub live: bool,
-    /// Traduit d'avance, sans les bibliothèques C : un échec ne doit pas être retenu.
+    /// Translated ahead of time, without the C libraries: a failure must not be recorded.
     pub(crate) preparing: Cell<bool>,
-    /// Symboles C cherchés en vain pendant ce temps.
+    /// C symbols looked up in vain during that time.
     lacking: Cell<u32>,
-    /// Nombre de rechargements et de ménages : chaque thread vide alors son cache du solveur.
+    /// Number of reloads and cleanups: each thread then clears its solver cache.
     pub version: Cell<u32>,
-    /// État initial des statiques, pour relancer `main`.
+    /// Initial state of the statics, to run `main` again.
     initial: RefCell<Vec<(*mut u8, Box<[u8]>)>>,
-    /// Bibliothèques C du projet.
+    /// C libraries of the project.
     pub libs: crate::libs::Libs,
-    /// Dépendances exécutées en natif.
+    /// Dependencies run natively.
     pub bridge: Option<Box<crate::bridge::Bridge<'db>>>,
-    /// Thread qui exécute `main`, et nombre d'autres threads du programme.
+    /// Thread that runs `main`, and number of other threads of the program.
     pub main_thread: std::sync::Mutex<Option<std::thread::ThreadId>>,
     pub threads: std::sync::atomic::AtomicUsize,
-    /// Optimisations demandées, et leur durée totale.
+    /// Optimizations requested, and their total duration.
     pub optimized: Cell<(u32, std::time::Duration)>,
-    /// Appels et tours de boucle du code optimisé avant de compiler ; `KAO_NO_JIT=1` l'interdit.
+    /// Calls and loop turns of the optimized code before compiling; `KAO_NO_JIT=1` forbids it.
     jit_after: u32,
-    /// Attend chaque compilation : pour les tests.
+    /// Waits for each compilation: for the tests.
     jit_wait: bool,
     pub compiled: Cell<u32>,
     busy: RefCell<Vec<&'db Entry<'db>>>,
-    /// Constantes en cours d'évaluation.
+    /// Constants being evaluated.
     evaluating: RefCell<Vec<Inst<'db>>>,
-    /// `KAO_TRACE=1` : écrit chaque entrée de fonction sur la sortie d'erreur.
+    /// `KAO_TRACE=1`: writes each function entry to the standard error.
     trace: bool,
-    /// Instructions exécutées par `count`.
+    /// Instructions executed by `count`.
     ops: Cell<Option<u64>>,
-    /// Change quand une méthode virtuelle peut avoir une nouvelle cible.
+    /// Changes when a virtual method may have a new target.
     pub epoch: Cell<u64>,
-    /// Voir `reload`.
+    /// See `reload`.
     pub known: RefCell<crate::reload::Known<'db>>,
-    /// Positions données aux appels `#[track_caller]`, remplies à la première lecture.
+    /// Locations given to `#[track_caller]` calls, filled in at the first read.
     pub locations: RefCell<HashMap<(InferBodyId<'db>, ExprId), *mut u8>>,
     pub tracked: RefCell<HashMap<FunctionId, bool>>,
-    /// Fonctions traduites à leur premier appel.
+    /// Functions translated at their first call.
     pub translated: std::sync::atomic::AtomicUsize,
-    /// Voir `memory`.
+    /// See `memory`.
     pub economy: Option<crate::memory::Economy>,
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
@@ -105,19 +105,19 @@ impl<'db> Machine<'db> {
     pub fn new(db: &'db dyn HirDatabase, krate: Crate) -> Box<Self> {
         Box::new(Machine { cx: Cx::new(db, Cx::env_empty(krate), false), entries: Default::default(), bodies: Default::default(), libs: Default::default(), constants: Default::default(), vtables: Default::default(), bytes: Default::default(), world: Default::default(), stopping: Default::default(), keys: Default::default(), pointers: Default::default(), optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(), hot: (HOT_CALL, HOT_LOOP), live: false, preparing: Default::default(), lacking: Default::default(), version: Default::default(), initial: Default::default(), known: Default::default(), epoch: Default::default(), bridge: None, main_thread: Default::default(), threads: Default::default(), optimized: Default::default(), jit_after: if std::env::var_os("KAO_NO_JIT").is_some() { u32::MAX } else { HOT_JIT }, jit_wait: false, compiled: Default::default(), busy: Default::default(), evaluating: Default::default(), trace: std::env::var_os("KAO_TRACE").is_some(), ops: Cell::new(None), locations: Default::default(), tracked: Default::default(), translated: Default::default(), economy: None })
     }
-    /// Optimise dès le deuxième appel ou tour de boucle : sert à tester l'optimiseur.
+    /// Optimizes from the second call or loop turn on: used to test the optimizer.
     pub fn eager(mut self: Box<Self>) -> Box<Self> { self.hot = (1, 1); if self.jit_after != u32::MAX { self.jit_after = 1; self.jit_wait = true; } self }
-    /// Permet le rechargement et les exécutions successives.
+    /// Allows reloading and successive runs.
     pub fn live(mut self: Box<Self>) -> Box<Self> { self.live = true; self }
-    /// Donne accès aux bibliothèques C que ce projet compile ou demande (voir `libs`).
+    /// Gives access to the C libraries that this project compiles or asks for (see `libs`).
     pub fn with_libs(mut self: Box<Self>, project: &std::path::Path) -> Box<Self> { self.libs = crate::libs::Libs::of(project); self }
-    /// Exécute en natif les dépendances nommées (voir `bridge`).
+    /// Runs the named dependencies natively (see `bridge`).
     pub fn with_natives(mut self: Box<Self>, project: &std::path::Path, bin: &str, natives: &[String]) -> Res<Box<Self>> {
         if !natives.is_empty() { self.bridge = Some(hir_ty::attach_db(self.cx.db, || crate::bridge::Bridge::open(&self, project, bin, natives))?); }
         Ok(self)
     }
-    /// Exécute une fonction sans paramètre et renvoie les octets de son résultat. Attend aussi les threads
-    /// détachés qu'elle laisse : l'appelant peut ensuite utiliser la base, qui n'est pas partageable.
+    /// Runs a function without parameters and returns the bytes of its result. Also waits for the detached
+    /// threads it leaves: the caller can then use the database, which cannot be shared.
     pub fn run(&self, f: FunctionId) -> Result<Vec<u8>, Fault> {
         let r = self.inside(|| self.run_alone(f));
         while self.threads.load(std::sync::atomic::Ordering::SeqCst) != 0 { std::thread::sleep(std::time::Duration::from_micros(50)); }
@@ -132,12 +132,12 @@ impl<'db> Machine<'db> {
         unsafe { std::alloc::dealloc(p, l) };
         r.map(|()| v)
     }
-    /// Exécute un `main` comme le ferait un binaire, par `std::rt::lang_start`. Renvoie le code de sortie.
+    /// Runs a `main` as a binary would, through `std::rt::lang_start`. Returns the exit code.
     pub fn main(&self, f: FunctionId, args: &[std::ffi::CString]) -> Result<i32, Fault> {
         crate::sync::guard_fork(&self.world);
         self.inside(|| {
             let (start, main) = self.locked(|| {
-                let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]).ok_or_else(|| "lang_start introuvable".to_owned())?;
+                let start = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Std, &["rt", "lang_start"]).ok_or_else(|| "lang_start not found".to_owned())?;
                 let ret = self.cx.norm(self.cx.open(self.cx.db.callable_item_signature(hir_def::CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip()).output());
                 let main = self.pointer(self.entry(Inst::Fn(f, GenericArgs::empty())), || crate::ffi::Sig::new(&self.cx, &[], ret, true));
                 Ok::<_, String>((self.entry(Inst::Fn(start, GenericArgs::new_from_slice(&[ret.into()]))), main))
@@ -151,22 +151,22 @@ impl<'db> Machine<'db> {
             Ok(code as i32)
         })
     }
-    /// Remet les statiques dans leur état initial, avant de relancer `main`. Faux si d'autres threads du
-    /// programme tournent encore : elles leur appartiennent.
+    /// Puts the statics back in their initial state, before running `main` again. False if other threads of the
+    /// program are still running: the statics belong to them.
     pub fn rewind(&self) -> bool {
         if self.threads.load(std::sync::atomic::Ordering::SeqCst) != 0 { return false; }
         self.inside(|| for (p, b) in self.initial.borrow().iter() { unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), *p, b.len()); } });
         for (k, _) in self.keys.lock().unwrap().drain(..) { unsafe { libc::pthread_key_delete(k); } }
         true
     }
-    /// Nombre d'instructions exécutées par `f`.
+    /// Number of instructions executed by `f`.
     pub fn count(&self, f: FunctionId) -> Result<u64, Fault> {
         self.ops.set(Some(0));
         let r = self.run(f);
         let n = self.ops.take().unwrap_or(0);
         r.map(|_| n)
     }
-    /// IL d'une fonction, pour l'inspection.
+    /// IL of a function, for inspection.
     pub fn dump(&self, f: FunctionId) -> String { match &*self.body(Key::Item(DefWithBodyId::FunctionId(f).into())) { Ok(b) => format!("{b:?}"), Err(e) => e.clone() } }
 
     pub fn entry(&self, i: Inst<'db>) -> &'db Entry<'db> {
@@ -181,12 +181,12 @@ impl<'db> Machine<'db> {
     }
     pub fn code(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         if let Some(c) = e.code.get() { return Ok(c); }
-        // Un autre thread a pu la traduire pendant l'attente du verrou.
+        // Another thread may have translated it while waiting for the lock.
         self.locked(|| e.code.get().map_or_else(|| self.translate(e), Ok))
     }
     fn translate(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let (name, lacking) = (self.name(&e.inst), self.lacking.get());
-        let ctx = |m: String| format!("{m} [dans {name}]");
+        let ctx = |m: String| format!("{m} [in {name}]");
         let c = match shims::body(&self.cx, &e.inst).map_err(ctx)? {
             Some(b) => generate(self, e.inst, &b, GenericArgs::empty(), name.clone()),
             None => if let Inst::Poll(c, m, a) = e.inst {
@@ -207,14 +207,14 @@ impl<'db> Machine<'db> {
                 match &*self.body(k) { Ok(b) => generate(self, e.inst, b, ga, name.clone()), Err(m) => Err(m.clone()) }
             }
         }.map_err(ctx)?;
-        // Ce code contient un échec que la session, qui a les bibliothèques, n'aura pas.
-        if self.lacking.get() != lacking { return Err(format!("{name} : bibliothèques C pas encore chargées")); }
+        // This code contains a failure that the session, which has the libraries, will not have.
+        if self.lacking.get() != lacking { return Err(format!("{name}: C libraries not loaded yet")); }
         let c: &'db Code<'db> = Box::leak(Box::new(c));
         c.entry.set(Some(e));
         e.code.set(Some(c));
         Ok(c)
     }
-    /// Comme `code`, en optimisant les fonctions souvent appelées.
+    /// Like `code`, optimizing the functions that are often called.
     #[inline(always)]
     fn warm(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let Some(c) = e.code.get() else { return self.first(e) };
@@ -224,7 +224,7 @@ impl<'db> Machine<'db> {
         }
         Ok(if c.hits.tick() > self.hot.0 { c.hits.set(0); self.speed_up(e, c) } else { c })
     }
-    /// Premier appel : dans un programme rechargeable, une fonction qui ne se traduit pas panique.
+    /// First call: in a reloadable program, a function that cannot be translated panics.
     #[cold]
     fn first(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> { self.relieve(self.thread()); self.locked(|| self.first_alone(e)) }
     fn first_alone(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
@@ -238,11 +238,11 @@ impl<'db> Machine<'db> {
             r => { if let Some(b) = &self.bridge && r.is_ok() { b.reuse(self, e); return Ok(e.code.get().unwrap()); } r }
         }
     }
-    /// Demande le code machine d'une fonction optimisée, ou le prend s'il est prêt.
+    /// Asks for the machine code of an optimized function, or takes it if it is ready.
     #[cold]
     fn compile(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> { self.locked(|| self.compile_alone(c)) }
     fn compile_alone(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> {
-        // Prochain regard bientôt, ou jamais.
+        // Next look soon, or never.
         c.hits.set(self.jit_after.saturating_sub(100));
         let mut j = c.jit.borrow_mut();
         if c.stale.get() { return None; }
@@ -251,20 +251,20 @@ impl<'db> Machine<'db> {
         *j = Jit::Done;
         let e = c.entry.get()?;
         n.entry.set(Some(e));
-        // Appelable directement, si les arguments sont là où ses appelants les ont toujours mis.
+        // Can be called directly, if the arguments are where its callers have always put them.
         if e.shape.get().is_none_or(|s| s == n.shape()) { e.fix(&n); if let Some(Op::Jit { f, .. }) = n.ops.first() { n.addr.set(*f); } }
         let n: &'db Code<'db> = Box::leak(Box::new(n));
         self.compiled.set(self.compiled.get() + 1);
         e.code.set(Some(n));
         Some(n)
     }
-    /// Optimise une fonction, après celles qu'elle appelle et qui ont déjà servi.
+    /// Optimizes a function, after those it calls and that have already been used.
     #[cold]
     fn speed_up(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> { if self.optimize && !c.stale.get() { self.locked(|| self.speed_up_alone(e, c)) } else { c } }
     fn speed_up_alone(&self, e: &'db Entry<'db>, c: &'db Code<'db>) -> &'db Code<'db> {
         if !self.optimize || c.stale.get() { return c; }
         if let Some(b) = &self.bridge { b.ask(self, e); }
-        // Déjà fait, par un appel ou depuis un autre cadre.
+        // Already done, by a call or from another frame.
         if let Some(n) = e.code.get() && n.opt.is_some() { return n; }
         let start = std::time::Instant::now();
         let nested = self.busy.borrow().len();
@@ -275,19 +275,19 @@ impl<'db> Machine<'db> {
             if k.opt.is_none() && k.ops.len() < 400 && !self.busy.borrow().iter().any(|b| std::ptr::eq(*b, f)) { self.speed_up(f, k); }
         }
         self.busy.borrow_mut().pop();
-        // `KAO_OPT_MAX=n` : s'arrête après n fonctions, pour isoler un défaut de l'optimiseur.
+        // `KAO_OPT_MAX=n`: stops after n functions, to isolate a defect of the optimizer.
         if let Some(max) = std::env::var("KAO_OPT_MAX").ok().and_then(|v| v.parse::<usize>().ok()) {
             static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n > max { return c; }
-            if n == max { eprintln!("dernière optimisée : {}", c.name); }
+            if n == max { eprintln!("last optimized: {}", c.name); }
         }
         ir.inline(&|e| self.editable(&e.inst));
         ir.optimize(c.ret);
         let n: &'db Code<'db> = Box::leak(Box::new(ir.emit(c)));
-        // `KAO_CODE=nom` : code avant et après optimisation.
+        // `KAO_CODE=name`: code before and after optimization.
         if std::env::var("KAO_CODE").is_ok_and(|v| v == c.name) {
-            for (title, c) in [("base", c), ("optimisé", n)] { eprintln!("== {} ({title}), cadre {}", c.name, c.frame); for (i, op) in c.ops.iter().enumerate() { eprintln!("{i:>4}  {op:?}"); } }
+            for (title, c) in [("base", c), ("optimized", n)] { eprintln!("== {} ({title}), frame {}", c.name, c.frame); for (i, op) in c.ops.iter().enumerate() { eprintln!("{i:>4}  {op:?}"); } }
         }
         if nested == 0 { let (n, t) = self.optimized.get(); self.optimized.set((n + 1, t + start.elapsed())); }
         n.entry.set(Some(e));
@@ -298,28 +298,28 @@ impl<'db> Machine<'db> {
     pub fn name(&self, i: &Inst<'db>) -> String {
         match i {
             Inst::Fn(f, _) => FunctionSignature::of(self.cx.db, *f).name.as_str().to_owned(),
-            Inst::Closure(..) => "{fermeture}".into(), Inst::Poll(c, ..) => format!("{}::{{async}}", self.owner_name(c.loc(self.cx.db).owner)), Inst::Const(..) | Inst::Inline(..) => "{constante}".into(), Inst::Static(_) => "{statique}".into(),
-            Inst::StartPanic => "__rust_start_panic".into(), Inst::Drop(t) => format!("drop<{t:?}>"), Inst::Ctor(..) => "{constructeur}".into(),
-            Inst::CallShim { .. } | Inst::ClosurePtr(_) => "{appel}".into(), Inst::Derive(k, _, t, _) => format!("{k:?}<{t:?}>"),
+            Inst::Closure(..) => "{closure}".into(), Inst::Poll(c, ..) => format!("{}::{{async}}", self.owner_name(c.loc(self.cx.db).owner)), Inst::Const(..) | Inst::Inline(..) => "{constant}".into(), Inst::Static(_) => "{static}".into(),
+            Inst::StartPanic => "__rust_start_panic".into(), Inst::Drop(t) => format!("drop<{t:?}>"), Inst::Ctor(..) => "{constructor}".into(),
+            Inst::CallShim { .. } | Inst::ClosurePtr(_) => "{call}".into(), Inst::Derive(k, _, t, _) => format!("{k:?}<{t:?}>"),
         }
     }
     pub fn tracked(&self, f: FunctionId) -> bool { *self.tracked.borrow_mut().entry(f).or_insert_with(|| crate::find::is_track_caller(self.cx.db, f)) }
-    /// Place réservée à la position d'une expression, après son origine : (propriétaire, expression).
+    /// Place reserved for the location of an expression, after its origin: (owner, expression).
     pub fn location(&self, owner: InferBodyId<'db>, e: ExprId) -> *const u8 {
         *self.locations.borrow_mut().entry((owner, e)).or_insert_with(|| Box::leak(Box::new(Location { file: 0 as *const u8, len: 0, line: 0, col: 0, owner, expr: e })) as *mut Location<'_> as *mut u8)
     }
-    /// Écrit `&'static Location` dans `d`.
+    /// Writes `&'static Location` in `d`.
     pub fn fill_location(&self, a: *const u8, d: *mut u8) -> Res<()> {
-        static NOWHERE: Unknown = Unknown { file: "<inconnu>", line: 0, col: 0 };
+        static NOWHERE: Unknown = Unknown { file: "<unknown>", line: 0, col: 0 };
         unsafe {
             let p = *(a as *const *mut Location<'db>);
             if p.is_null() { *(d as *mut *const Unknown) = &NOWHERE; return Ok(()); }
-            // Le nom est écrit en dernier : s'il est là, le reste l'est aussi.
+            // The name is written last: if it is there, so is the rest.
             let ready = &*((&raw const (*p).file) as *const crate::sync::Shared<usize>);
             if ready.get() == 0 {
                 self.locked(|| {
                     if ready.get() != 0 { return; }
-                    let (file, line, col) = self.position((*p).owner, (*p).expr).unwrap_or(("<inconnu>".into(), 0, 0));
+                    let (file, line, col) = self.position((*p).owner, (*p).expr).unwrap_or(("<unknown>".into(), 0, 0));
                     ((*p).len, (*p).line, (*p).col) = (file.len(), line, col);
                     ready.set(self.leak(file.as_bytes()) as usize);
                 });
@@ -328,7 +328,7 @@ impl<'db> Machine<'db> {
         }
         Ok(())
     }
-    /// Donne aux positions déjà lues le vrai nom de leur fichier. Aucun programme ne doit tourner.
+    /// Gives the locations already read the real name of their file. No program must be running.
     pub fn relocate(&self) {
         for p in self.locations.borrow().values() {
             let p = *p as *mut Location<'db>;
@@ -340,17 +340,17 @@ impl<'db> Machine<'db> {
             }
         }
     }
-    /// Recalcule en place les positions déjà lues des corps déplacés, et fige celles des corps remplacés.
+    /// Recomputes in place the locations already read of the moved bodies, and freezes those of the replaced bodies.
     pub fn move_locations(&self, moved: &std::collections::HashSet<InferBodyId<'db>>, changed: &std::collections::HashSet<InferBodyId<'db>>) {
         self.locations.borrow_mut().retain(|(o, _), p| unsafe {
             if !moved.contains(o) { return true; }
             let p = *p as *mut Location<'db>;
-            if changed.contains(o) { if (*p).file.is_null() { let f = "<ancienne version>"; ((*p).file, (*p).len) = (f.as_ptr(), f.len()); } return false; }
+            if changed.contains(o) { if (*p).file.is_null() { let f = "<old version>"; ((*p).file, (*p).len) = (f.as_ptr(), f.len()); } return false; }
             if !(*p).file.is_null() && let Some((_, line, col)) = self.position(*o, (*p).expr) { ((*p).line, (*p).col) = (line, col); }
             true
         });
     }
-    /// Fichier, ligne et colonne d'une expression ; pour une macro, ceux de son appel.
+    /// File, line and column of an expression; for a macro, those of its call.
     fn position(&self, owner: InferBodyId<'db>, e: ExprId) -> Option<(String, u32, u32)> {
         let db = self.cx.db;
         let InferBodyId::DefWithBodyId(id) = owner else { return None };
@@ -364,13 +364,13 @@ impl<'db> Machine<'db> {
         let line = before.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
         Some((hir_expand::real(path.as_ref()).to_string_lossy().into_owned(), line, before.rsplit('\n').next()?.chars().count() as u32 + 1))
     }
-    /// Évalue une constante une seule fois ; son adresse ne change plus.
+    /// Evaluates a constant only once; its address no longer changes.
     pub fn constant(&self, i: Inst<'db>) -> Res<*mut u8> {
         self.locked(|| { let known = self.constants.borrow().get(&i).copied(); known.map_or_else(|| self.evaluate(i), Ok) })
     }
     fn evaluate(&self, i: Inst<'db>) -> Res<*mut u8> {
-        // Une constante mal résolue se demanderait elle-même sans fin.
-        if self.evaluating.borrow().contains(&i) { return Err(format!("la constante {} dépend d'elle-même", self.constant_name(&i))); }
+        // A badly resolved constant would ask for itself endlessly.
+        if self.evaluating.borrow().contains(&i) { return Err(format!("constant {} depends on itself", self.constant_name(&i))); }
         self.evaluating.borrow_mut().push(i);
         let r = self.evaluate_alone(i);
         self.evaluating.borrow_mut().pop();
@@ -381,7 +381,7 @@ impl<'db> Machine<'db> {
     }
     fn evaluate_alone(&self, i: Inst<'db>) -> Res<*mut u8> {
         let e = self.entry(i);
-        // Une statique a son adresse avant d'être traduite : son corps peut la contenir, ou nommer une autre statique qui la contient.
+        // A static has its address before being translated: its body can contain it, or name another static that does.
         let early = if let Inst::Static(s) = i {
             let b = self.body(Key::Item(DefWithBodyId::StaticId(s).into()));
             let l = self.cx.layout(b.as_ref().as_ref().map_err(Clone::clone)?.locals[RET as usize])?;
@@ -397,7 +397,7 @@ impl<'db> Machine<'db> {
         let c = self.code(e)?;
         let p = early.unwrap_or_else(|| unsafe { std::alloc::alloc_zeroed(layout(c.ret, c.align)) });
         let frame = c.keep.then(|| unsafe { std::alloc::alloc_zeroed(layout(c.frame, c.align)) });
-        self.exec_in(e, &[], p, frame).map_err(|f| match f { Fault::Panic(m) => format!("panique dans une constante : {m}"), Fault::Error(m) => m, Fault::Exit(_) => "sortie pendant une constante".into() })?;
+        self.exec_in(e, &[], p, frame).map_err(|f| match f { Fault::Panic(m) => format!("panic in a constant: {m}"), Fault::Error(m) => m, Fault::Exit(_) => "exit during a constant".into() })?;
         if self.live && let Inst::Static(_) = i { self.initial.borrow_mut().push((p, unsafe { std::slice::from_raw_parts(p, c.ret) }.into())); }
         self.constants.borrow_mut().insert(i, p);
         Ok(p)
@@ -410,21 +410,21 @@ impl<'db> Machine<'db> {
         self.vtables.borrow_mut().insert(t, v);
         Ok(v)
     }
-    /// Adresse de code qui appelle `e`, utilisable par du code compilé.
+    /// Code address that calls `e`, usable by compiled code.
     pub fn pointer(&self, e: &'db Entry<'db>, sig: impl FnOnce() -> Res<crate::ffi::Sig>) -> usize { self.pointers.borrow_mut().get(Handle::new(self), e, sig) }
-    /// Garde la première erreur d'un rappel, rendue au retour du code natif.
+    /// Keeps the first error of a callback, returned when the native code returns.
     pub fn fail(&self, f: Fault) {
         let failed = &self.thread().failed;
         let old = failed.take();
         failed.set(Some(old.unwrap_or(f)));
     }
-    /// Le programme utilise du C compilé avec lui.
+    /// The program uses C compiled with it.
     pub fn uses_c(&self) -> bool { self.locked(|| self.libs.used()) }
-    /// Adresse d'une fonction d'un bloc `extern`.
+    /// Address of a function of an `extern` block.
     pub fn extern_fn(&self, f: FunctionId) -> Res<usize> {
         let db = self.cx.db;
         let name = crate::find::symbol(db, f, FunctionSignature::of(db, f).name.as_str());
-        // `std` est lue avec `cfg(miri)` et demande sa pile à Miri : sans trame, elle la dit « non prise en charge ».
+        // `std` is read with `cfg(miri)` and asks Miri for its stack: without frames, it calls it "unsupported".
         extern "C" fn no_frames(_: u64) -> usize { 0 }
         extern "C" fn no_frame(_: u64, _: *mut *mut ()) {}
         match name.as_str() {
@@ -432,37 +432,37 @@ impl<'db> Machine<'db> {
             "miri_get_backtrace" => return Ok(no_frame as *const () as usize),
             _ => {}
         }
-        self.c_symbol(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("fonction native {name} introuvable"))
+        self.c_symbol(&name, || crate::find::links(db, f.lookup(db).container, f.krate(db)))?.ok_or_else(|| format!("native function {name} not found"))
     }
     fn c_symbol(&self, name: &str, link: impl FnOnce() -> Vec<crate::libs::Lib>) -> Res<Option<usize>> {
         let r = self.libs.find(name, link);
         if self.preparing.get() && !matches!(r, Ok(Some(_))) { self.lacking.set(self.lacking.get() + 1); }
         r
     }
-    /// Statique d'un bloc `extern`.
+    /// Static of an `extern` block.
     pub fn extern_static(&self, s: hir_def::StaticId) -> Res<*mut u8> {
         let i = crate::find::static_info(self.cx.db, s);
-        // Liaison faible : la statique contient l'adresse du symbole, ou zéro.
+        // Weak linkage: the static contains the address of the symbol, or zero.
         let p = if i.symbol == "__cxa_thread_atexit_impl" { Some(crate::sync::at_thread_exit as *const () as usize) } else if i.weak { crate::ffi::symbol(&i.symbol) } else { self.c_symbol(&i.symbol, || crate::find::links(self.cx.db, s.lookup(self.cx.db).container, s.krate(self.cx.db)))? };
         if i.weak { return Ok(Box::leak(Box::new(p.unwrap_or(0))) as *mut usize as *mut u8); }
-        p.map(|p| p as *mut u8).ok_or_else(|| format!("symbole {} introuvable", i.symbol))
+        p.map(|p| p as *mut u8).ok_or_else(|| format!("symbol {} not found", i.symbol))
     }
     pub fn leak(&self, b: &[u8]) -> *const u8 { *self.bytes.borrow_mut().entry(b.into()).or_insert_with(|| Box::leak::<'static>(b.to_vec().into_boxed_slice()).as_ptr()) }
 
     fn push(&self, t: &Thread, code: &'db Code<'db>) -> Result<*mut u8, Fault> {
         let at = t.sp.get().next_multiple_of(code.align);
-        if at + code.frame > t.end { return Err(Fault::Error("pile épuisée".into())); }
+        if at + code.frame > t.end { return Err(Fault::Error("stack exhausted".into())); }
         t.sp.set(at + code.frame);
         Ok(at as *mut u8)
     }
 
-    /// Exécute `e` jusqu'à son retour, sans récursion de l'hôte pour les appels interprétés.
+    /// Runs `e` until it returns, without recursion of the host for interpreted calls.
     pub fn exec(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8) -> Result<(), Fault> { self.exec_in(e, args, ret, None) }
-    /// `frame` : cadre à utiliser à la place de la pile, pour des temporaires qui survivent à l'appel.
+    /// `frame`: frame to use instead of the stack, for temporaries that outlive the call.
     fn exec_in(&self, e: &'db Entry<'db>, args: &[*const u8], ret: *mut u8, frame: Option<*mut u8>) -> Result<(), Fault> {
         let t = self.thread();
         let sp0 = t.sp.get();
-        // Deux versions de la boucle : le comptage ne coûte rien quand il est absent.
+        // Two versions of the loop: counting costs nothing when it is absent.
         let r = if self.ops.get().is_some() { self.exec_inner::<true>(e, args, ret, frame) } else { self.exec_inner::<false>(e, args, ret, frame) };
         t.sp.set(sp0);
         r
@@ -479,7 +479,7 @@ impl<'db> Machine<'db> {
             for (o, _) in code.args.iter().skip(args.len()) { *(base.add(*o as usize) as *mut usize) = 0; }
             let mut pc = 0usize;
             let mut payload = [0usize; 2];
-            // Entre dans une fonction ; `$fill` écrit les arguments dans le nouveau cadre.
+            // Enters a function; `$fill` writes the arguments in the new frame.
             macro_rules! enter { ($e:expr, $d:expr, $next:expr, $unwind:expr, $catch:expr, |$nb:ident, $nc:ident| $fill:block) => {{
                 let $nc = self.warm($e).map_err(|m| self.trace(m, code, &frames))?;
                 if self.world.contended() { self.pause(); }
@@ -500,9 +500,9 @@ impl<'db> Machine<'db> {
                     code = f.code; base = f.base; sp = f.sp; out = f.ret;
                     u = f.unwind;
                     if let Some((data, catch)) = f.catch {
-                        // `catch_unwind` : on prévient l'appelant par sa fonction de récupération.
+                        // `catch_unwind`: the caller is notified through its catch function.
                         let payload = Box::into_raw(Box::new(payload)) as *mut u8;
-                        let Some(e) = crate::ffi::entry_of(catch) else { return Err(Fault::Error("récupération native".into())) };
+                        let Some(e) = crate::ffi::entry_of(catch) else { return Err(Fault::Error("native catch".into())) };
                         static mut VOID: [u8; 16] = [0; 16];
                         enter!(e, (&raw mut VOID) as *mut u8, f.next, NONE, None, |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut *const u8) = data;
@@ -521,7 +521,7 @@ impl<'db> Machine<'db> {
             }} }
             loop {
                 debug_assert!(pc < code.ops.len());
-                // Les sauts visent toujours le début d'un bloc, et chaque bloc finit par un saut.
+                // Jumps always target the start of a block, and each block ends with a jump.
                 let op = code.ops.get_unchecked(pc);
                 pc += 1;
                 if COUNT { self.ops.set(self.ops.get().map(|n| n + 1)); }
@@ -533,7 +533,7 @@ impl<'db> Machine<'db> {
                         if self.world.contended() { self.pause(); }
                         if code.hits.tick() > self.hot.1 {
                             code.hits.set(0);
-                            // Le nouveau cadre prolonge l'ancien : les registres restent en place.
+                            // The new frame extends the old one: the registers stay in place.
                             let new = self.speed_up(code.entry.get().unwrap(), code);
                             let start = base as usize;
                             if let Some((_, to)) = new.osr.iter().find(|r| r.0 == *to) && start >= t.stack as usize && start + new.frame <= t.end {
@@ -545,7 +545,7 @@ impl<'db> Machine<'db> {
                     }
                     Op::Fast { f, k } => {
                         f(base, k);
-                        // Les opérations rapides se suivent souvent : pas besoin de repasser par l'aiguillage.
+                        // Fast operations often follow each other: no need to go through the dispatch again.
                         while let Op::Fast { f, k } = code.ops.get_unchecked(pc) {
                             pc += 1;
                             if COUNT { self.ops.set(self.ops.get().map(|n| n + 1)); }
@@ -560,7 +560,7 @@ impl<'db> Machine<'db> {
                     Op::Call { e, args, d, next, unwind, .. } => enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
                         let args_len = args.len();
                         for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        // Location of the caller unknown through a pointer or a virtual table.
                         for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                     }),
                     Op::CallPtr { f, args, d, next, unwind, sig, seen, .. } => {
@@ -568,7 +568,7 @@ impl<'db> Machine<'db> {
                         let Some(e) = crate::ffi::entry_of(target) else {
                             let (mut c, mut p) = ([0u128; 16], [std::ptr::null_mut::<u8>(); 16]);
                             for (i, v) in args.iter().enumerate() { p[i] = src(v, base, &mut c[i]) as *mut u8; }
-                            let s = (**sig).as_ref().map_err(|m| self.trace(format!("pointeur natif : {m}"), code, &frames))?;
+                            let s = (**sig).as_ref().map_err(|m| self.trace(format!("native pointer: {m}"), code, &frames))?;
                             s.call(Handle::new(self), target, &p, lp(d, base).0).map_err(|m| self.trace(m, code, &frames))?;
                             pc = *next as usize;
                             continue;
@@ -577,7 +577,7 @@ impl<'db> Machine<'db> {
                         enter!(e, lp(d, base).0, *next, *unwind, None, |nb, nc| {
                             let args_len = args.len();
                             for (v, (o, n)) in args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        // Location of the caller unknown through a pointer or a virtual table.
                         for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                         })
                     }
@@ -590,7 +590,7 @@ impl<'db> Machine<'db> {
                             None => self.locked(|| {
                                 let ty = (*(vt as *const VTable<'db>)).ty;
                                 let ga = GenericArgs::new_from_iter(y.ga.iter().enumerate().map(|(i, a)| if i == 0 { ty.into() } else { a }));
-                                let e = match resolve(&self.cx, y.f, ga)? { To::Inst(i) => match (*(vt as *const VTable<'db>)).old.get() { Some(o) => self.old_method(o, i), None => self.entry(i) }, _ => return Err("cible virtuelle native".to_owned()) };
+                                let e = match resolve(&self.cx, y.f, ga)? { To::Inst(i) => match (*(vt as *const VTable<'db>)).old.get() { Some(o) => self.old_method(o, i), None => self.entry(i) }, _ => return Err("native virtual target".to_owned()) };
                                 y.seen.push(vt, e);
                                 Ok(e)
                             }).map_err(|m| self.trace(m, code, &frames))?,
@@ -598,15 +598,15 @@ impl<'db> Machine<'db> {
                         enter!(e, lp(&y.d, base).0, y.next, y.unwind, None, |nb, nc| {
                             let args_len = y.args.len();
                             for (v, (o, n)) in y.args.iter().zip(&nc.args) { let mut c = 0; std::ptr::copy(src(v, base, &mut c), nb.add(*o as usize), *n); }
-                        // Position de l'appelant inconnue à travers un pointeur ou une table virtuelle.
+                        // Location of the caller unknown through a pointer or a virtual table.
                         for (o, _) in nc.args.iter().skip(args_len) { *(nb.add(*o as usize) as *mut usize) = 0; }
                         })
                     }
                     Op::DropAt { e, p, next, unwind } => {
                         let (a, m) = lp(p, base);
-                        let e = match e { Some(e) => *e, None => { let d = (*(m as *const VTable<'db>)).drop; if d == 0 { pc = *next as usize; continue; } crate::ffi::entry_of(d).ok_or_else(|| Fault::Error("destructeur natif".into()))? } };
+                        let e = match e { Some(e) => *e, None => { let d = (*(m as *const VTable<'db>)).drop; if d == 0 { pc = *next as usize; continue; } crate::ffi::entry_of(d).ok_or_else(|| Fault::Error("native destructor".into()))? } };
                         enter!(e, base, *next, *unwind, None, |nb, nc| {
-                            // Un code remplacé par une erreur n'a pas de paramètre.
+                            // Code replaced by an error has no parameters.
                             if let Some(&(o, n)) = nc.args.first() {
                                 let s = nb.add(o as usize) as *mut usize;
                                 *s = a as usize;
@@ -619,30 +619,30 @@ impl<'db> Machine<'db> {
                     }
                     Op::Catch { args, d, next } => {
                         let (f, data, catch) = (rd(&args[0], base, 8), rd(&args[1], base, 8), rd(&args[2], base, 8));
-                        // 1 si l'appel panique : écrit d'avance, corrigé au retour normal par `Return`.
+                        // 1 if the call panics: written ahead of time, corrected on normal return by `Return`.
                         (lp(d, base).0 as *mut u32).write_unaligned(1);
-                        let Some(e) = crate::ffi::entry_of(f as usize) else { return Err(Fault::Error("catch_unwind sur une fonction native".into())) };
+                        let Some(e) = crate::ffi::entry_of(f as usize) else { return Err(Fault::Error("catch_unwind on a native function".into())) };
                         enter!(e, lp(d, base).0, *next, NONE, Some((data as usize as *const u8, catch as usize)), |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut u64) = data as u64;
                         })
                     }
-                    Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; if std::env::var_os("KAO_PILE").is_some() { eprintln!("panic : {:?}", self.trace(String::new(), code, &frames)); } raise!(*unwind) }
+                    Op::Raise { a, unwind } => { let p = rd(a, base, 16); payload = [p as usize, (p >> 64) as usize]; if std::env::var_os("KAO_STACK").is_some() { eprintln!("panic: {:?}", self.trace(String::new(), code, &frames)); } raise!(*unwind) }
                     Op::Return => leave!(),
                     Op::Resume => raise!(NONE),
-                    Op::Unreachable => return Err(self.trace("instruction inatteignable exécutée".into(), code, &frames)),
+                    Op::Unreachable => return Err(self.trace("unreachable instruction executed".into(), code, &frames)),
                     Op::Failed => { let m = crate::jit::error(); return Err(match t.exiting.take() { Some(c) => Fault::Exit(c), None => self.trace(m, code, &frames) }); }
                     Op::Jit { f, entry } => {
                         let f: extern "C" fn(*mut u8, u32, *const Thread) -> u32 = std::mem::transmute(*f);
                         let r = f(base, *entry, t);
                         if r == crate::jit::DONE { leave!(); continue; }
                         pc = r as usize;
-                        // Appels directs en suspens : leurs cadres deviennent ceux de l'interpréteur.
+                        // Pending direct calls: their frames become those of the interpreter.
                         let mut recs = t.recs.borrow_mut();
                         while let Some(r) = recs.pop() {
                             let (next, unwind) = match &code.ops[pc] {
                                 Op::Call { next, unwind, .. } | Op::CallPtr { next, unwind, .. } | Op::DropAt { next, unwind, .. } => (*next, *unwind),
                                 Op::CallDyn(y) => (y.next, y.unwind),
-                                _ => unreachable!("appel en suspens"),
+                                _ => unreachable!("pending call"),
                             };
                             frames.push(Frame { code, base, sp, ret: out, next, unwind, catch: None });
                             (code, base, sp, out, pc) = (&*(r.code as *const Code<'db>), r.base, r.sp, r.out, r.pc as usize);
@@ -655,7 +655,7 @@ impl<'db> Machine<'db> {
                     Op::Trap(m) => {
                         let panic = self.live.then(|| self.locked(|| crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"]).map(|f| self.entry(Inst::Fn(f, GenericArgs::empty()))))).flatten();
                         let Some(e) = panic else { return Err(self.trace(m.clone(), code, &frames)) };
-                        let text = format!("code non exécutable : {m}");
+                        let text = format!("code that cannot run: {m}");
                         let text = [self.locked(|| self.leak(text.as_bytes())) as usize, text.len()];
                         enter!(e, base, NONE, NONE, None, |nb, nc| {
                             *(nb.add(nc.args[0].0 as usize) as *mut [usize; 2]) = text;
@@ -668,12 +668,12 @@ impl<'db> Machine<'db> {
         }
     }
     fn trace(&self, m: String, code: &Code<'db>, frames: &[Frame<'db>]) -> Fault {
-        let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(std::env::var("KAO_PILE").ok().and_then(|n| n.parse().ok()).unwrap_or(6)).collect();
-        Fault::Error(format!("{m} [pile : {}]", at.join(" < ")))
+        let at: Vec<&str> = std::iter::once(code.name.as_str()).chain(frames.iter().rev().map(|f| f.code.name.as_str())).take(std::env::var("KAO_STACK").ok().and_then(|n| n.parse().ok()).unwrap_or(6)).collect();
+        Fault::Error(format!("{m} [stack: {}]", at.join(" < ")))
     }
 }
 
-/// Instruction sans saut ni appel.
+/// Instruction without jump or call.
 #[inline(always)]
 pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
     unsafe {
@@ -741,11 +741,11 @@ pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
             Op::Load { d, p, n } => crate::intrinsics::atomic_load(rd(p, base, 8) as usize as *const u8, lp(d, base).0, *n),
             Op::Store { p, s, n } => { let mut c = 0; crate::intrinsics::atomic_store(rd(p, base, 8) as usize as *mut u8, src(s, base, &mut c), *n) }
             Op::Len { d, p, fixed } => { let n = match fixed { Some(n) => *n, None => lp(p, base).1 }; (lp(d, base).0 as *mut usize).write_unaligned(n); }
-            _ => unreachable!("instruction de contrôle"),
+            _ => unreachable!("control instruction"),
         }
     }
 }
-/// Appelle une fonction native avec des arguments du cadre.
+/// Calls a native function with arguments of the frame.
 #[inline(always)]
 pub unsafe fn native(f: &crate::intrinsics::NativeFn, args: &[Val], d: &Lp, base: *mut u8) -> Res<()> {
     unsafe {
@@ -756,7 +756,7 @@ pub unsafe fn native(f: &crate::intrinsics::NativeFn, args: &[Val], d: &Lp, base
     }
 }
 
-/// Adresse et métadonnées d'une place.
+/// Address and metadata of a place.
 #[inline(always)]
 unsafe fn lp(p: &Lp, base: *mut u8) -> (*mut u8, usize) {
     unsafe {
@@ -791,7 +791,7 @@ pub unsafe fn wr(p: *mut u8, v: u128, n: u8) {
 }
 pub fn sext(v: u128, n: u8) -> i128 { if n == 0 || n >= 16 { v as i128 } else { let s = 128 - n as u32 * 8; ((v << s) as i128) >> s } }
 
-/// Résultat (non tronqué) et débordement.
+/// Result (not truncated) and overflow.
 pub fn arith(op: Bin, t: Num, a: u128, b: u128, u: Num) -> (u128, bool) {
     use Bin::*;
     macro_rules! float { ($f:ty, $b:ty) => {{
@@ -821,7 +821,7 @@ pub fn arith(op: Bin, t: Num, a: u128, b: u128, u: Num) -> (u128, bool) {
         (Kind::F, 4) => float!(f32, u32),
         (Kind::F, _) => float!(f64, u64),
         (Kind::I, n) => int!(sext(a, n), sext(b, if matches!(op, Shl | Shr) { u.size } else { n }), |r: i128| sext(r as u128, n) == r),
-        // L'adresse d'un pointeur large pèse plus que ses métadonnées.
+        // The address of a wide pointer weighs more than its metadata.
         (Kind::Fat, _) => int!(a.rotate_left(64), b.rotate_left(64), |_: u128| true),
         (Kind::U, n) => int!(a, b, |r: u128| trunc(r, n) == r),
     }
@@ -865,27 +865,27 @@ pub unsafe fn set_tag(p: *mut u8, t: &Tag, v: u32) {
         Enc::Niche { untagged, first, start, .. } => if v != *untagged { unsafe { wr(p.add(t.off), start.wrapping_add((v - first) as u128), t.size) } },
     }
 }
-/// Texte d'une panique non rattrapée, si sa charge est une chaîne.
+/// Text of an uncaught panic, if its payload is a string.
 fn payload_text(m: &Machine<'_>, p: [usize; 2]) -> String {
     let t = m.locked(|| format!("{:?}", unsafe { (*(p[1] as *const VTable<'_>)).ty }));
     unsafe {
         if t.starts_with('&') && t.ends_with("str") { return (*(p[0] as *const &str)).to_owned(); }
         if t.contains("String") { return (*(p[0] as *const String)).clone(); }
     }
-    format!("charge de type {t}")
+    format!("payload of type {t}")
 }
 
-/// Machine vue depuis les fonctions natives, qui ne peuvent pas porter sa durée de vie.
+/// Machine as seen from native functions, which cannot carry its lifetime.
 #[derive(Clone, Copy)]
 pub struct Handle(*const ());
-// Les accès sont protégés comme décrit dans `sync`.
+// The accesses are protected as described in `sync`.
 unsafe impl Send for Handle {}
 impl Handle {
     pub fn new(m: &Machine<'_>) -> Self { Handle(m as *const Machine<'_> as *const ()) }
-    /// La machine vit dans une boîte et n'est jamais détruite avant son code.
+    /// The machine lives in a box and is never dropped before its code.
     pub fn raw(&self) -> usize { self.0 as usize }
     /// # Safety
-    /// `p` doit venir de `raw`.
+    /// `p` must come from `raw`.
     pub unsafe fn from_raw(p: usize) -> Self { Handle(p as *const ()) }
     pub fn get(&self) -> &Machine<'static> { unsafe { &*(self.0 as *const Machine<'static>) } }
 }

@@ -1,17 +1,17 @@
-//! Opérations spécialisées par type et par forme d'opérande, sans décodage à l'exécution.
+//! Operations specialized by type and by operand shape, without decoding at run time.
 use crate::{code::*, il::{Bin, Un}};
 
-/// Opérandes : positions dans le cadre, décalage, pas d'indexation et constante.
+/// Operands: positions in the frame, offset, indexing step and constant.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct K { pub d: u32, pub a: u32, pub b: u32, pub o: u32, pub s: u32, pub x: u32, pub c: u64 }
 pub type F = unsafe fn(*mut u8, &K);
-/// Renvoie la condition, ou le débordement.
+/// Returns the condition, or the overflow.
 pub type C = unsafe fn(*mut u8, &K) -> bool;
 
 unsafe fn get<T: Copy>(b: *mut u8, o: u32) -> T { unsafe { (b.add(o as usize) as *const T).read_unaligned() } }
 unsafe fn put<T>(b: *mut u8, o: u32, v: T) { unsafe { (b.add(o as usize) as *mut T).write_unaligned(v) } }
 
-/// Adresse : `P & 1` suit un pointeur, `P & 2` ajoute un indice.
+/// Address: `P & 1` follows a pointer, `P & 2` adds an index.
 #[inline(always)]
 unsafe fn ea<const P: u8>(b: *mut u8, k: &K) -> *mut u8 {
     unsafe {
@@ -47,7 +47,7 @@ fn shape(p: &Lp) -> Option<(u8, K)> {
     })
 }
 
-/// Opérande droit : un registre ou une constante.
+/// Right operand: a register or a constant.
 macro_rules! rhs { ($t:ty, $b:expr, $k:expr, $r:expr) => { if $r { *(&$k.c as *const u64 as *const $t) } else { get::<$t>($b, $k.b) } }; }
 
 macro_rules! arith {
@@ -64,13 +64,13 @@ macro_rules! int_ops { ($op:expr, $f:ident) => { match $op {
 macro_rules! float_ops { ($op:expr, $f:ident) => { match $op {
     Bin::Add => $f!(|x, y| x + y), Bin::Sub => $f!(|x, y| x - y), Bin::Mul => $f!(|x, y| x * y), Bin::Div => $f!(|x, y| x / y), Bin::Rem => $f!(|x, y| x % y), _ => return None,
 } }; }
-/// Décalages : seul l'octet bas du nombre de bits compte.
+/// Shifts: only the low byte of the number of bits counts.
 macro_rules! shift_op { ($t:ty, $op:expr, $r:expr) => {{
     macro_rules! f { ($m:ident) => {{ unsafe fn g<const R: bool>(b: *mut u8, k: &K) { unsafe { let (x, y): ($t, u8) = (get(b, k.a), rhs!(u8, b, k, R)); put(b, k.d, x.$m(y as u32)) } } if $r { g::<true> as F } else { g::<false> } }}; }
     if $op == Bin::Shl { f!(wrapping_shl) } else { f!(wrapping_shr) }
 }}; }
 
-/// Comparaison : `W` écrit le booléen, sinon il est seulement renvoyé.
+/// Comparison: `W` writes the boolean, otherwise it is only returned.
 macro_rules! cmp { ($t:ty, $op:expr, $r:expr) => {{
     macro_rules! f { ($o:tt) => {{
         unsafe fn g<const R: bool>(b: *mut u8, k: &K) -> bool { unsafe { let (x, y): ($t, $t) = (get(b, k.a), rhs!($t, b, k, R)); x $o y } }
@@ -135,13 +135,13 @@ fn copy<'db>(d: Lp, s: Val, n: usize, scratch: u32, out: &mut Vec<Op<'db>>) {
     out.push(Op::Copy { d, s, n });
 }
 
-/// Met un opérande dans un registre, et renvoie sa place.
+/// Puts an operand in a register, and returns its place.
 fn slot<'db>(v: &Val, n: u8, scratch: u32, out: &mut Vec<Op<'db>>) -> u32 {
     if let Val::P(p) = v && p.steps.is_empty() { return p.base; }
     copy(lp(scratch), v.clone(), n as usize, scratch, out);
     scratch
 }
-/// Deux opérandes, une constante éventuelle à droite. Renvoie l'opération, inversée si besoin.
+/// Two operands, a constant if any on the right. Returns the operation, reversed if needed.
 fn operands<'db>(op: Bin, t: Num, u: Num, a: &Val, b: &Val, scratch: u32, out: &mut Vec<Op<'db>>) -> (Bin, bool, K) {
     let flip = match op { Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor | Bin::Eq | Bin::Ne => Some(op), Bin::Lt => Some(Bin::Gt), Bin::Gt => Some(Bin::Lt), Bin::Le => Some(Bin::Ge), Bin::Ge => Some(Bin::Le), _ => None };
     let (op, a, b) = match (a, b, flip) { (Val::C(_), Val::P(_), Some(f)) => (f, b, a), _ => (op, a, b) };
@@ -151,7 +151,7 @@ fn operands<'db>(op: Bin, t: Num, u: Num, a: &Val, b: &Val, scratch: u32, out: &
         _ => (op, false, K { a: ka, b: slot(b, u.size, scratch + 16, out), ..K::default() }),
     }
 }
-/// Destination directe, ou registre de passage suivi d'une écriture.
+/// Direct destination, or intermediate register followed by a write.
 fn dest(d: &Lp, scratch: u32) -> u32 { if d.steps.is_empty() { d.base } else { scratch + 32 } }
 fn store<'db>(d: Lp, n: usize, scratch: u32, out: &mut Vec<Op<'db>>) { if !d.steps.is_empty() { copy(d, Val::P(lp(scratch + 32)), n, scratch, out); } }
 
@@ -193,7 +193,7 @@ pub fn select<'db>(op: Op<'db>, scratch: u32, out: &mut Vec<Op<'db>>) {
     }
 }
 
-/// Réunit un calcul et le saut qui teste son résultat, quand rien d'autre ne le lit.
+/// Merges a computation and the jump that tests its result, when nothing else reads it.
 pub fn fuse<'db>(op: &Op<'db>, next: &Op<'db>, scratch: u32, out: &mut Vec<Op<'db>>) -> bool {
     let is = |d: &Lp, a: &Val| d.steps.is_empty() && matches!(a, Val::P(p) if p == d);
     match (op, next) {

@@ -1,11 +1,11 @@
-//! L'IL : registres typés, blocs de base, destructions et chemins de déroulement explicites.
+//! The IL: typed registers, basic blocks, explicit drops and unwind paths.
 use std::fmt;
 
 use hir_def::{ConstId, FunctionId, StaticId, VariantId};
 use hir_def::hir::ExprId;
 use hir_ty::{InferBodyId, db::{InternedClosureId, InternedCoroutineId}, next_solver::{self as ns, GenericArgs, Ty}};
 
-/// Registre. `0` est la valeur de retour, puis viennent les paramètres.
+/// Register. `0` is the return value, then come the parameters.
 pub type Local = u32;
 pub type Block = u32;
 pub const RET: Local = 0;
@@ -13,7 +13,7 @@ pub const RET: Local = 0;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Proj {
     Deref,
-    /// Variante (énumérations seulement) puis champ, en ordre de déclaration.
+    /// Variant (enums only) then field, in declaration order.
     Field(Option<u32>, u32),
     Index(Local),
     ConstIndex { offset: u64, from_end: bool },
@@ -30,21 +30,21 @@ impl From<Local> for Place { fn from(local: Local) -> Place { Place { local, pro
 
 #[derive(Clone, PartialEq)]
 pub enum Const<'db> {
-    /// Entier, booléen, caractère ou flottant, par ses bits.
+    /// Integer, boolean, character or float, by its bits.
     Bits(u128),
-    /// `&'static str` ou `&'static [u8]` / `&'static [u8; N]`, selon le type.
+    /// `&'static str` or `&'static [u8]` / `&'static [u8; N]`, depending on the type.
     Str(Box<[u8]>),
-    /// Valeur sans taille : fonction, constructeur, structure unité.
+    /// Value without size: function, constructor, unit struct.
     Zst,
     Item(ConstId, GenericArgs<'db>),
-    /// Adresse d'une statique.
+    /// Address of a static.
     Static(StaticId),
     Param(ns::Const<'db>),
-    /// `offset_of!(type, champs)`.
+    /// `offset_of!(type, fields)`.
     Offset(ns::Ty<'db>, Box<[String]>),
-    /// Expression évaluée une seule fois : `const { … }`.
+    /// Expression evaluated only once: `const { … }`.
     Inline(InferBodyId<'db>, ExprId),
-    /// Adresse d'une expression promue en statique : `&5`.
+    /// Address of an expression promoted to a static: `&5`.
     Promoted(InferBodyId<'db>, ExprId),
 }
 
@@ -60,35 +60,35 @@ pub enum Un { Not, Neg }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cast {
-    /// `as` entre scalaires et pointeurs.
+    /// `as` between scalars and pointers.
     As,
     Unsize,
-    /// Fonction ou fermeture vers pointeur de fonction.
+    /// Function or closure to function pointer.
     FnPtr,
-    /// Mêmes bits.
+    /// Same bits.
     Bits,
 }
 
 #[derive(Clone, PartialEq)]
 pub enum Rvalue<'db> {
     Use(Operand<'db>),
-    /// Adresse d'une place, avec ses métadonnées.
+    /// Address of a place, with its metadata.
     Addr(Place),
-    /// Arithmétique modulo, ou comparaison.
+    /// Modular arithmetic, or comparison.
     Bin(Bin, Operand<'db>, Operand<'db>),
-    /// `(résultat, débordement)`.
+    /// `(result, overflow)`.
     Checked(Bin, Operand<'db>, Operand<'db>),
-    /// Égalité du contenu de deux `&str` ou `&[u8]`.
+    /// Equality of the content of two `&str` or `&[u8]`.
     BytesEq(Operand<'db>, Operand<'db>),
     Un(Un, Operand<'db>),
     Cast(Cast, Operand<'db>),
-    /// Tuple, tableau, fermeture ou futur si la variante est absente.
+    /// Tuple, array, closure or future if the variant is absent.
     Aggregate(Option<VariantId>, Vec<Operand<'db>>),
     Union(u32, Operand<'db>),
     Repeat(Operand<'db>),
-    /// Numéro de variante, pour le filtrage.
+    /// Variant number, for matching.
     Variant(Place),
-    /// Discriminant, pour `as`.
+    /// Discriminant, for `as`.
     Discr(Place),
     Len(Place),
 }
@@ -104,12 +104,12 @@ pub enum Callee<'db> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Check { Overflow(Bin), NegOverflow, /// Indice et longueur.
+pub enum Check { Overflow(Bin), NegOverflow, /// Index and length.
     Bounds(Local, Local), DivZero, RemZero,
-    /// Futur déjà terminé, ou interrompu par un panic.
+    /// Future already finished, or interrupted by a panic.
     Resumed, ResumedPanic }
 
-/// Expression à l'origine d'un appel, pour en donner la position.
+/// Expression at the origin of a call, to give its location.
 pub type At = Option<ExprId>;
 
 #[derive(Clone, PartialEq)]
@@ -119,12 +119,12 @@ pub enum Term<'db> {
     Assert { cond: Operand<'db>, expected: bool, check: Check, target: Block, unwind: Option<Block>, at: At },
     Drop { place: Place, target: Block, unwind: Option<Block> },
     Call { func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>, at: At },
-    /// Lance le déroulement avec cette charge (`Box<dyn Any + Send>`).
+    /// Starts unwinding with this payload (`Box<dyn Any + Send>`).
     Raise(Operand<'db>),
-    /// Suspend un corps `async` : la suite est la reprise, ou l'abandon. Absent après `coroutine::split`.
+    /// Suspends an `async` body: what follows is the resumption, or the drop. Absent after `coroutine::split`.
     Yield { target: Block, drop: Block },
     Return,
-    /// Poursuit le déroulement chez l'appelant.
+    /// Continues unwinding in the caller.
     Resume,
     Unreachable,
 }
@@ -134,7 +134,7 @@ pub struct Bb<'db> { pub stmts: Vec<Stmt<'db>>, pub term: Term<'db> }
 
 impl<'db> Operand<'db> { fn constant(&self) -> Option<&Const<'db>> { match self { Operand::Const(c, _) => Some(c), _ => None } } }
 impl<'db> Bb<'db> {
-    /// Toutes les constantes du bloc.
+    /// All the constants of the block.
     pub fn constants(&self, f: &mut dyn FnMut(&Const<'db>)) {
         let mut op = |o: &Operand<'db>| if let Some(c) = o.constant() { f(c) };
         for s in &self.stmts {
@@ -156,38 +156,38 @@ impl<'db> Bb<'db> {
 #[derive(Clone, PartialEq)]
 pub struct Body<'db> {
     pub locals: Vec<Ty<'db>>,
-    /// Nombre de paramètres : registres `1..=args`.
+    /// Number of parameters: registers `1..=args`.
     pub args: usize,
     pub blocks: Vec<Bb<'db>>,
-    /// Types que rust-analyzer juge différents (attendu, trouvé) alors qu'ils peuvent être égaux une fois
-    /// concrets, par exemple avec des types associés spécialisés. Vérifiés à l'instanciation.
+    /// Types that rust-analyzer considers different (expected, found) while they can be equal once
+    /// concrete, for instance with specialized associated types. Checked at instantiation.
     pub same: Vec<(Ty<'db>, Ty<'db>)>,
-    /// Contient des temporaires qui vivent autant que le programme.
+    /// Contains temporaries that live as long as the program.
     pub keep: bool,
 }
 
-/// Ce que l'on peut appeler : une fonction instanciée, ou du code fabriqué par la VM.
+/// What can be called: an instantiated function, or code made by the VM.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Inst<'db> {
     Fn(FunctionId, GenericArgs<'db>),
     Closure(InternedClosureId<'db>, GenericArgs<'db>),
-    /// `Future::poll` d'un corps `async` ; `true` : voir `lower::Root::Coroutine`.
+    /// `Future::poll` of an `async` body; `true`: see `lower::Root::Coroutine`.
     Poll(InternedCoroutineId<'db>, bool, GenericArgs<'db>),
     Const(ConstId, GenericArgs<'db>),
     Static(StaticId),
-    /// Expression évaluée une fois ; `true` : sans ses ajustements (promotion).
+    /// Expression evaluated once; `true`: without its adjustments (promotion).
     Inline(InferBodyId<'db>, ExprId, bool, GenericArgs<'db>),
     /// `drop_in_place::<T>`.
     Drop(Ty<'db>),
-    /// Constructeur utilisé comme fonction.
+    /// Constructor used as a function.
     Ctor(VariantId, Ty<'db>),
-    /// `Fn*::call*` sur une fermeture, une fonction ou un pointeur ; `true` : `self` par valeur.
+    /// `Fn*::call*` on a closure, a function or a pointer; `true`: `self` by value.
     CallShim { self_ty: Ty<'db>, args: Ty<'db>, ret: Ty<'db>, by_value: bool },
-    /// Fermeture sans capture vue comme pointeur de fonction.
+    /// Closure without captures seen as a function pointer.
     ClosurePtr(Ty<'db>),
-    /// Corps d'une méthode dérivée (`derive`) ou fournie par le compilateur.
+    /// Body of a derived method (`derive`) or one provided by the compiler.
     Derive(Derived, FunctionId, Ty<'db>, GenericArgs<'db>),
-    /// `__rust_start_panic` : prend la charge et lance le déroulement.
+    /// `__rust_start_panic`: takes the payload and starts unwinding.
     StartPanic,
 }
 
@@ -224,7 +224,7 @@ impl fmt::Debug for Operand<'_> {
                 Const::Param(_) => write!(f, "param"),
                 Const::Offset(t, n) => write!(f, "offset_of({t:?}, {n:?})"),
                 Const::Inline(..) => write!(f, "const{{}}"),
-                Const::Promoted(..) => write!(f, "&promu"),
+                Const::Promoted(..) => write!(f, "&promoted"),
             },
         }
     }
@@ -252,15 +252,15 @@ impl fmt::Debug for Term<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Term::Goto(b) => write!(f, "goto b{b}"),
-            Term::Switch { op, cases, other } => write!(f, "switch {op:?} {cases:?} sinon b{other}"),
-            Term::Assert { cond, expected, check, target, unwind, .. } => write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, déroule {unwind:?}"),
-            Term::Drop { place, target, unwind } => write!(f, "drop {place:?} -> b{target}, déroule {unwind:?}"),
-            Term::Raise(o) => write!(f, "panique {o:?}"),
+            Term::Switch { op, cases, other } => write!(f, "switch {op:?} {cases:?} else b{other}"),
+            Term::Assert { cond, expected, check, target, unwind, .. } => write!(f, "assert {cond:?} == {expected} ({check:?}) -> b{target}, unwind {unwind:?}"),
+            Term::Drop { place, target, unwind } => write!(f, "drop {place:?} -> b{target}, unwind {unwind:?}"),
+            Term::Raise(o) => write!(f, "panic {o:?}"),
             Term::Call { args, dest, target, unwind, func, .. } => {
                 let n = match func { Callee::Fn(id, _) => format!("{id:?}"), Callee::Ptr(o) => format!("*{o:?}"), Callee::Inst(_) => "shim".into() };
-                write!(f, "{dest:?} = call {n}{args:?} -> b{target}, déroule {unwind:?}")
+                write!(f, "{dest:?} = call {n}{args:?} -> b{target}, unwind {unwind:?}")
             }
-            Term::Yield { target, drop } => write!(f, "yield -> b{target}, abandon b{drop}"),
+            Term::Yield { target, drop } => write!(f, "yield -> b{target}, dropped b{drop}"),
             Term::Return => write!(f, "return"),
             Term::Resume => write!(f, "resume"),
             Term::Unreachable => write!(f, "unreachable"),

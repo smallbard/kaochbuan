@@ -1,7 +1,8 @@
-//! Une base garde un projet analysé et traduit, et crée par `fork` une session pour chaque programme demandé.
+//! A base keeps an analyzed and translated project, and creates a session by `fork` for each requested program.
 //!
-//! Elle n'a qu'un thread au moment du `fork`, car lui seul existera dans la session, et n'exécute jamais le programme.
-//! Une demande qui vient de son propre dossier la met à jour ; pour un autre worktree, c'est la session qui s'adapte.
+//! It has a single thread at the time of the `fork`, the only one that will exist in the session, and never runs the
+//! program.
+//! A request from its own folder updates it; for another worktree, the session is the one that adapts.
 use std::{collections::{BTreeMap, HashMap, HashSet}, hash::{DefaultHasher, Hash, Hasher}, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::{ffi::OsStringExt, net::UnixStream}}, panic::AssertUnwindSafe, path::{Path, PathBuf}, sync::OnceLock, time::{Duration, Instant}};
 
 use anyhow::{Context, bail};
@@ -11,22 +12,22 @@ use kaochbuan::{Machine, project::{Front, cache, alias, all_included, digest, fi
 
 use crate::{argv, edits, main_of, options, service::{env_of, idle, key, tree}, watch, wire::{receive, say, wait}};
 
-/// Le client, dans une session.
+/// The client, in a session.
 static CLIENT: OnceLock<UnixStream> = OnceLock::new();
-/// Dans une session, demande au client de relancer le programme ; ne revient pas. Ailleurs, sans effet.
+/// In a session, asks the client to start the program again; does not return. Elsewhere, no effect.
 pub fn again(why: &str) { if let Some(c) = CLIENT.get() { say(c, &format!("again {why}")); unsafe { libc::_exit(0) } } }
 
-/// Ce qui, hors des sources Rust, décide de l'analyse.
+/// What decides the analysis, apart from the Rust sources.
 #[derive(PartialEq, Default)]
 struct Shape {
-    /// Manifestes, configuration de Cargo, et fichiers des paquets qui ont un script de construction.
+    /// Manifests, Cargo configuration, and files of the packages that have a build script.
     cargo: BTreeMap<PathBuf, u64>,
     env: u64,
-    /// Autres fichiers de chaque paquet, qu'une macro peut lire.
+    /// Other files of each package, which a macro can read.
     data: BTreeMap<PathBuf, u64>,
 }
 impl Shape {
-    /// `f` est chargé depuis le dépôt `from` ; on regarde les mêmes paquets dans `to`.
+    /// `f` is loaded from the repository `from`; the same packages are looked at in `to`.
     fn of(f: &Front, from: &Path, to: &Path, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Shape {
         let mut s = Shape::default();
         let read = |p: &Path| std::fs::read(p).ok().map(|b| digest(&b));
@@ -52,7 +53,7 @@ impl Shape {
         s
     }
 }
-/// Résume les fichiers d'un paquet autres que Rust, sans entrer dans les paquets qu'il contient.
+/// Summarizes the non-Rust files of a package, without entering the packages it contains.
 fn others(root: &Path, dir: &Path, h: &mut DefaultHasher) {
     let mut all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
     all.sort_by_key(|e| e.file_name());
@@ -64,7 +65,7 @@ fn others(root: &Path, dir: &Path, h: &mut DefaultHasher) {
         p.strip_prefix(root).ok().hash(h);
         let Ok(m) = std::fs::metadata(&p) else { continue };
         m.len().hash(h);
-        // Trop gros pour être lu à chaque fois : la date suffit, au pire on refait des macros pour rien.
+        // Too large to be read each time: the date is enough, at worst macros are redone for nothing.
         if m.len() > 1 << 20 { m.modified().ok().hash(h); } else if m.is_file() { std::fs::read(&p).map(|b| digest(&b)).ok().hash(h); }
     }
 }
@@ -73,7 +74,7 @@ struct World { front: *mut Front, vm: *mut Machine<'static>, main: FunctionId, k
 impl World {
     fn load(project: &Path, bin: Option<&str>, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> anyhow::Result<World> {
         let front = Box::into_raw(Box::new(kaochbuan::project::load(project)?));
-        // La base de rust-analyzer vit autant que le processus, et ne change que quand aucun programme ne tourne.
+        // The rust-analyzer database lives as long as the process, and changes only when no program is running.
         let db: &'static RootDatabase = unsafe { &(*front).db };
         kaochbuan::names::resolve(db, bin);
         let (main, krate, _) = hir::attach_db(db, || main_of(db, bin))?;
@@ -85,16 +86,16 @@ impl World {
     fn front(&mut self) -> &mut Front { unsafe { &mut *self.front } }
     fn db(&self) -> &'static RootDatabase { unsafe { &(*self.front).db } }
 
-    /// État du disque dans ce dépôt, par défaut celui de la base.
+    /// State of the disk in this repository, by default that of the base.
     fn look(&self, to: Option<&Path>, env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Shape { Shape::of(unsafe { &*self.front }, &self.top, to.unwrap_or(&self.top), env) }
-    /// Recharge le graphe des crates, en gardant celles qui n'ont pas changé. Si `alias` est en place, `project` est un autre
-    /// worktree, et ses fichiers prennent l'identité de ceux de la base.
+    /// Reloads the crate graph, keeping the crates that did not change. If `alias` is set, `project` is another
+    /// worktree, and its files take the identity of those of the base.
     fn open(&mut self, project: &Path, bin: Option<&str>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
         let data = self.other_data(shape);
         self.front().open(project)?;
         self.project = project.to_owned();
         if !moved { self.top = tree(project).0; }
-        // Avant de résoudre les noms : changer l'environnement d'une crate oblige à les résoudre de nouveau.
+        // Before resolving names: changing the environment of a crate forces them to be resolved again.
         let mut lost = self.front().refresh_macros(&data, moved).into_iter().collect::<HashSet<_>>();
         kaochbuan::names::resolve(self.db(), bin);
         let (main, krate, _) = hir::attach_db(self.db(), || main_of(self.db(), bin))?;
@@ -106,11 +107,11 @@ impl World {
         if moved { unsafe { (*self.vm).relocate(); } }
         Ok(())
     }
-    /// Paquets dont les fichiers autres que Rust ont changé.
+    /// Packages whose non-Rust files changed.
     fn other_data(&self, shape: &Shape) -> HashSet<PathBuf> { shape.data.iter().filter(|(p, h)| self.shape.data.get(*p) != Some(h)).map(|(p, _)| self.top.join(p)).collect() }
     fn switch(&mut self, kept: &HashSet<base_db::Crate>) { hir::attach_db(self.db(), || unsafe { (*self.vm).switch(&self.project, self.krate.into(), kept) }) }
 
-    /// Fichiers Rust dont le contenu n'est plus celui de la base.
+    /// Rust files whose content is no longer that of the base.
     fn changes(&mut self) -> Vec<(Option<vfs::FileId>, PathBuf, Option<String>)> {
         let f = unsafe { &*self.front };
         let mut dirs = f.local.clone();
@@ -131,8 +132,8 @@ impl World {
         for d in &dirs { rust_files(&real(d), &mut |p| if !known.contains_key(&logical(&p)) && let Ok(t) = std::fs::read_to_string(&p) { out.push((None, p, Some(t))); }); }
         out
     }
-    /// Suit l'état du disque, là où `alias` mène, sans relire le graphe des crates.
-    /// Faux si rien n'a changé.
+    /// Follows the state of the disk, where `alias` leads, without rereading the crate graph.
+    /// False if nothing changed.
     fn update(&mut self, shape: &Shape, moved: bool) -> bool {
         let files = self.changes();
         let db = unsafe { &raw mut (*self.front).db };
@@ -142,13 +143,13 @@ impl World {
         let mut any = !edits.is_empty();
         if !edits.is_empty() {
             let ids: Vec<_> = edits.iter().map(|e| e.file).collect();
-            let r = unsafe { (*self.vm).reload(db, &edits) }.expect("aucune traduction en cours");
+            let r = unsafe { (*self.vm).reload(db, &edits) }.expect("no translation in progress");
             if r.restart.is_some() { touched = self.front().crates_of(&ids); if touched.is_empty() { touched = self.front().locals(); } }
         }
         let data = self.other_data(shape);
         touched.extend(self.front().refresh_macros(&data, moved));
         any |= !touched.is_empty();
-        // Seules ces crates et celles qui s'en servent sont à retraduire.
+        // Only these crates and those that use them have to be translated again.
         if !touched.is_empty() {
             let bin = self.krate.display_name(self.db()).map(|n| n.to_string());
             kaochbuan::names::resolve(self.db(), bin.as_deref());
@@ -158,8 +159,8 @@ impl World {
         if moved { unsafe { (*self.vm).relocate(); } }
         any
     }
-    /// Recharge une source, puis la remet : les tables de suivi se remplissent et l'analyse superflue s'en va ici, une
-    /// fois pour toutes, au lieu de le faire dans chaque session.
+    /// Reloads a source, then puts it back: the tracking tables fill up and the superfluous analysis goes away here, once
+    /// and for all, instead of in each session.
     fn rehearse(&self) {
         use base_db::SourceDatabase;
         let db = unsafe { &raw mut (*self.front).db };
@@ -168,12 +169,12 @@ impl World {
         for t in [format!("{text}\n"), text] {
             unsafe { (*self.vm).reload(db, &[kaochbuan::reload::Edit { file, text: Some(t), new: None }]); (*self.vm).tidy(db); }
         }
-        eprintln!("[base] {} prête : {} Mo après ménage", self.project.display(), crate::service::rss(std::process::id()));
+        eprintln!("[base] {} ready: {} MB after cleanup", self.project.display(), crate::service::rss(std::process::id()));
     }
-    /// Où les sessions de tous les worktrees notent les fonctions qui servent à ce programme.
+    /// Where the sessions of all worktrees note the functions this program uses.
     fn profile_path(&self) -> PathBuf {
         let bin = self.krate.display_name(self.db()).map(|n| n.to_string()).unwrap_or_default();
-        cache().join("profils").join(format!("{:016x}", digest(key(&self.project).join(bin).as_os_str().as_encoded_bytes())))
+        cache().join("profiles").join(format!("{:016x}", digest(key(&self.project).join(bin).as_os_str().as_encoded_bytes())))
     }
     fn profile(&self) -> Option<HashSet<u64>> { Some(std::fs::read(self.profile_path()).ok()?.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect()) }
     fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool { unsafe { (*self.vm).prepare(self.main, budget, &self.profile().unwrap_or_default(), tried) } }
@@ -186,12 +187,12 @@ fn rust_files(dir: &Path, f: &mut dyn FnMut(PathBuf)) {
     }
 }
 
-/// Note ce qui a servi au programme de cette session.
+/// Notes what the program of this session used.
 struct Profile { vm: *const Machine<'static>, path: PathBuf }
 unsafe impl Send for Profile {}
 unsafe impl Sync for Profile {}
 static PROFILE: OnceLock<Profile> = OnceLock::new();
-/// Ajoute au profil les fonctions qui ont servi. Hors d'une session, sans effet.
+/// Adds the functions that were used to the profile. Outside a session, no effect.
 pub fn note_profile() {
     let Some(p) = PROFILE.get() else { return };
     let old = std::fs::read(&p.path).unwrap_or_default();
@@ -207,12 +208,12 @@ pub fn note_profile() {
 struct Session { pid: libc::pid_t, end: OwnedFd, client: UnixStream }
 
 pub fn main() -> anyhow::Result<()> {
-    // Le canal du service, passé comme entrée standard. Le programme n'en hérite pas.
+    // The channel to the service, passed as standard input. The program does not inherit it.
     let control = unsafe { let f = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3); let n = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC); libc::dup2(n, 0); libc::close(n); UnixStream::from_raw_fd(f) };
     let mut control = Some(control);
     let mut world: Option<World> = None;
     let mut sessions: Vec<Session> = vec![];
-    // Traduction d'avance : ce qui a été vu, tant qu'il en reste.
+    // Translation ahead of time: what has been seen, as long as some remains.
     let mut todo: Option<HashSet<usize>> = None;
     let mut settled = false;
     loop {
@@ -222,7 +223,7 @@ pub fn main() -> anyhow::Result<()> {
         let ready = wait(&fds, delay);
         if ready.is_empty() {
             let (Some(tried), Some(w)) = (&mut todo, &world) else { return Ok(()) };
-            // Rien à préparer tant qu'aucun programme n'a dit ce qui lui sert.
+            // Nothing to prepare as long as no program has told what it uses.
             if w.profile().is_none() { if sessions.is_empty() { todo = None; } continue; }
             if w.prepare(Duration::from_millis(50), tried) { if !settled { w.rehearse(); } (settled, todo) = (true, None); }
             continue;
@@ -235,7 +236,7 @@ pub fn main() -> anyhow::Result<()> {
         match request(&mut world, &fields) {
             Ok(Next::Fork { fresh }) => {
                 if fresh { todo = Some(HashSet::new()); }
-                // Quand on sait ce qui servira, autant le faire ici : la session en aurait besoin tout de suite.
+                // When what will be used is known, better do it here: the session would need it right away.
                 if fresh && !settled && let (Some(tried), Some(w)) = (&mut todo, &world) && w.profile().is_some() && w.prepare(Duration::from_secs(10), tried) {
                     w.rehearse();
                     (settled, todo) = (true, None);
@@ -244,21 +245,21 @@ pub fn main() -> anyhow::Result<()> {
                 alone();
                 let pid = unsafe { libc::fork() };
                 if pid == 0 {
-                    // Une base pas encore préparée va changer de toute façon : autant se servir de ses trous.
+                    // A base not prepared yet is going to change anyway: might as well use its holes.
                     if settled { crate::memory::separate(); }
-                    // Sans cela, la fin des autres programmes ne serait jamais vue.
+                    // Without this, the end of the other programs would never be seen.
                     drop((control, sessions));
-                    let w = world.as_mut().expect("projet chargé");
+                    let w = world.as_mut().expect("project loaded");
                     let code = std::panic::catch_unwind(AssertUnwindSafe(|| session(w, &fields, fds, client)));
                     match code { Ok(Ok(c)) => std::process::exit(c), Ok(Err(e)) => eprintln!("Error: {e:?}"), Err(_) => {} }
                     std::process::exit(1);
                 }
                 let end = if pid > 0 { unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 } } else { -1 };
-                if end < 0 { say(&client, &format!("error création de la session : {}", std::io::Error::last_os_error())); continue; }
+                if end < 0 { say(&client, &format!("error creating the session: {}", std::io::Error::last_os_error())); continue; }
                 unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC); }
                 sessions.push(Session { pid, end: unsafe { OwnedFd::from_raw_fd(end) }, client });
             }
-            // Ce que la base a lu n'est plus vrai et ne se corrige pas : une neuve la remplace.
+            // What the base read is no longer true and cannot be corrected: a new one replaces it.
             Ok(Next::Retire) => { control = None; todo = None; say(&client, "again"); }
             Err(e) => say(&client, &format!("error {e:?}")),
         }
@@ -269,22 +270,22 @@ fn finish(s: &Session) {
     unsafe { libc::waitpid(s.pid, &mut st, 0); }
     say(&s.client, &if libc::WIFSIGNALED(st) { format!("signal {}", libc::WTERMSIG(st)) } else { format!("exit {}", libc::WEXITSTATUS(st)) });
 }
-/// Attend la fin des threads passagers : seul celui-ci et le premier du processus, qui dort, doivent rester.
+/// Waits for the end of transient threads: only this one and the first of the process, which sleeps, must remain.
 fn alone() {
     let names = || -> Vec<String> { std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten().filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok()).map(|n| n.trim().to_owned()).collect() };
     let end = Instant::now() + Duration::from_secs(1);
-    while names().len() > 2 { if Instant::now() > end { eprintln!("[base] threads en trop au moment du fork : {:?}", names()); return; } std::thread::sleep(Duration::from_millis(1)); }
+    while names().len() > 2 { if Instant::now() > end { eprintln!("[base] extra threads at the time of the fork: {:?}", names()); return; } std::thread::sleep(Duration::from_millis(1)); }
 }
 
-enum Next { /// `fresh` : la base a changé, il faut la préparer de nouveau.
+enum Next { /// `fresh`: the base changed, it has to be prepared again.
     Fork { fresh: bool }, Retire }
 fn args_of(fields: &[Vec<u8>]) -> Vec<String> { let n: usize = String::from_utf8_lossy(&fields[3]).parse().unwrap_or(0); fields[4..].iter().take(n).map(|a| String::from_utf8_lossy(a).into_owned()).collect() }
 
-/// Met la base en état de servir cette demande.
+/// Brings the base to a state where it can serve this request.
 fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<Next> {
     let project = PathBuf::from(std::ffi::OsString::from_vec(fields[2].clone()));
     let env = env_of(fields);
-    // Les options portent un chemin relatif au client, mais la base n'en lit que le nom du binaire.
+    // The options carry a path relative to the client, but the base only reads the binary name from them.
     let args = args_of(fields);
     let bin = args.iter().take_while(|a| *a != "--").skip_while(|a| *a != "--bin").nth(1).map(String::as_str);
     let Some(w) = world else { *world = Some(World::load(&project, bin, &env)?); return Ok(Next::Fork { fresh: true }) };
@@ -301,17 +302,17 @@ fn request(world: &mut Option<World>, fields: &[Vec<u8>]) -> anyhow::Result<Next
         w.shape = shape;
         any
     };
-    // La session chargera ses bibliothèques C elle-même.
+    // The session will load its C libraries itself.
     unsafe { (*w.vm).set_libs(None); }
     Ok(Next::Fork { fresh })
 }
 fn set_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) {
-    // Aucun autre thread ne tourne.
+    // No other thread is running.
     for (k, _) in std::env::vars_os() { unsafe { std::env::remove_var(k); } }
     for (k, v) in env { unsafe { std::env::set_var(k, v); } }
 }
 
-/// Le processus du programme.
+/// The process of the program.
 fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStream) -> anyhow::Result<i32> {
     let start = Instant::now();
     let env = env_of(fields);
@@ -326,7 +327,7 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
     std::env::set_current_dir(&cwd).with_context(|| cwd.display().to_string())?;
     say(&client, &format!("pid {}", std::process::id()));
     let c = client.try_clone()?;
-    // Un client disparu emporte son programme, comme un terminal que l'on ferme.
+    // A client that disappears takes its program with it, like a terminal being closed.
     std::thread::Builder::new().name("client".into()).spawn(move || {
         let _ = std::io::Read::read(&mut &c, &mut [0; 1]);
         unsafe { libc::kill(libc::getpid(), libc::SIGHUP); }
@@ -341,10 +342,10 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
         let top = tree(&o.project).0;
         alias(Some((w.top.clone(), top.clone())));
         let shape = w.look(Some(&top), &env);
-        // Un fichier inclus n'est lu qu'une fois sous un même nom : s'il diffère, ce projet doit garder les siens.
-        if w.included_changed() { how = ", rechargé"; alias(None); w.open(&o.project, o.bin.as_deref(), &shape, false)?; }
-        else if shape.cargo != w.shape.cargo || shape.env != w.shape.env { how = ", par changement de graphe"; w.open(&o.project, o.bin.as_deref(), &shape, true)?; }
-        else { how = ", comme modification"; w.update(&shape, true); }
+        // An included file is read only once under a given name: if it differs, this project has to keep its own.
+        if w.included_changed() { how = ", reloaded"; alias(None); w.open(&o.project, o.bin.as_deref(), &shape, false)?; }
+        else if shape.cargo != w.shape.cargo || shape.env != w.shape.env { how = ", by changing the graph"; w.open(&o.project, o.bin.as_deref(), &shape, true)?; }
+        else { how = ", as a modification"; w.update(&shape, true); }
     }
     let db = w.db();
     let (main, krate, name) = hir::attach_db(db, || main_of(db, o.bin.as_deref()))?;
@@ -353,12 +354,12 @@ fn session(w: &mut World, fields: &[Vec<u8>], fds: Vec<OwnedFd>, client: UnixStr
     vm.set_libs(Some(&o.project));
     if !how.is_empty() { crate::memory::trim(); }
     let _ = PROFILE.set(Profile { vm, path: w.profile_path() });
-    // Pour un programme qui ne s'arrête pas de lui-même.
-    std::thread::Builder::new().name("profil".into()).stack_size(1 << 30).spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
-    if !o.quiet { eprintln!("[kaochbuan] projet prêt en {:.1?}{how}", start.elapsed()); }
+    // For a program that does not stop by itself.
+    std::thread::Builder::new().name("profile".into()).stack_size(1 << 30).spawn(|| for s in [5, 60] { std::thread::sleep(Duration::from_secs(s)); note_profile(); })?;
+    if !o.quiet { eprintln!("[kaochbuan] project ready in {:.1?}{how}", start.elapsed()); }
     let argv = argv(name, &o)?;
     if o.watch { return crate::watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv); }
-    // Un `main` neuf, sans la pile de la base.
+    // A fresh `main`, without the stack of the base.
     struct P(*const Machine<'static>);
     unsafe impl Send for P {}
     let p = P(w.vm);

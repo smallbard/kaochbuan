@@ -289,7 +289,7 @@ fn format_args_nl_expand(
         lit.text_and_suffix = Symbol::intern(&format_smolstr!("{text}\\n{suffix}"));
         tt.set_token(1, lit.into());
     } else {
-        // kaochbuan : chaîne brute ou macro (`println!(concat!(…))`). Le saut de ligne était perdu.
+        // kaochbuan: raw string or macro (`println!(concat!(…))`). The newline was lost.
         let inner = kw.clone();
         let nl = tt::Literal::new("{}\\n", span, tt::LitKind::Str, "");
         return ExpandResult::ok(quote! {span =>
@@ -831,7 +831,7 @@ fn parse_string(tt: &tt::TopSubtree, allow_rest_args: bool) -> Result<(Symbol, S
     .map_err(expect_literal)
 }
 
-/// kaochbuan : un fichier lu directement n'a pas de position propre, tout y est à l'endroit de l'appel.
+/// kaochbuan: a file read directly has no positions of its own, everything in it is at the place of the call.
 struct AtCall(Span);
 impl syntax_bridge::SpanMapper for AtCall {
     fn span_for(&self, _: syntax::TextRange) -> Span {
@@ -848,7 +848,7 @@ fn include_expand(
     let editioned_file_id = match include_input_to_file_id(db, arg_id, tt) {
         Ok(editioned_file_id) => editioned_file_id,
         Err(e) => {
-            // kaochbuan : rust-analyzer ne charge que les fichiers `.rs`. ICU4X inclut des `.rs.data`.
+            // kaochbuan: rust-analyzer only loads `.rs` files. ICU4X includes `.rs.data` files.
             let read = parse_string(tt, false).ok().filter(|(path, _)| !path.as_str().ends_with(".rs"));
             let read = read.and_then(|(path, at)| read_included(db, arg_id, path.as_str(), at).ok());
             let edition = arg_id.loc(db).krate.data(db).edition;
@@ -893,7 +893,7 @@ fn include_bytes_expand(
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    // kaochbuan : lit le fichier, dont dépendent la valeur et le type `&[u8; N]`.
+    // kaochbuan: reads the file, on which the value and the type `&[u8; N]` depend.
     let read = parse_string(tt, false).and_then(|(path, at)| read_included(db, arg_id, path.as_str(), at));
     match read {
         Ok(bytes) => {
@@ -904,7 +904,7 @@ fn include_bytes_expand(
     }
 }
 
-/// kaochbuan : contenu d'un fichier inclus que rust-analyzer ne charge pas, c'est-à-dire tout sauf les sources Rust.
+/// kaochbuan: content of an included file that rust-analyzer does not load, that is, everything but Rust sources.
 fn read_included(
     db: &dyn SourceDatabase,
     call_id: MacroCallId,
@@ -941,7 +941,7 @@ fn include_str_expand(
 
     let file_id = match relative_file(db, arg_id, path.as_str(), true, input_span) {
         Ok(file_id) => file_id,
-        // kaochbuan : la chaîne vide que rendait rust-analyzer faussait le programme sans rien dire.
+        // kaochbuan: the empty string that rust-analyzer returned made the program wrong without saying anything.
         Err(_) => {
             let text = read_included(db, arg_id, path.as_str(), input_span).and_then(|b| {
                 String::from_utf8(b).map_err(|_| ExpandError::other(input_span, "not valid UTF-8"))

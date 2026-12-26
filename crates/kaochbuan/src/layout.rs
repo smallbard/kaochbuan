@@ -1,9 +1,9 @@
-//! Layouts des types composés.
+//! Layouts of composite types.
 //!
-//! rust-analyzer juge si le dernier champ peut perdre sa taille d'après l'instance concrète ;
-//! rustc le juge d'après la définition générique, et l'ordre des champs en dépend
-//! (`array::IntoIter`, `RefCell<T>`, `Mutex<T>`…). On refait donc ici le calcul des structures,
-//! avec le même calculateur que rustc, et on délègue les types simples.
+//! rust-analyzer judges whether the last field can be unsized from the concrete instance;
+//! rustc judges it from the generic definition, and the order of the fields depends on it
+//! (`array::IntoIter`, `RefCell<T>`, `Mutex<T>`…). The computation of structs is therefore redone here,
+//! with the same calculator as rustc, and simple types are delegated.
 use std::cmp;
 
 use hir_def::{AdtId, StructId, VariantId, attrs::AttrFlags, signatures::{StructFlags, StructSignature}};
@@ -15,11 +15,11 @@ use rustc_type_ir::inherent::{GenericArgs as _, IntoKind};
 use crate::{Res, bail, ty::Cx};
 
 impl<'db> Cx<'db> {
-    pub fn owner_name(&self, o: hir_ty::InferBodyId<'db>) -> String { match o.as_function() { Some(f) => hir_def::signatures::FunctionSignature::of(self.db, f).name.as_str().to_owned(), None => "{constante}".into() } }
+    pub fn owner_name(&self, o: hir_ty::InferBodyId<'db>) -> String { match o.as_function() { Some(f) => hir_def::signatures::FunctionSignature::of(self.db, f).name.as_str().to_owned(), None => "{constant}".into() } }
     pub(crate) fn compute_layout(&self, t: Ty<'db>) -> Res<Layout> {
         let dl = self.db.target_data_layout_or_default(self.env.krate);
         let calc = LayoutCalculator::new(dl);
-        let err = |e: &dyn std::fmt::Debug| format!("layout de {t:?} : {e:?}");
+        let err = |e: &dyn std::fmt::Debug| format!("layout of {t:?}: {e:?}");
         Ok(match t.kind() {
             TyKind::Adt(a, args) => match a.def_id() {
                 AdtId::StructId(s) if AttrFlags::repr(self.db, s.into()).unwrap_or_default().simd() => self.delegate(t)?,
@@ -39,15 +39,15 @@ impl<'db> Cx<'db> {
             _ => self.delegate(t)?,
         })
     }
-    /// Place chaque champ au premier endroit libre : deux champs qui ne servent jamais en même temps peuvent se
-    /// recouvrir. Les plus grands d'abord, ce sont les futurs attendus l'un après l'autre.
+    /// Puts each field at the first free place: two fields that are never used at the same time may
+    /// overlap. The largest first: those are the futures awaited one after the other.
     fn future_layout(&self, t: Ty<'db>) -> Res<Layout> {
-        let Some((id, by_move, _)) = crate::coroutine::of(t) else { bail!("futur attendu") };
+        let Some((id, by_move, _)) = crate::coroutine::of(t) else { bail!("future expected") };
         let c = self.coroutine(id, by_move)?;
         let fields = self.future(t)?;
         let parts = fields.iter().zip(&c.fields).map(|(t, declared)| {
-            // Le type avant remplacement des paramètres dit d'où vient un champ impossible à placer.
-            let l = self.layout(*t).map_err(|e| if e.len() > 1500 { e } else { format!("{e} < champ {declared:?} de {}", self.owner_name(id.loc(self.db).owner)) })?;
+            // The type before substitution of the parameters tells where a field that cannot be placed comes from.
+            let l = self.layout(*t).map_err(|e| if e.len() > 1500 { e } else { format!("{e} < field {declared:?} of {}", self.owner_name(id.loc(self.db).owner)) })?;
             Ok((l.size.bytes(), l.align.bytes()))
         }).collect::<Res<Vec<_>>>()?;
         let mut order: Vec<usize> = (0..parts.len()).collect();
@@ -60,7 +60,7 @@ impl<'db> Cx<'db> {
             taken.sort();
             for (a, b) in taken { if at[i] + size > a { at[i] = cmp::max(at[i], b).next_multiple_of(align); } }
         }
-        // Une structure vide donne la forme générale ; tout ce qui dépend des champs est remplacé.
+        // An empty struct gives the general form; everything that depends on the fields is replaced.
         let mut l = self.layout(self.unit())?.clone();
         let align = Align::from_bytes(parts.iter().map(|p| p.1).max().unwrap_or(1)).map_err(|e| format!("{e:?}"))?;
         let size = at.iter().zip(&parts).map(|(a, p)| a + p.0).max().unwrap_or(0);
@@ -72,7 +72,7 @@ impl<'db> Cx<'db> {
         Ok(l)
     }
     fn delegate(&self, t: Ty<'db>) -> Res<Layout> {
-        self.db.layout_of_ty(t.store(), self.env.store()).map(|l| (*l).clone()).map_err(|e| format!("layout de {t:?} : {e:?}"))
+        self.db.layout_of_ty(t.store(), self.env.store()).map(|l| (*l).clone()).map_err(|e| format!("layout of {t:?}: {e:?}"))
     }
 
     fn adt(&self, def: AdtId, args: GenericArgs<'db>, dl: &TargetDataLayout, calc: &LayoutCalculator<&TargetDataLayout>) -> Res<Layout> {
@@ -84,7 +84,7 @@ impl<'db> Cx<'db> {
         };
         let repr = attrs.unwrap_or_default();
         let variants: IndexVec<RustcEnumVariantIdx, IndexVec<RustcFieldIdx, _>> = variants.iter().map(|v: &Vec<&Layout>| v.iter().collect()).collect();
-        let err = |e: &dyn std::fmt::Debug| format!("layout de {def:?} : {e:?}");
+        let err = |e: &dyn std::fmt::Debug| format!("layout of {def:?}: {e:?}");
         if let AdtId::UnionId(_) = def { return calc.layout_of_union(&repr, &variants).map_err(|e| err(&e)); }
         let (no_niche, sized) = match def {
             AdtId::StructId(s) => (StructSignature::of(self.db, s).flags.intersects(StructFlags::IS_UNSAFE_CELL | StructFlags::IS_UNSAFE_PINNED), self.always_sized(s)),
@@ -97,12 +97,12 @@ impl<'db> Cx<'db> {
         };
         if let Some(i) = repr.int {
             let i = Integer::from_attr(dl, i);
-            if discrs.iter().any(|(_, d)| cmp::min(Integer::fit_unsigned(*d as u128), Integer::fit_signed(*d)) > i) { bail!("discriminant trop grand pour {def:?}"); }
+            if discrs.iter().any(|(_, d)| cmp::min(Integer::fit_unsigned(*d as u128), Integer::fit_signed(*d)) > i) { bail!("discriminant too large for {def:?}"); }
         }
         calc.layout_of_struct_or_enum(&repr, &variants, matches!(def, AdtId::EnumId(_)), no_niche, |min, max| discr_type(dl, &repr, min, max), discrs.into_iter(), sized).map_err(|e| err(&e))
     }
 
-    /// Le dernier champ garde-t-il une taille connue quels que soient les paramètres ?
+    /// Does the last field keep a known size whatever the parameters?
     fn always_sized(&self, s: StructId) -> bool {
         let v = s.into();
         let n = self.field_count(v);

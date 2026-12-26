@@ -42,7 +42,7 @@ pub type Goal<'db, P> = rustc_type_ir::solve::Goal<DbInterner<'db>, P>;
 pub(crate) struct SolverContext<'db>(pub(crate) InferCtxt<'db>);
 
 impl<'db> SolverContext<'db> {
-    /// kaochbuan : type associé fourni par l'implémentation la plus précise que `impl_id` spécialise.
+    /// kaochbuan: associated type provided by the most specific implementation that `impl_id` specializes.
     fn inherited_type(
         &self,
         impl_id: ImplId,
@@ -73,7 +73,7 @@ impl<'db> SolverContext<'db> {
         let &(_, ty) = parents
             .iter()
             .find(|p| !parents.iter().any(|q| q.0 != p.0 && db.specializes(q.0, p.0)))?;
-        // Un `default type` reste opaque pendant le typage : une autre implémentation peut le remplacer.
+        // A `default type` stays opaque during typing: another implementation can replace it.
         let is_default = || ty.lookup(db).source(db).value.default_token().is_some();
         (matches!(self.typing_mode_raw(), TypingMode::PostAnalysis) || !is_default()).then_some(ty)
     }
@@ -243,8 +243,8 @@ impl<'db> SolverDelegate for SolverContext<'db> {
                             None
                         }
                     })
-                    // kaochbuan : type que l'implémentation hérite de celle qu'elle spécialise (`Fuse<I>`). Resté
-                    // inconnu, il rendait faux le typage du corps de ses fonctions.
+                    // kaochbuan: type that the implementation inherits from the one it specializes (`Fuse<I>`). Left
+                    // unknown, it made the typing of the body of its functions wrong.
                     .or_else(|| self.inherited_type(impl_id, trait_assoc_id, &trait_assoc_data.name))
                     .or_else(|| {
                         if trait_assoc_data.ty.is_some() { Some(trait_assoc_id) } else { None }

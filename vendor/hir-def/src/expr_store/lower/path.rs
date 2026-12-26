@@ -211,7 +211,7 @@ pub(super) fn lower_path(
             None => break,
         };
     }
-    // kaochbuan : dans une macro 2.0 (`macro m {}`), un élément se cherche là où la macro est définie.
+    // kaochbuan: in a macro 2.0 (`macro m {}`), an item is looked up where the macro is defined.
     if kind == PathKind::Plain
         && type_anchor.is_none()
         && let Some(first) = segments.last()
@@ -353,15 +353,15 @@ pub fn hir_segment_to_ast_segment(path: &ast::Path, segment_idx: u32) -> Option<
     }
 }
 
-/// kaochbuan : si ce nom vient du texte d'une macro 2.0, et désigne un élément visible là où elle est définie, la crate
-/// de ce module et son chemin, du plus profond à la racine, suivi de `FROM_MACRO`.
+/// kaochbuan: if this name comes from the text of a macro 2.0, and denotes an item visible where it is defined, the crate
+/// of that module and its path, from the deepest to the root, followed by `FROM_MACRO`.
 fn macro_definition_module(
     collector: &ExprCollector<'_>,
     range: syntax::TextRange,
     name: &Name,
     alone: bool,
 ) -> Option<(base_db::Crate, Vec<Name>)> {
-    // Un nom seul en minuscules peut être une variable de la macro : on ne le sait pas encore.
+    // A single lowercase name can be a variable of the macro: this is not known yet.
     if alone && !name.as_str().starts_with(|c: char| c.is_uppercase()) {
         return None;
     }

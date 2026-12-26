@@ -1,4 +1,4 @@
-//! Instanciation : l'IL générique devient du code résolu (offsets, tailles, cibles d'appel).
+//! Instantiation: the generic IL becomes resolved code (offsets, sizes, call targets).
 use std::cell::{Cell, RefCell};
 
 use either::Either;
@@ -16,7 +16,7 @@ use crate::{sync::Shared, fast::{self, K}, opt::Ir, Res, bail, coroutine::{STATE
 
 pub const NONE: u32 = u32::MAX;
 
-/// Accès mémoire : base dans le cadre, puis étapes.
+/// Memory access: base in the frame, then steps.
 #[derive(Clone, PartialEq)]
 pub struct Lp { pub base: u32, pub steps: Box<[Step]> }
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,7 +25,7 @@ pub enum Step {
     Index { local: u32, stride: usize },
     FromEnd { offset: usize, stride: usize },
     Sub { from: usize, cut: usize, stride: usize },
-    /// Champ final `dyn` : aligné selon la vtable.
+    /// Final `dyn` field: aligned according to the vtable.
     DynOff(usize),
 }
 #[derive(Clone)]
@@ -36,12 +36,12 @@ pub enum Kind { U, I, F, Fat }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Num { pub kind: Kind, pub size: u8 }
 
-/// Lecture et écriture du discriminant.
+/// Reading and writing the discriminant.
 #[derive(Debug, Clone)]
 pub struct Tag { pub off: usize, pub size: u8, pub enc: Enc }
 #[derive(Debug, Clone)]
 pub enum Enc {
-    /// Valeur du discriminant de chaque variante.
+    /// Discriminant value of each variant.
     Direct(Box<[u128]>),
     Niche { untagged: u32, first: u32, last: u32, start: u128 },
     Single(u32),
@@ -52,63 +52,63 @@ pub enum Op<'db> {
     Copy { d: Lp, s: Val, n: usize },
     Addr { d: Lp, p: Lp, fat: bool },
     Bin { op: Bin, t: Num, u: Num, d: Lp, a: Val, b: Val },
-    Checked { op: Bin, t: Num, u: Num, /// Reçoit le débordement.
+    Checked { op: Bin, t: Num, u: Num, /// Receives the overflow.
         f: Lp, d: Lp, a: Val, b: Val },
     BytesEq { d: Lp, a: Val, b: Val, len: Option<usize> },
     Un { op: Un, t: Num, d: Lp, a: Val },
     Conv { from: Num, to: Num, d: Lp, a: Val },
-    /// Complète un pointeur fin par ses métadonnées.
+    /// Completes a thin pointer with its metadata.
     Fatten { d: Lp, s: Val, meta: usize },
     Repeat { d: Lp, s: Val, n: usize, count: usize },
     SetTag { d: Lp, tag: Box<Tag>, variant: u32 },
     Variant { d: Lp, p: Lp, tag: Box<Tag>, discr: Option<Box<[u128]>>, size: u8 },
     Len { d: Lp, p: Lp, fixed: Option<usize> },
     Jump(u32),
-    /// Retour en tête de boucle : compté, pour repérer les boucles chaudes.
+    /// Jump back to a loop head: counted, to spot hot loops.
     Loop(u32),
-    /// Tête de boucle du code optimisé (numéro de bloc) : compte les tours et laisse passer les autres threads.
+    /// Loop head of the optimized code (block number): counts the turns and lets the other threads through.
     Tick(u32),
-    /// Code machine, par l'une de ses entrées ; il rend le numéro de l'instruction à exécuter ensuite.
+    /// Machine code, by one of its entries; it returns the number of the instruction to run next.
     Jit { f: usize, entry: u32 },
-    /// Lecture et écriture atomiques de `n` octets à l'adresse `p`, dans l'ordre le plus
-    /// strict : rust-analyzer ne dit pas lequel le programme demande.
+    /// Atomic read and write of `n` bytes at address `p`, in the strictest
+    /// order: rust-analyzer does not tell which one the program asks for.
     Load { d: Lp, p: Val, n: u8 },
     Store { p: Val, s: Val, n: u8 },
-    /// Une fonction native appelée par le code machine a échoué.
+    /// A native function called by the machine code failed.
     Failed,
-    /// Point de passage du code machine : laisse faire un rechargement.
+    /// Safepoint of the machine code: lets a reload happen.
     Yield,
-    /// Opérations spécialisées par l'optimiseur.
+    /// Operations specialized by the optimizer.
     Fast { f: fast::F, k: K },
     FastBr { f: fast::C, k: K, yes: u32, no: u32 },
-    /// Calcul qui panique s'il déborde.
+    /// Computation that panics if it overflows.
     FastOv { f: fast::C, k: K, fail: u32 },
     FastAssert { f: fast::C, k: K, expected: bool, fail: u32 },
     Switch { a: Val, t: Num, cases: Box<[(u128, u32)]>, other: u32 },
-    /// Continue, ou saute vers le bloc qui panique.
+    /// Continues, or jumps to the block that panics.
     Assert { a: Val, expected: bool, fail: u32 },
     Call { e: &'db Entry<'db>, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32 },
-    CallPtr { f: Val, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32, /// Pour une cible native.
-        sig: std::rc::Rc<Res<crate::ffi::Sig>>, /// Dernière cible de la machine, dont le code machine suit la forme.
+    CallPtr { f: Val, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, next: u32, unwind: u32, /// For a native target.
+        sig: std::rc::Rc<Res<crate::ffi::Sig>>, /// Last target of the machine, whose shape the machine code follows.
         seen: std::rc::Rc<Shared<Option<&'db Entry<'db>>>> },
     CallDyn(Box<Dyn<'db>>),
     DropAt { e: Option<&'db Entry<'db>>, p: Lp, next: u32, unwind: u32 },
-    Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, /// Pour le code machine, qui évite alors `f`.
+    Native { f: NativeFn, args: Box<[Val]>, sizes: Box<[u32]>, d: Lp, ret: usize, /// For the machine code, which then avoids `f`.
         direct: Option<intrinsics::Direct> },
     Catch { args: Box<[Val]>, d: Lp, next: u32 },
     Raise { a: Val, unwind: u32 },
     Return, Resume, Unreachable,
-    /// Code non traduit : l'erreur n'apparaît que si on l'atteint.
+    /// Untranslated code: the error only appears if it is reached.
     Trap(String),
 }
 #[derive(Clone)]
 pub struct Dyn<'db> {
     pub f: FunctionId, pub ga: GenericArgs<'db>, pub args: Box<[Val]>, pub sizes: Box<[u32]>, pub ret: usize, pub by_value: bool, pub d: Lp, pub next: u32, pub unwind: u32,
-    /// Cibles déjà vues à ce site d'appel, par vtable.
+    /// Targets already seen at this call site, by vtable.
     pub seen: std::rc::Rc<Seen<'db>>,
 }
 
-/// Liste de cibles virtuelles qui ne fait que s'allonger : lue sans verrou, allongée sous le verrou de traduction.
+/// List of virtual targets that only grows: read without a lock, extended under the translation lock.
 #[derive(Default)]
 pub struct Seen<'db>(Shared<Option<&'db Target<'db>>>);
 pub struct Target<'db> { vtable: usize, entry: &'db Entry<'db>, next: Seen<'db> }
@@ -121,64 +121,64 @@ impl<'db> Seen<'db> {
         while let Some(t) = at.get() { if t.vtable == vtable { return; } at = &t.next.0; }
         at.set(Some(Box::leak(Box::new(Target { vtable, entry, next: Default::default() }))));
     }
-    /// Seulement quand tous les threads sont arrêtés.
+    /// Only when all threads are stopped.
     pub fn clear(&self) { self.0.set(None); }
 }
 
-pub struct Code<'db> { /// Le cadre doit survivre à l'appel.
+pub struct Code<'db> { /// The frame must outlive the call.
     pub keep: bool,
     pub ops: Vec<Op<'db>>, pub frame: usize, pub align: usize, pub args: Vec<(u32, usize)>, pub ret: usize, pub name: String,
-    /// Début de chaque bloc et registres (position, taille), pour l'optimiseur.
+    /// Start of each block and registers (position, size), for the optimizer.
     pub starts: Vec<u32>, pub locals: Vec<(u32, u32)>,
-    /// Appels et tours de boucle depuis la traduction.
+    /// Calls and loop turns since the translation.
     pub hits: Shared<u32>,
-    /// Remplacé par un rechargement : les cadres actifs finissent dessus, sans l'optimiser.
+    /// Replaced by a reload: the active frames finish on it, without optimizing it.
     pub stale: Shared<bool>,
     pub entry: Shared<Option<&'db Entry<'db>>>,
-    /// Forme optimisée avant choix des instructions, pour l'intégrer ailleurs. Absente : code de base.
+    /// Optimized form before instruction selection, to inline it elsewhere. Absent: base code.
     pub opt: Option<Box<Ir<'db>>>,
-    /// Où reprendre une boucle du code de base.
+    /// Where to resume a loop of the base code.
     pub osr: Vec<(u32, u32)>,
-    /// Où reprendre une boucle du code optimisé, dans le code machine.
+    /// Where to resume a loop of the optimized code, in the machine code.
     pub heads: Vec<(u32, u32)>,
-    /// Code machine que d'autres fonctions compilées peuvent appeler directement, ou 0.
+    /// Machine code that other compiled functions can call directly, or 0.
     pub addr: Shared<usize>,
     pub jit: RefCell<Jit<'db>>,
-    /// Fonctions intégrées : ce code est périmé si l'une d'elles change.
+    /// Inlined functions: this code is outdated if one of them changes.
     pub inlined: Vec<&'db Entry<'db>>,
 }
 
-/// Avancement de la compilation en code machine.
+/// Progress of the compilation to machine code.
 #[derive(Default)]
-pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>), /// Fait, ou abandonné.
+pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>), /// Done, or given up.
     Done }
 
 impl Code<'_> {
-    /// Résumé de la place des arguments et du résultat dans le cadre.
+    /// Summary of the place of the arguments and the result in the frame.
     pub fn shape(&self) -> u64 { shape(&self.args, self.ret) }
-    /// Code d'une fonction qui ne se traduit pas : l'erreur, si on l'appelle.
+    /// Code of a function that cannot be translated: the error, if it is called.
     pub fn trap(name: String, m: String) -> Self {
         Code { keep: false, ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, args: vec![], ret: 0, name, starts: vec![0, 1], locals: vec![], hits: Shared::new(0), stale: Shared::new(true), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![] }
     }
-    /// Oublie les méthodes trouvées par table virtuelle.
+    /// Forgets the methods found through virtual tables.
     pub fn forget_targets(&self) { for op in &self.ops { if let Op::CallDyn(d) = op { d.seen.clear(); } } }
 }
 
 pub fn shape(args: &[(u32, usize)], ret: usize) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::hash::DefaultHasher::new(); (args, ret).hash(&mut h); h.finish() }
 
-/// Case de la table des fonctions : l'appelant garde l'adresse, le code derrière peut changer.
+/// Slot of the function table: the caller keeps the address, the code behind it can change.
 pub struct Entry<'db> {
     pub inst: Inst<'db>, pub code: Shared<Option<&'db Code<'db>>>,
-    /// Place des arguments et du résultat, supposée fixe par le code machine de ses appelants.
+    /// Place of the arguments and the result, assumed fixed by the machine code of its callers.
     pub shape: Cell<Option<u64>>,
-    /// La même, lue par le code machine ; 0 si inconnue.
+    /// The same, read by the machine code; 0 if unknown.
     pub digest: Cell<u64>,
-    /// Type du résultat, s'il contient un futur : les appelants dépendent alors du corps de ce futur.
+    /// Type of the result, if it contains a future: the callers then depend on the body of that future.
     pub gives: Cell<Option<Ty<'db>>>,
 }
 impl<'db> Entry<'db> {
     pub fn new(inst: Inst<'db>) -> Self { Entry { inst, code: Default::default(), shape: Cell::new(None), digest: Cell::new(0), gives: Cell::new(None) } }
-    /// Retient la forme de `c`.
+    /// Records the shape of `c`.
     pub fn fix(&self, c: &Code<'_>) { self.shape.set(Some(c.shape())); self.digest.set(c.shape()); }
 }
 
@@ -205,7 +205,7 @@ pub fn tag_of<'db>(cx: &Cx<'db>, t: Ty<'db>, l: &Layout) -> Res<Tag> {
 pub fn discriminants<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Vec<u128>> {
     let TyKind::Adt(a, _) = t.kind() else { return Ok(vec![0]) };
     let hir_def::AdtId::EnumId(e) = a.def_id() else { return Ok(vec![0]) };
-    e.enum_variants(cx.db).variants.values().map(|v| cx.db.const_eval_discriminant(v.0).map(|d| d as u128).map_err(|e| format!("discriminant : {e:?}"))).collect()
+    e.enum_variants(cx.db).variants.values().map(|v| cx.db.const_eval_discriminant(v.0).map(|d| d as u128).map_err(|e| format!("discriminant: {e:?}"))).collect()
 }
 pub fn trunc(v: u128, size: u8) -> u128 { if size >= 16 { v } else { v & ((1u128 << (size as u32 * 8)) - 1) } }
 
@@ -214,20 +214,20 @@ pub fn num<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Num> {
         TyKind::Int(_) => Num { kind: Kind::I, size: cx.size(t)? as u8 },
         TyKind::Float(_) => Num { kind: Kind::F, size: cx.size(t)? as u8 },
         TyKind::RawPtr(..) | TyKind::Ref(..) if cx.size(t)? == 16 => Num { kind: Kind::Fat, size: 16 },
-        _ => { let n = cx.size(t)?; if n > 16 { bail!("scalaire attendu : {t:?}") } Num { kind: Kind::U, size: n as u8 } }
+        _ => { let n = cx.size(t)?; if n > 16 { bail!("scalar expected: {t:?}") } Num { kind: Kind::U, size: n as u8 } }
     })
 }
 
-/// À quoi correspond l'appel de `f` avec ces types ?
+/// What does the call of `f` with these types correspond to?
 pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To<'db>> {
     let li = cx.it().lang_items();
-    // `drop_glue` a un corps vide dans la bibliothèque : le compilateur le remplace.
+    // `drop_glue` has an empty body in the library: the compiler replaces it.
     let fname = FunctionSignature::of(cx.db, f).name.as_str().to_owned();
     let is_core = || f.lookup(cx.db).module(cx.db).krate(cx.db).data(cx.db).origin.is_lang();
     if (Some(f) == li.DropInPlace || fname == "drop_glue" && is_core()) && let Some(t) = ga.as_slice()[0].ty() { return Ok(To::Inst(Inst::Drop(t))); }
     if is_dyn_method(cx.it(), cx.env.param_env, f, ga).is_some() { return Ok(To::Dyn); }
-    // Enveloppe de `const_panic!` : rust-analyzer n'en résout pas le corps, qui ne fait que paniquer.
-    if fname == "do_panic" && is_core() { return Ok(To::Panic("panique de la bibliothèque standard")); }
+    // Wrapper of `const_panic!`: rust-analyzer does not resolve its body, which only panics.
+    if fname == "do_panic" && is_core() { return Ok(To::Panic("panic of the standard library")); }
     let container = f.lookup(cx.db).container;
     if let ItemContainerId::TraitId(t) = container {
         let self_ty = ga.as_slice()[0].expect_ty();
@@ -241,7 +241,7 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
             }
             let sig = match self_ty.kind() {
                 TyKind::Closure(_, a) => a.as_closure().sig(),
-                _ => self_ty.callable_sig(cx.it()).ok_or("signature d'appel")?,
+                _ => self_ty.callable_sig(cx.it()).ok_or("call signature")?,
             };
             return Ok(To::Inst(Inst::CallShim { self_ty, args, ret: cx.open(sig).output(), by_value }));
         }
@@ -257,30 +257,30 @@ pub fn resolve<'db>(cx: &Cx<'db>, f: FunctionId, ga: GenericArgs<'db>) -> Res<To
         match g {
             Either::Right(_) => return derived(match method.as_str() {
                 "clone" => Derived::Clone, "default" => Derived::Default, "fmt" => Derived::Debug, "hash" => Derived::Hash,
-                "cmp" => Derived::Cmp, "partial_cmp" => Derived::PartialCmp, "eq" => Derived::Eq, m => bail!("dérivation de {m}"),
+                "cmp" => Derived::Cmp, "partial_cmp" => Derived::PartialCmp, "eq" => Derived::Eq, m => bail!("derive of {m}"),
             }),
             Either::Left(g) if g == f && !FunctionSignature::of(cx.db, f).has_body() => {
                 if method == "clone" { return derived(Derived::Clone); }
-                bail!("aucune implémentation de {method} pour {self_ty:?}")
+                bail!("no implementation of {method} for {self_ty:?}")
             }
             Either::Left(g) => return Ok(To::Inst(Inst::Fn(g, gargs))),
         }
     }
     if let ItemContainerId::ExternBlockId(_) = container { match fname.as_str() {
-        "panic_impl" => return crate::find::function(cx.db, LangCrateOrigin::Std, &["panicking", "panic_handler"]).map(|f| To::Inst(Inst::Fn(f, GenericArgs::empty()))).ok_or_else(|| "panic_handler introuvable".into()),
+        "panic_impl" => return crate::find::function(cx.db, LangCrateOrigin::Std, &["panicking", "panic_handler"]).map(|f| To::Inst(Inst::Fn(f, GenericArgs::empty()))).ok_or_else(|| "panic_handler not found".into()),
         "__rust_start_panic" => return Ok(To::Inst(Inst::StartPanic)),
         _ => {}
     } }
     let sig = FunctionSignature::of(cx.db, f);
     if FunctionSignature::is_intrinsic(cx.db, f) || matches!(container, ItemContainerId::ExternBlockId(_)) || !sig.has_body() { return Ok(To::Native(f, ga)); }
-    // Fonctions créées par `syscall!`, ou qui utilisent `dlsym!` : rust-analyzer perd les macros imbriquées.
+    // Functions created by `syscall!`, or that use `dlsym!`: rust-analyzer loses nested macros.
     if is_core() && (matches!(fname.as_str(), "min_stack_size" | "__cpuid" | "__cpuid_count" | "_xgetbv") || crate::find::made_by(cx.db, f, "syscall")) { return Ok(To::Native(f, ga)); }
-    // Appels système en assembleur, sans passer par la libc.
+    // System calls in assembly, without going through the libc.
     if crate::intrinsics::raw_syscall(&fname) && f.krate(cx.db).extra_data(cx.db).display_name.as_ref().is_some_and(|n| n.canonical_name().as_str() == "rustix") { return Ok(To::Native(f, ga)); }
     Ok(To::Inst(Inst::Fn(f, ga)))
 }
 
-/// Sauts qui referment une boucle : (origine, tête).
+/// Jumps that close a loop: (origin, head).
 fn back_edges(body: &Body<'_>) -> Vec<(Block, Block)> {
     let succ = |b: Block| { let mut v = vec![]; crate::elaborate::succ(&body.blocks[b as usize].term, |t| v.push(t)); v };
     let (mut state, mut out) = (vec![0u8; body.blocks.len()], vec![]);
@@ -299,9 +299,9 @@ fn back_edges(body: &Body<'_>) -> Vec<(Block, Block)> {
 struct Gen<'m, 'db> {
     m: &'m Machine<'db>, cx: &'m Cx<'db>, ga: GenericArgs<'db>,
     tys: Vec<Ty<'db>>, offs: Vec<u32>, ops: Vec<Op<'db>>,
-    /// Paniques des vérifications, et numéro du premier de leurs blocs.
+    /// Panics of the checks, and number of the first of their blocks.
     cold: Vec<(Check, u32, At)>, blocks: usize,
-    /// Registre qui reçoit la position de l'appelant (`#[track_caller]`).
+    /// Register that receives the location of the caller (`#[track_caller]`).
     caller: Option<u32>,
     owner: Option<hir_ty::InferBodyId<'db>>,
 }
@@ -310,13 +310,13 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
     let cx = &m.cx;
     for (want, got) in &body.same {
         let (want, got) = (cx.subst(*want, ga), cx.subst(*got, ga));
-        if cx.erase(want) != cx.erase(got) { bail!("types incohérents : {want:?} attendu, {got:?} trouvé"); }
+        if cx.erase(want) != cx.erase(got) { bail!("inconsistent types: expected {want:?}, found {got:?}"); }
     }
     let tys: Vec<Ty<'db>> = body.locals.iter().map(|t| cx.subst(*t, ga)).collect();
     let (mut at, mut align) = (0usize, 16usize);
     let mut offs = vec![];
     for t in &tys {
-        // Un registre au type non dimensionné ou inconnu n'est utilisable par aucune instruction atteinte.
+        // A register whose type is unsized or unknown cannot be used by any instruction that is reached.
         let (s, a) = match cx.layout(*t) { Ok(l) if l.is_sized() => (l.size.bytes_usize(), l.align.bytes() as usize), Ok(_) => (0, 1), Err(e) if matches!(t.kind(), TyKind::Error(_)) || offs.is_empty() => return Err(e), Err(_) => (0, 1) };
         align = align.max(a);
         at = at.next_multiple_of(a);
@@ -363,8 +363,8 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
     let mut locals: Vec<(u32, u32)> = g.offs.iter().enumerate().filter_map(|(i, o)| { let e = g.offs.get(i + 1).copied().or(caller).unwrap_or(at as u32); (e > *o).then_some((*o, e - o)) }).collect();
     locals.extend(caller.map(|c| (c, 8)));
     locals.sort();
-    // Le résultat d'une constante peut contenir l'adresse d'un de ses temporaires, que rustc prolonge alors sans fin :
-    // `&[NOM.as_str()]` dans une statique.
+    // The result of a constant can contain the address of one of its temporaries, which rustc then extends forever:
+    // `&[NAME.as_str()]` in a static.
     let keep = body.keep || matches!(inst, Inst::Const(..) | Inst::Static(_) | Inst::Inline(..)) && body.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(&s.rv, Rvalue::Addr(p) if !p.proj.iter().any(|p| matches!(p, Proj::Deref))));
     Ok(Code { keep, starts, locals, hits: Shared::new(0), stale: Shared::new(false), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![],
          ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
@@ -431,11 +431,11 @@ impl<'db> Gen<'_, 'db> {
                             let (i, next) = match t.kind() {
                                 TyKind::Tuple(ts) => { let i = n.parse::<usize>().map_err(|e| e.to_string())?; (i as u32, ts.as_slice()[i]) }
                                 TyKind::Adt(a, args) => {
-                                    let v: VariantId = match a.def_id() { hir_def::AdtId::StructId(s) => s.into(), hir_def::AdtId::UnionId(u) => u.into(), _ => bail!("offset_of! dans une énumération") };
-                                    let i = v.fields(self.cx.db).field(&crate::ty::name(n)).ok_or("champ d'offset_of! inconnu")?.into_raw().into_u32();
+                                    let v: VariantId = match a.def_id() { hir_def::AdtId::StructId(s) => s.into(), hir_def::AdtId::UnionId(u) => u.into(), _ => bail!("offset_of! in an enum") };
+                                    let i = v.fields(self.cx.db).field(&crate::ty::name(n)).ok_or("unknown offset_of! field")?.into_raw().into_u32();
                                     (i, self.cx.field_of(v, i, args))
                                 }
-                                k => bail!("offset_of! sur {k:?}"),
+                                k => bail!("offset_of! on {k:?}"),
                             };
                             off += self.field_off(t, None, i)?;
                             t = next;
@@ -478,7 +478,7 @@ impl<'db> Gen<'_, 'db> {
             Rvalue::Un(op, a) => { let (a, t) = self.val(a)?; let mut n = self.num(t)?; if t.is_bool() { n.size = 0; } Op::Un { op: *op, t: n, d, a } }
             Rvalue::Cast(k, a) => { let (a, t) = self.val(a)?; return self.cast(*k, d, dt, a, t); }
             Rvalue::Aggregate(None, os) if crate::coroutine::of(dt).is_some() => {
-                // Un futur jamais lancé : ses captures, et l'état 0.
+                // A future never started: its captures, and state 0.
                 let (up, at) = (self.cx.field_ty(dt, None, UPVARS)?, self.field_off(dt, None, UPVARS)?);
                 for (i, o) in os.iter().enumerate() {
                     let (s, t) = self.val(o)?;
@@ -502,7 +502,7 @@ impl<'db> Gen<'_, 'db> {
             }
             Rvalue::Union(i, o) => { let (s, t) = self.val(o)?; Op::Copy { d: Self::at(&d, self.field_off(dt, None, *i)?), s, n: self.cx.size(t)? } }
             Rvalue::Repeat(o) => {
-                let TyKind::Array(_, n) = dt.kind() else { bail!("répétition") };
+                let TyKind::Array(_, n) = dt.kind() else { bail!("repetition") };
                 let count = self.cx.len(n)? as usize;
                 if count == 0 { return Ok(()); }
                 let (s, t) = self.val(o)?;
@@ -526,12 +526,12 @@ impl<'db> Gen<'_, 'db> {
             Cast::FnPtr => {
                 let e = match from.kind() {
                     TyKind::FnDef(def, ga) => match def.0 {
-                        CallableDefId::FunctionId(f) => match resolve(self.cx, f, ga)? { To::Inst(i) => i, To::Native(f, _) => { let p = self.symbol(f)?; self.ops.push(Op::Copy { d, s: Val::C(p as u128), n: 8 }); return Ok(()); } _ => bail!("pointeur vers une fonction virtuelle") },
+                        CallableDefId::FunctionId(f) => match resolve(self.cx, f, ga)? { To::Inst(i) => i, To::Native(f, _) => { let p = self.symbol(f)?; self.ops.push(Op::Copy { d, s: Val::C(p as u128), n: 8 }); return Ok(()); } _ => bail!("pointer to a virtual function") },
                         CallableDefId::StructId(s) => self.ctor(s.into(), from)?,
                         CallableDefId::EnumVariantId(v) => self.ctor(v.into(), from)?,
                     },
                     TyKind::Closure(..) => Inst::ClosurePtr(from),
-                    k => bail!("pointeur de fonction depuis {k:?}"),
+                    k => bail!("function pointer from {k:?}"),
                 };
                 { let p = self.m.pointer(self.m.entry(e), || crate::ffi::sig_of(self.cx, to)); Op::Copy { d, s: Val::C(p as u128), n: 8 } }
             }
@@ -540,7 +540,7 @@ impl<'db> Gen<'_, 'db> {
                 let (f, t) = (self.num(from)?, self.num(to)?);
                 match (f.kind, t.kind) {
                     (Kind::Fat, Kind::Fat) => Op::Copy { d, s: a, n: 16 },
-                    // Un pointeur large perd ses métadonnées.
+                    // A wide pointer loses its metadata.
                     (Kind::Fat, _) => Op::Copy { d, s: a, n: t.size.min(8) as usize },
                     _ => Op::Conv { from: f, to: t, d, a },
                 }
@@ -550,7 +550,7 @@ impl<'db> Gen<'_, 'db> {
         Ok(())
     }
     fn ctor(&self, v: VariantId, f: Ty<'db>) -> Res<Inst<'db>> {
-        let sig = f.callable_sig(self.cx.it()).ok_or("signature de constructeur")?;
+        let sig = f.callable_sig(self.cx.it()).ok_or("constructor signature")?;
         Ok(Inst::Ctor(v, self.cx.open(sig).output()))
     }
     fn unsize(&mut self, d: Lp, to: Ty<'db>, a: Val, from: Ty<'db>) -> Res<()> {
@@ -562,10 +562,10 @@ impl<'db> Gen<'_, 'db> {
             return Ok(());
         }
         if let (TyKind::Pat(f, _), TyKind::Pat(t, _)) = (from.kind(), to.kind()) { return self.unsize(d, t, a, f); }
-        // Pointeur intelligent : même structure, un seul champ change.
+        // Smart pointer: same struct, a single field changes.
         let (TyKind::Adt(x, fa), TyKind::Adt(_, ta)) = (from.kind(), to.kind()) else { bail!("conversion {from:?} -> {to:?}") };
         let v = self.cx.variant(x.def_id(), None)?;
-        let Val::P(s) = a else { bail!("conversion d'une constante") };
+        let Val::P(s) = a else { bail!("conversion of a constant") };
         for i in 0..self.cx.field_count(v) {
             let (f, t) = (self.cx.field_of(v, i, fa), self.cx.field_of(v, i, ta));
             let n = self.cx.size(f)?;
@@ -584,7 +584,7 @@ impl<'db> Gen<'_, 'db> {
                 let i = self.cx.field_count(v) - 1;
                 self.meta(self.cx.field_of(v, i, fa), self.cx.field_of(v, i, ta))?
             }
-            _ => bail!("métadonnées de {from:?} vers {to:?}"),
+            _ => bail!("metadata from {from:?} to {to:?}"),
         })
     }
 
@@ -595,7 +595,7 @@ impl<'db> Gen<'_, 'db> {
             Term::Switch { op, cases, other } => { let (a, t) = self.val(op)?; Op::Switch { a, t: self.num(t)?, cases: cases.clone().into(), other: *other } }
             Term::Assert { cond, expected, check, target, unwind, at } => {
                 let a = self.val(cond)?.0;
-                // Deux blocs par vérification, ajoutés à la fin : l'appel qui panique, et sa suite impossible.
+                // Two blocks per check, added at the end: the call that panics, and its impossible continuation.
                 let fail = (self.blocks + 2 * self.cold.len()) as u32;
                 self.cold.push((*check, u(unwind), *at));
                 self.ops.push(Op::Assert { a, expected: *expected, fail });
@@ -603,7 +603,7 @@ impl<'db> Gen<'_, 'db> {
             }
             Term::Raise(o) => Op::Raise { a: self.val(o)?.0, unwind: NONE },
             Term::Return => Op::Return,
-            Term::Yield { .. } => bail!("suspension hors d'un futur"),
+            Term::Yield { .. } => bail!("suspension outside a future"),
             Term::Resume => Op::Resume,
             Term::Unreachable => Op::Unreachable,
             Term::Drop { place, target, unwind } => {
@@ -636,17 +636,17 @@ impl<'db> Gen<'_, 'db> {
                 match to {
                     To::Dyn => unreachable!(),
                     To::Panic(text) => {
-                        let f = self.cx.it().lang_items().Panic.ok_or("core::panicking::panic introuvable")?;
+                        let f = self.cx.it().lang_items().Panic.ok_or("core::panicking::panic not found")?;
                         let s = Val::C(self.m.leak(text.as_bytes()) as u128 | (text.len() as u128) << 64);
                         self.call_fn(f, vec![(s, 16)], next, unwind, *at);
                         return Ok(());
                     }
                     To::Inst(i) => {
                         if let Inst::Drop(t) = i {
-                            // `drop_in_place(p)` : la glue, ou celle de la vtable.
+                            // `drop_in_place(p)`: the glue, or that of the vtable.
                             if !self.cx.needs_drop(t) { self.ops.push(Op::Jump(next)); return Ok(()); }
                             if matches!(t.kind(), TyKind::Dynamic(..)) {
-                                let Val::P(p) = &args[0] else { bail!("drop_in_place d'une constante") };
+                                let Val::P(p) = &args[0] else { bail!("drop_in_place of a constant") };
                                 let mut steps = p.steps.to_vec(); steps.push(Step::DerefFat);
                                 self.ops.push(Op::DropAt { e: None, p: Lp { base: p.base, steps: steps.into() }, next, unwind });
                                 return Ok(());
@@ -679,9 +679,9 @@ impl<'db> Gen<'_, 'db> {
                         match intrinsics::native(self.m, &n, ga, &tys, dt)? {
                             Some(f) => { self.ops.push(Op::Native { f, args, sizes, d, ret, direct: intrinsics::direct(self.cx, &n, ga)? }); Op::Jump(next) }
                             None if sig.has_body() && FunctionSignature::is_intrinsic(self.cx.db, f) => Op::Call { e: self.m.entry(Inst::Fn(f, ga)), args, sizes, ret, d, next, unwind },
-                            // Instruction du processeur : seul son `link_name` la désigne.
+                            // Processor instruction: only its `link_name` identifies it.
                             None if let name = crate::find::symbol(self.cx.db, f, &n) && name.starts_with("llvm.") => {
-                                let Some(f) = crate::simd::sse(&name) else { bail!("instruction {name} non prise en charge") };
+                                let Some(f) = crate::simd::sse(&name) else { bail!("unsupported instruction {name}") };
                                 self.ops.push(Op::Native { f, args, sizes, d, ret, direct: None });
                                 Op::Jump(next)
                             }
@@ -701,7 +701,7 @@ impl<'db> Gen<'_, 'db> {
         Ok(())
     }
     fn symbol(&self, f: FunctionId) -> Res<usize> { self.m.extern_fn(f) }
-    /// Position donnée à un appel : celle de notre appelant si nous sommes `#[track_caller]`.
+    /// Location given to a call: that of our caller if we are `#[track_caller]`.
     fn location(&self, at: At) -> Val {
         match (self.caller, self.owner, at) {
             (Some(c), ..) => Val::P(Lp { base: c, steps: [].into() }),
@@ -717,7 +717,7 @@ impl<'db> Gen<'_, 'db> {
     fn panic_call(&mut self, check: Check, unwind: u32, at: At, next: u32) -> Res<()> {
         let slot = |l: Local| (Val::P(Lp { base: self.offs[l as usize], steps: [].into() }), 8);
         if let Check::Bounds(i, n) = check {
-            let f = self.cx.it().lang_items().PanicBoundsCheck.ok_or("panic_bounds_check introuvable")?;
+            let f = self.cx.it().lang_items().PanicBoundsCheck.ok_or("panic_bounds_check not found")?;
             let args = vec![slot(i), slot(n)];
             self.call_fn(f, args, next, unwind, at);
             return Ok(());
@@ -727,7 +727,7 @@ impl<'db> Gen<'_, 'db> {
             Check::NegOverflow => "neg_overflow", Check::DivZero => "div_by_zero", Check::RemZero => "rem_by_zero", Check::Resumed => "async_fn_resumed", Check::ResumedPanic => "async_fn_resumed_panic", Check::Bounds(..) => unreachable!(),
         };
         let name = format!("panic_const_{name}");
-        let f = crate::find::function(self.cx.db, LangCrateOrigin::Core, &["panicking", "panic_const", &name]).ok_or_else(|| format!("{name} introuvable"))?;
+        let f = crate::find::function(self.cx.db, LangCrateOrigin::Core, &["panicking", "panic_const", &name]).ok_or_else(|| format!("{name} not found"))?;
         self.call_fn(f, vec![], next, unwind, at);
         Ok(())
     }
@@ -739,46 +739,46 @@ impl<'db> Gen<'_, 'db> {
 pub fn field_off<'db>(cx: &Cx<'db>, t: Ty<'db>, v: Option<u32>, i: u32) -> Res<usize> {
     let l = cx.layout(t)?;
     Ok(match (&l.variants, v) {
-        (Variants::Multiple { variants, .. }, Some(v)) => variants[RustcEnumVariantIdx(v as usize)].field_offsets.iter().nth(i as usize).ok_or("champ hors du layout")?.bytes_usize(),
+        (Variants::Multiple { variants, .. }, Some(v)) => variants[RustcEnumVariantIdx(v as usize)].field_offsets.iter().nth(i as usize).ok_or("field outside the layout")?.bytes_usize(),
         _ => if (i as usize) < l.fields.count() { l.fields.offset(i as usize).bytes_usize() } else { 0 },
     })
 }
 
 impl std::fmt::Debug for Op<'_> {
     fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let u = |u: &u32| if *u == NONE { String::new() } else { format!(" déroule {u}") };
+        let u = |u: &u32| if *u == NONE { String::new() } else { format!(" unwind {u}") };
         match self {
             Op::Copy { d, s, n } => write!(o, "{d:?} = {s:?} ({n})"),
             Op::Addr { d, p, .. } => write!(o, "{d:?} = &{p:?}"),
             Op::Bin { op, d, a, b, t, .. } => write!(o, "{d:?} = {op:?}{} {a:?}, {b:?}", t.size),
             Op::Checked { op, d, f, a, b, .. } => write!(o, "{d:?}, {f:?} = {op:?}? {a:?}, {b:?}"),
-            Op::BytesEq { d, a, b, .. } => write!(o, "{d:?} = octets {a:?} == {b:?}"),
-            Op::Yield => write!(o, "cède"),
-            Op::Load { d, p, n } => write!(o, "{d:?} = atomique *{p:?} ({n})"),
-            Op::Store { p, s, n } => write!(o, "atomique *{p:?} = {s:?} ({n})"),
+            Op::BytesEq { d, a, b, .. } => write!(o, "{d:?} = bytes {a:?} == {b:?}"),
+            Op::Yield => write!(o, "yield"),
+            Op::Load { d, p, n } => write!(o, "{d:?} = atomic *{p:?} ({n})"),
+            Op::Store { p, s, n } => write!(o, "atomic *{p:?} = {s:?} ({n})"),
             Op::Un { op, d, a, .. } => write!(o, "{d:?} = {op:?} {a:?}"),
             Op::Conv { d, a, from, to } => write!(o, "{d:?} = {a:?} {from:?} -> {to:?}"),
             Op::Fatten { d, s, meta } => write!(o, "{d:?} = {s:?}, {meta}"),
             Op::Repeat { d, s, n, count } => write!(o, "{d:?} = [{s:?} ({n}); {count}]"),
-            Op::SetTag { d, variant, .. } => write!(o, "variante {d:?} = {variant}"),
-            Op::Variant { d, p, .. } => write!(o, "{d:?} = variante {p:?}"),
+            Op::SetTag { d, variant, .. } => write!(o, "variant {d:?} = {variant}"),
+            Op::Variant { d, p, .. } => write!(o, "{d:?} = variant {p:?}"),
             Op::Len { d, p, fixed } => write!(o, "{d:?} = len {p:?} {fixed:?}"),
-            Op::Jump(t) => write!(o, "saute {t}"),
-            Op::Loop(t) => write!(o, "boucle {t}"),
-            Op::Fast { f, k } => write!(o, "rapide {f:p} {k:?}"),
-            Op::FastBr { k, yes, no, .. } => write!(o, "rapide {k:?} ? {yes} : {no}"),
-            Op::FastOv { k, fail, .. } => write!(o, "rapide {k:?} sinon {fail}"),
-            Op::FastAssert { k, expected, fail, .. } => write!(o, "vérifie {k:?} == {expected} sinon {fail}"),
-            Op::Switch { a, cases, other, .. } => write!(o, "selon {a:?} {cases:?} sinon {other}"),
-            Op::Assert { a, expected, fail } => write!(o, "vérifie {a:?} == {expected} sinon {fail}"),
-            Op::Call { e, args, d, next, unwind, .. } => write!(o, "{d:?} = appel {} {args:?} -> {next}{}", e.code.get().map_or("?", |c| &c.name), u(unwind)),
-            Op::CallPtr { f, args, d, next, unwind, .. } => write!(o, "{d:?} = appel *{f:?} {args:?} -> {next}{}", u(unwind)),
-            Op::CallDyn(y) => write!(o, "{:?} = appel virtuel {:?} -> {}{}", y.d, y.args, y.next, u(&y.unwind)),
-            Op::DropAt { p, next, unwind, .. } => write!(o, "détruit {p:?} -> {next}{}", u(unwind)),
-            Op::Native { args, d, .. } => write!(o, "{d:?} = natif {args:?}"),
-            Op::Catch { next, .. } => write!(o, "attrape -> {next}"),
-            Op::Raise { a, unwind } => write!(o, "panique {a:?}{}", u(unwind)),
-            Op::Return => write!(o, "retour"), Op::Resume => write!(o, "poursuit"), Op::Unreachable => write!(o, "inatteignable"), Op::Tick(b) => write!(o, "tour {b}"), Op::Jit { entry, .. } => write!(o, "machine {entry}"), Op::Failed => write!(o, "échec"), Op::Trap(m) => write!(o, "erreur {m}"),
+            Op::Jump(t) => write!(o, "jump {t}"),
+            Op::Loop(t) => write!(o, "loop {t}"),
+            Op::Fast { f, k } => write!(o, "fast {f:p} {k:?}"),
+            Op::FastBr { k, yes, no, .. } => write!(o, "fast {k:?} ? {yes} : {no}"),
+            Op::FastOv { k, fail, .. } => write!(o, "fast {k:?} else {fail}"),
+            Op::FastAssert { k, expected, fail, .. } => write!(o, "check {k:?} == {expected} else {fail}"),
+            Op::Switch { a, cases, other, .. } => write!(o, "switch {a:?} {cases:?} else {other}"),
+            Op::Assert { a, expected, fail } => write!(o, "check {a:?} == {expected} else {fail}"),
+            Op::Call { e, args, d, next, unwind, .. } => write!(o, "{d:?} = call {} {args:?} -> {next}{}", e.code.get().map_or("?", |c| &c.name), u(unwind)),
+            Op::CallPtr { f, args, d, next, unwind, .. } => write!(o, "{d:?} = call *{f:?} {args:?} -> {next}{}", u(unwind)),
+            Op::CallDyn(y) => write!(o, "{:?} = virtual call {:?} -> {}{}", y.d, y.args, y.next, u(&y.unwind)),
+            Op::DropAt { p, next, unwind, .. } => write!(o, "drop {p:?} -> {next}{}", u(unwind)),
+            Op::Native { args, d, .. } => write!(o, "{d:?} = native {args:?}"),
+            Op::Catch { next, .. } => write!(o, "catch -> {next}"),
+            Op::Raise { a, unwind } => write!(o, "panic {a:?}{}", u(unwind)),
+            Op::Return => write!(o, "return"), Op::Resume => write!(o, "resume"), Op::Unreachable => write!(o, "unreachable"), Op::Tick(b) => write!(o, "turn {b}"), Op::Jit { entry, .. } => write!(o, "machine {entry}"), Op::Failed => write!(o, "failure"), Op::Trap(m) => write!(o, "error {m}"),
         }
     }
 }

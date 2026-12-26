@@ -1,4 +1,4 @@
-//! Corps que Rust ne décrit pas dans une source : glue de destruction, appels de fermetures, `derive`.
+//! Bodies that Rust does not describe in a source: drop glue, closure calls, `derive`.
 use hir_def::{AdtId, CallableDefId, FunctionId, VariantId, expr_store::ExpressionStore};
 use hir_ty::{InferenceResult, next_solver::{GenericArgs, Ty, TyKind}};
 use rustc_type_ir::{ClosureKind, inherent::{GenericArgs as _, IntoKind, Ty as _}};
@@ -11,7 +11,7 @@ impl<'db> B<'_, 'db> {
     fn local(&mut self, t: Ty<'db>) -> Local { self.b.locals.push(t); self.b.locals.len() as Local - 1 }
     fn block(&mut self, stmts: Vec<Stmt<'db>>, term: Term<'db>) -> Block { self.b.blocks.push(Bb { stmts, term }); self.b.blocks.len() as Block - 1 }
     fn call(&mut self, func: Callee<'db>, args: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>) -> Block { self.block(vec![], Term::Call { func, args, dest, target, unwind, at: None }) }
-    /// `f(&p)` puis `target`.
+    /// `f(&p)` then `target`.
     fn call_ref(&mut self, func: Callee<'db>, p: &Place, ty: Ty<'db>, more: Vec<Operand<'db>>, dest: Place, target: Block, unwind: Option<Block>) -> Block {
         let r = self.local(self.cx.mk_ref(ty));
         let mut args = vec![Operand::Copy(r.into())];
@@ -50,23 +50,23 @@ fn variants<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Vec<(Option<u32>, Option<Varia
         TyKind::Tuple(ts) => vec![(None, None, ts.len() as u32)],
         TyKind::Closure(_, a) => vec![(None, None, a.as_closure().upvar_tys().len() as u32)],
         TyKind::CoroutineClosure(_, a) => vec![(None, None, a.as_coroutine_closure().upvar_tys().len() as u32)],
-        k => bail!("structure de {k:?}"),
+        k => bail!("struct of {k:?}"),
     })
 }
 
-/// Corps de l'instance, ou `None` si elle vient d'une source.
+/// Body of the instance, or `None` if it comes from a source.
 pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
     let new = |ret: Ty<'db>, args: &[Ty<'db>]| {
         let mut locals = vec![ret];
         locals.extend(args);
-        // Le bloc 0 est l'entrée : il est rempli à la fin.
+        // Block 0 is the entry: it is filled at the end.
         B { cx, b: Body { locals, args: args.len(), blocks: vec![Bb { stmts: vec![], term: Term::Unreachable }], same: vec![], keep: false } }
     };
     let mut b;
     match *inst {
         Inst::Fn(..) | Inst::Closure(..) | Inst::Poll(..) | Inst::Const(..) | Inst::Static(_) | Inst::Inline(..) => return Ok(None),
         Inst::Ctor(v, ty) => {
-            let TyKind::Adt(_, args) = ty.kind() else { bail!("constructeur") };
+            let TyKind::Adt(_, args) = ty.kind() else { bail!("constructor") };
             let n = cx.field_count(v);
             b = new(ty, &(0..n).map(|i| cx.field_of(v, i, args)).collect::<Vec<_>>());
             b.b.blocks[0] = Bb { stmts: vec![set(RET, Rvalue::Aggregate(Some(v), (1..=n).map(|l| Operand::Move(l.into())).collect()))], term: Term::Return };
@@ -82,12 +82,12 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                 match ty.kind() {
                     TyKind::Adt(a, args) => {
                         let user = |b: &mut B<'_, 'db>, target, unwind| -> Res<Block> {
-                            let Some(f) = drop_impl else { bail!("Drop introuvable") };
+                            let Some(f) = drop_impl else { bail!("Drop not found") };
                             let u = b.local(cx.unit());
                             Ok(b.call_ref(Callee::Fn(f, GenericArgs::new_from_slice(&[ty.into()])), &p, ty, vec![], u.into(), target, unwind))
                         };
                         if ty.is_box() {
-                            // Le contenu, puis la mémoire.
+                            // The content, then the memory.
                             let (free, pad) = (user(&mut b, done, Some(resume))?, user(&mut b, resume, None)?);
                             b.ladder(&[p.then(Proj::Deref)], free, Some(pad))
                         } else {
@@ -120,14 +120,14 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                         let head = b.lt_loop(i, n, &p, done, Some(pad));
                         b.block(vec![set(i, Rvalue::Use(Operand::Const(Const::Bits(0), ut))), set(n, Rvalue::Len(p.clone()))], Term::Goto(head))
                     }
-                    k => bail!("glue de destruction pour {k:?}"),
+                    k => bail!("drop glue for {k:?}"),
                 }
             };
             b.b.blocks[0].term = Term::Goto(entry);
         }
         Inst::CallShim { self_ty, args, ret, by_value } => {
             b = new(ret, &[if by_value { self_ty } else { cx.mk_ref(self_ty) }, args]);
-            let TyKind::Tuple(ts) = args.kind() else { bail!("arguments de fermeture") };
+            let TyKind::Tuple(ts) = args.kind() else { bail!("closure arguments") };
             let ops: Vec<Operand<'db>> = (0..ts.len() as u32).map(|i| Operand::Move(Place::from(2).then(Proj::Field(None, i)))).collect();
             let this = if by_value { Place::from(1) } else { Place::from(1).then(Proj::Deref) };
             let done = b.block(vec![], Term::Return);
@@ -146,7 +146,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                         all.extend(ops);
                         b.b.blocks[0].term = Term::Call { func, args: all, dest: RET.into(), target: done, unwind: None, at: None };
                     } else if by_value {
-                        // `call_once` sur une fermeture qui prend `&self` : on la détruit après l'appel.
+                        // `call_once` on a closure that takes `&self`: it is dropped after the call.
                         let resume = b.block(vec![], Term::Resume);
                         let (after, pad) = (b.block(vec![], Term::Drop { place: 1.into(), target: done, unwind: Some(resume) }), b.block(vec![], Term::Drop { place: 1.into(), target: resume, unwind: None }));
                         let e = b.call_ref(func, &1.into(), self_ty, ops, RET.into(), after, Some(pad));
@@ -158,7 +158,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                     }
                 }
                 TyKind::CoroutineClosure(id, a) => {
-                    // L'appel ne fait que créer le futur : les paramètres, puis ce que son corps prend à la fermeture.
+                    // The call only creates the future: the parameters, then what its body takes from the closure.
                     let mut all = ops;
                     let mut stmts = vec![];
                     if by_value && a.as_coroutine_closure().kind() != ClosureKind::FnOnce {
@@ -179,7 +179,7 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                                 stmts.push(set(r, Rvalue::Addr(from)));
                                 all.push(Operand::Copy(r.into()));
                             } else {
-                                if by_value && !p.by_ref && !whole { bail!("fermeture async consommée en partie"); }
+                                if by_value && !p.by_ref && !whole { bail!("partially consumed async closure"); }
                                 all.push(Operand::Move(from));
                             }
                         }
@@ -187,13 +187,13 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
                     stmts.push(set(RET, Rvalue::Aggregate(None, all)));
                     b.b.blocks[0] = Bb { stmts, term: Term::Return };
                 }
-                k => bail!("appel de {k:?}"),
+                k => bail!("call of {k:?}"),
             }
         }
         Inst::ClosurePtr(ty) => {
-            let TyKind::Closure(id, a) = ty.kind() else { bail!("fermeture attendue") };
+            let TyKind::Closure(id, a) = ty.kind() else { bail!("closure expected") };
             let sig = cx.open(a.as_closure().sig());
-            let TyKind::Tuple(ts) = sig.inputs()[0].kind() else { bail!("signature de fermeture") };
+            let TyKind::Tuple(ts) = sig.inputs()[0].kind() else { bail!("closure signature") };
             b = new(sig.output(), ts.as_slice());
             let done = b.block(vec![], Term::Return);
             let this = b.local(ty);
@@ -205,9 +205,9 @@ pub fn body<'db>(cx: &Cx<'db>, inst: &Inst<'db>) -> Res<Option<Body<'db>>> {
             b.b.blocks[0].term = Term::Goto(e);
         }
         Inst::StartPanic => {
-            let take = crate::find::trait_method(cx.db, base_db::LangCrateOrigin::Alloc, &["panicking", "PanicPayload"], "take_box").ok_or("PanicPayload introuvable")?;
+            let take = crate::find::trait_method(cx.db, base_db::LangCrateOrigin::Alloc, &["panicking", "PanicPayload"], "take_box").ok_or("PanicPayload not found")?;
             let sig = cx.db.callable_item_signature(CallableDefId::FunctionId(take)).instantiate_identity().skip_norm_wip();
-            let object = cx.panic_payload().ok_or("type de PanicPayload")?;
+            let object = cx.panic_payload().ok_or("type of PanicPayload")?;
             let any = cx.open(sig).output();
             b = new(Ty::new_uint(cx.it(), rustc_type_ir::UintTy::U32), &[cx.mk_ref(object)]);
             let payload = b.local(any);
@@ -227,7 +227,7 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
     let this = Place::from(1).then(Proj::Deref);
     let other = Place::from(2).then(Proj::Deref);
     let done = b.block(vec![], Term::Return);
-    // La même méthode, sur un champ.
+    // The same method, on a field.
     let on = |t: Ty<'db>| {
         let n = if matches!(k, Derived::Eq | Derived::PartialCmp) { 2 } else { 1 };
         Callee::Fn(f, GenericArgs::new_from_iter(args.iter().enumerate().map(|(i, a)| if i < n { t.into() } else { a })))
@@ -266,7 +266,7 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                 next
             }
             Derived::Cmp | Derived::PartialCmp => {
-                // `Equal` est la variante 1 d'`Ordering`, `Some` la variante 1 d'`Option`.
+                // `Equal` is variant 1 of `Ordering`, `Some` is variant 1 of `Option`.
                 let some = Place::from(RET).then(Proj::Field(Some(1), 0));
                 let ordering = if k == Derived::Cmp { ret } else { cx.field_ty(ret, Some(1), 0)? };
                 let mut next = b.block(ordering_value(cx, k, ret, ordering, 1)?, Term::Return);
@@ -285,10 +285,10 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                 next
             }
             Derived::Debug => {
-                // `f.debug_struct_fields_finish(nom, &[champs], &[&dyn Debug])`, ou seulement le nom.
-                let TyKind::Ref(_, fmt, _) = sig.inputs()[1].kind() else { bail!("Formatter attendu") };
-                let TyKind::Adt(fmt, _) = fmt.kind() else { bail!("Formatter attendu") };
-                let method = |m: &str| crate::find::inherent(cx.db, fmt.def_id(), m).ok_or_else(|| format!("Formatter::{m} introuvable"));
+                // `f.debug_struct_fields_finish(name, &[fields], &[&dyn Debug])`, or only the name.
+                let TyKind::Ref(_, fmt, _) = sig.inputs()[1].kind() else { bail!("Formatter expected") };
+                let TyKind::Adt(fmt, _) = fmt.kind() else { bail!("Formatter expected") };
+                let method = |m: &str| crate::find::inherent(cx.db, fmt.def_id(), m).ok_or_else(|| format!("Formatter::{m} not found"));
                 let text = |s: &str, t| Operand::Const(Const::Str(s.as_bytes().into()), t);
                 let str_ref = cx.mk_ref(Ty::new(it, TyKind::Str));
                 let title = match id { Some(v) => variant_name(cx, v), None => String::new() };
@@ -297,19 +297,19 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
                 if fields.is_empty() {
                     b.block(vec![], Term::Call { func: Callee::Fn(method("write_str")?, GenericArgs::empty()), args: vec![Operand::Copy(2.into()), text(&title, str_ref)], dest: RET.into(), target: done, unwind: None, at: None })
                 } else {
-                    // Depuis Rust 1.101, une seule fonction, où les noms des champs suivent le titre : "Point x y".
+                    // Since Rust 1.101, a single function, where the field names follow the title: "Point x y".
                     let old = method("debug_tuple_fields_finish");
                     let split = !tuple && old.is_ok();
                     let title = if tuple || split { title } else { format!("{title} {}", names.join(" ")) };
                     let f = match old { Ok(f) if tuple => f, _ => method("debug_struct_fields_finish")? };
                     let fsig = cx.open(cx.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate_identity().skip_norm_wip());
-                    let TyKind::Ref(_, values, _) = fsig.inputs()[if split { 3 } else { 2 }].kind() else { bail!("signature de {title}") };
-                    let TyKind::Slice(dynamic) = values.kind() else { bail!("signature de {title}") };
+                    let TyKind::Ref(_, values, _) = fsig.inputs()[if split { 3 } else { 2 }].kind() else { bail!("signature of {title}") };
+                    let TyKind::Slice(dynamic) = values.kind() else { bail!("signature of {title}") };
                     let array = |t: Ty<'db>| Ty::new_array(it, t, fields.len() as u64);
                     let mut stmts = vec![];
                     let mut items = vec![];
                     for (p, _, t) in &fields {
-                        // Une référence de plus : le champ peut ne pas être dimensionné.
+                        // One more reference: the field may be unsized.
                         let (r, rr, o) = (b.local(cx.mk_ref(*t)), b.local(cx.mk_ref(cx.mk_ref(*t))), b.local(dynamic));
                         stmts.extend([set(r, Rvalue::Addr(p.clone())), set(rr, Rvalue::Addr(r.into())), set(o, Rvalue::Cast(Cast::Unsize, Operand::Copy(rr.into())))]);
                         items.push(Operand::Copy(o.into()));
@@ -332,7 +332,7 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
     if k == Derived::Default {
         let TyKind::Adt(a, _) = ty.kind() else { bail!("derive(Default)") };
         let AdtId::EnumId(e) = a.def_id() else { bail!("derive(Default)") };
-        let v = crate::find::default_variant(cx.db, e).ok_or("variante par défaut introuvable")?;
+        let v = crate::find::default_variant(cx.db, e).ok_or("default variant not found")?;
         b.b.blocks[0].term = Term::Goto(cases[v as usize].1);
         return Ok(b);
     }
@@ -361,12 +361,12 @@ fn derive<'a, 'db>(cx: &'a Cx<'db>, k: Derived, f: FunctionId, ty: Ty<'db>, args
     Ok(b)
 }
 
-/// `Ordering` numéro `i`, éventuellement dans `Some`.
+/// `Ordering` number `i`, possibly in `Some`.
 fn ordering_value<'db>(cx: &Cx<'db>, k: Derived, ret: Ty<'db>, ordering: Ty<'db>, i: u32) -> Res<Vec<Stmt<'db>>> {
-    let adt = |t: Ty<'db>| match t.kind() { TyKind::Adt(a, _) => Ok(a.def_id()), k => Err(format!("Ordering attendu, pas {k:?}")) };
+    let adt = |t: Ty<'db>| match t.kind() { TyKind::Adt(a, _) => Ok(a.def_id()), k => Err(format!("Ordering expected, not {k:?}")) };
     let v = cx.variant(adt(ordering)?, Some(i))?;
     if k == Derived::Cmp { return Ok(vec![set(RET, Rvalue::Aggregate(Some(v), vec![]))]); }
-    // On écrit la charge utile à sa place, puis `Some` autour d'elle.
+    // The payload is written in its place, then `Some` around it.
     let some = cx.variant(adt(ret)?, Some(1))?;
     let bits = [0xffu128, 0, 1][i as usize];
     Ok(vec![set(RET, Rvalue::Aggregate(Some(some), vec![Operand::Const(Const::Bits(bits), ordering)]))])

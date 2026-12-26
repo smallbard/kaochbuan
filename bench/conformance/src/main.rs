@@ -1,5 +1,5 @@
-//! Résultats natifs de référence : « nom panic » ou « nom v0 v1 ... ».
-//! Avec `speed` : « nom résultat ns », temps CPU minimal d'un appel.
+//! Native reference results: "name panic" or "name v0 v1 ...".
+//! With `speed`: "name result ns", minimum CPU time of a call.
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("speed") { return speed(); }
     std::panic::set_hook(Box::new(|_| ()));
@@ -13,7 +13,7 @@ fn main() {
 
 fn speed() {
     for (name, f) in conformance::speed::ALL {
-        // Assez d'appels par mesure pour que l'horloge soit précise.
+        // Enough calls per measurement for the clock to be precise.
         let time = |n: u32| { let t = cpu(); for _ in 0..n { std::hint::black_box(f()); } cpu() - t };
         let mut n = 1;
         while time(n) < 500_000 { n *= 2; }
@@ -22,7 +22,7 @@ fn speed() {
     }
 }
 
-/// Temps CPU du thread en ns : insensible aux autres programmes, sauf par le cache et la fréquence.
+/// CPU time of the thread in ns: insensitive to other programs, except through the cache and the frequency.
 fn cpu() -> u64 {
     #[repr(C)]
     struct Ts { s: i64, n: i64 }

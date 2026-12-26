@@ -1,4 +1,4 @@
-//! Le client : transmet la demande, le terminal et les signaux, puis rend le code de sortie du programme.
+//! The client: forwards the request, the terminal and the signals, then returns the exit code of the program.
 use std::{io::Read, os::{fd::AsRawFd, unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt}}, process::{Command, Stdio}, time::{Duration, Instant}};
 
 use anyhow::{Context, bail};
@@ -14,17 +14,17 @@ fn connect() -> anyhow::Result<UnixStream> {
     let end = Instant::now() + Duration::from_secs(10);
     let mut child = None;
     loop {
-        // Un service qui s'arrête tient encore son verrou un instant : le nouveau renonce alors, et on recommence.
+        // A service that is stopping still holds its lock for a moment: the new one then gives up, and we start over.
         if child.as_mut().is_none_or(|c: &mut std::process::Child| !matches!(c.try_wait(), Ok(None))) {
             let mut c = Command::new(std::env::current_exe()?);
             c.arg("service").current_dir("/").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
-            // Détaché du terminal : il survit à ce client.
+            // Detached from the terminal: it outlives this client.
             unsafe { c.pre_exec(|| { libc::setsid(); Ok(()) }); }
-            child = Some(c.spawn().context("lancement du service")?);
+            child = Some(c.spawn().context("starting the service")?);
         }
         std::thread::sleep(Duration::from_millis(5));
         if let Ok(s) = UnixStream::connect(&path) { return Ok(s); }
-        if Instant::now() > end { bail!("le service ne répond pas, voir {}", cache().join("service.log").display()); }
+        if Instant::now() > end { bail!("the service does not answer, see {}", cache().join("service.log").display()); }
     }
 }
 
@@ -36,17 +36,17 @@ pub fn run(o: &Options, args: &[String]) -> anyhow::Result<i32> {
     f.extend(std::env::vars_os().map(|(k, v)| [k.as_bytes(), b"=", v.as_bytes()].concat()));
     loop { if let Some(code) = talk(&f, &[0, 1, 2])? { return Ok(code); } }
 }
-/// `list` et `stop`. Sans service, il n'y a rien à dire.
+/// `list` and `stop`. Without a service, there is nothing to say.
 pub fn ask(verb: &str) -> anyhow::Result<i32> {
-    if UnixStream::connect(socket()).is_err() { eprintln!("[kaochbuan] aucun service"); return Ok(0); }
+    if UnixStream::connect(socket()).is_err() { eprintln!("[kaochbuan] no service"); return Ok(0); }
     loop { if let Some(code) = talk(&[verb.into(), stamp().into()], &[])? { return Ok(code); } }
 }
 
-/// `None` : à redemander.
+/// `None`: ask again.
 fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
     let mut conn = connect()?;
     if send(&conn, fields, fds).is_err() { std::thread::sleep(Duration::from_millis(20)); return Ok(None); }
-    // Reçus comme des données, les signaux destinés au programme lui sont transmis.
+    // Received as data, the signals meant for the program are forwarded to it.
     let signals = unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -64,7 +64,7 @@ fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
             match pid {
                 Some(p) if s == libc::SIGTSTP => unsafe { libc::kill(p, libc::SIGSTOP); libc::raise(libc::SIGSTOP); libc::kill(p, libc::SIGCONT); },
                 Some(p) => unsafe { libc::kill(p, s); },
-                // Pas encore de programme : c'est le client que l'on arrête.
+                // No program yet: the client is what gets stopped.
                 None if matches!(s, libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT) => return Ok(Some(128 + s)),
                 None => {}
             }
@@ -72,7 +72,7 @@ fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
         if !ready.contains(&conn.as_raw_fd()) { continue; }
         let mut b = [0; 4096];
         let n = conn.read(&mut b).unwrap_or(0);
-        if n == 0 { bail!("la base s'est arrêtée, voir {}", cache().join("service.log").display()); }
+        if n == 0 { bail!("the base stopped, see {}", cache().join("service.log").display()); }
         text.extend(&b[..n]);
         while let Some(i) = text.iter().position(|b| *b == b'\n') {
             let line = String::from_utf8_lossy(&text.drain(..=i).collect::<Vec<_>>()).trim_end().replace('\u{1f}', "\n");
@@ -82,7 +82,7 @@ fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
                 "note" => if fds.is_empty() { println!("{rest}") } else { eprintln!("[kaochbuan] {rest}") },
                 "exit" => return Ok(Some(rest.parse().unwrap_or(1))),
                 "signal" => unsafe {
-                    // Le shell doit voir la même fin que celle du programme, sans second fichier `core`.
+                    // The shell must see the same end as the program's, without a second `core` file.
                     let s = rest.parse().unwrap_or(libc::SIGKILL);
                     libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 });
                     libc::signal(s, libc::SIG_DFL);
@@ -92,7 +92,7 @@ fn talk(fields: &[Vec<u8>], fds: &[i32]) -> anyhow::Result<Option<i32>> {
                     libc::raise(s);
                     return Ok(Some(128 + s));
                 },
-                "again" => { if !rest.is_empty() { eprintln!("[kaochbuan] redémarrage : {rest}"); } return Ok(None); }
+                "again" => { if !rest.is_empty() { eprintln!("[kaochbuan] restarting: {rest}"); } return Ok(None); }
                 "stale" => { std::thread::sleep(Duration::from_millis(20)); return Ok(None); }
                 "error" => bail!("{rest}"),
                 _ => {}

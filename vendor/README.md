@@ -1,7 +1,7 @@
 # Patched copies of rust-analyzer
 
 Crates from rust-analyzer 2026-12-21 (commit `93f4803`), without their tests, wired in through `[patch]` in `Cargo.toml`. To
-be redone at each version change; `grep -rn "kaochbuan :" vendor` shows the fixes.
+be redone at each version change; `grep -rn "kaochbuan:" vendor` shows the fixes.
 
 | Crate | Fix |
 |---|---|

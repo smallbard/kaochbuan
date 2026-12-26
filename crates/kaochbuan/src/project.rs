@@ -1,4 +1,4 @@
-//! Chargement d'un projet Cargo dans rust-analyzer, et retouches de ses sources.
+//! Loading a Cargo project in rust-analyzer, and touch-ups of its sources.
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering::Relaxed}, time::{Duration, Instant}};
 
 use base_db::{Crate, CrateGraphBuilder, CrateWorkspaceData, TargetKind, all_crates, LibraryRoots, LocalRoots, ProcMacroLoadingError, SourceDatabase, SourceRoot, SourceRootId, relevant_crates};
@@ -11,43 +11,43 @@ use crate::macros::Server;
 use vfs::{AbsPath, AbsPathBuf, file_set::FileSet, loader::{Directories, Entry}};
 use syntax::{AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, TextRange, ast::{self, HasAttrs}};
 
-/// Ce que tous les projets partagent sur le disque : `KAO_CACHE`, ou `~/.cache/kaochbuan`.
+/// What all projects share on the disk: `KAO_CACHE`, or `~/.cache/kaochbuan`.
 pub fn cache() -> PathBuf {
     let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("KAO_CACHE").or_else(|| Some(var("XDG_CACHE_HOME").or_else(|| Some(var("HOME")?.join(".cache")))?.join("kaochbuan"))).unwrap_or_else(|| std::env::temp_dir().join("kaochbuan"))
 }
-/// Scripts de construction et macros compilés pour nous. Commun à tous les projets : une dépendance n'y est compilée
-/// qu'une fois, et y garde le même `OUT_DIR` d'un worktree à l'autre.
+/// Build scripts and macros compiled for us. Shared by all projects: a dependency is compiled there
+/// only once, and keeps the same `OUT_DIR` from one worktree to another.
 pub fn cargo_dir() -> PathBuf { cache().join("cargo") }
 
-/// Analyse le worktree `to` comme une modification de `from`, dont les fichiers gardent leur nom.
+/// Analyzes the worktree `to` as a modification of `from`, whose files keep their name.
 pub fn alias(dirs: Option<(PathBuf, PathBuf)>) { *hir_expand::REAL.write().unwrap_or_else(|e| e.into_inner()) = dirs; }
 pub use hir_expand::{digest, logical, moved, real};
-/// Fichiers inclus par le code (`include_str!`…), et l'empreinte de ce qui y a été lu.
+/// Files included by the code (`include_str!`…), and the digest of what was read there.
 pub fn all_included() -> Vec<(PathBuf, u64)> { hir_expand::INCLUDED.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, h)| (p.clone(), *h)).collect() }
 
-/// Un projet chargé, que l'on peut remplacer par un autre : fichiers, racines et crates communs gardent leur identité,
-/// donc tout ce qui en a été déduit. Sans thread une fois chargé, il supporte un `fork`.
+/// A loaded project, which can be replaced by another: shared files, roots and crates keep their identity,
+/// and so does everything derived from them. Without threads once loaded, it supports a `fork`.
 pub struct Front {
     pub db: RootDatabase,
     pub vfs: vfs::Vfs,
-    /// Dossiers de dépendances déjà lus : leur contenu ne change pas.
+    /// Dependency folders already read: their content does not change.
     read: HashSet<AbsPathBuf>,
     roots: HashMap<(bool, Vec<Vec<u8>>), (SourceRootId, SourceRoot)>,
     rooted: HashMap<vfs::FileId, SourceRootId>,
-    /// Crates que le dernier projet voit exactement comme le précédent.
+    /// Crates that the last project sees exactly like the previous one.
     pub kept: HashSet<Crate>,
     pub workspace: PathBuf,
-    /// Paquets locaux, et s'ils ont un script de construction.
+    /// Local packages, and whether they have a build script.
     pub packages: Vec<(PathBuf, bool)>,
-    /// Dossiers des sources locales.
+    /// Folders of the local sources.
     pub local: Vec<PathBuf>,
 }
 
-/// Durées : `cargo metadata`, scripts de construction, lecture, graphe.
+/// Durations: `cargo metadata`, build scripts, reading, graph.
 pub type Times = [Duration; 4];
 
-/// Même périmètre que `cargo build` : ni tests, ni cibles annexes.
+/// Same scope as `cargo build`: neither tests nor side targets.
 pub fn load(project: &Path) -> anyhow::Result<Front> { let mut f = Front::default(); f.open(project)?; Ok(f) }
 
 impl Default for Front {
@@ -86,7 +86,7 @@ impl Front {
         }
         let mut seen = HashSet::new();
         for (p, text) in read(&dirs) { let p = known_as(&p); seen.insert(p.clone()); self.vfs.set_file_contents(p.into(), Some(text)); }
-        // Vu comme une modification d'un autre worktree, celui-ci peut avoir des fichiers en moins.
+        // Seen as a modification of another worktree, this one can have fewer files.
         if let Some((from, _)) = &*hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()) {
             let gone: Vec<_> = self.vfs.iter().filter(|(f, p)| self.vfs.exists(*f) && p.as_path().is_some_and(|p| Path::new(p.as_str()).starts_with(from) && !seen.contains(p) && !real(p.as_ref()).exists())).map(|(_, p)| p.clone()).collect();
             for p in gone { self.vfs.set_file_contents(p, None); }
@@ -112,7 +112,7 @@ impl Front {
         let server = match ws.find_sysroot_proc_macro_srv() {
             Some(Ok(p)) => Ok(std::sync::Arc::new(Server { path: p, env: config.extra_env.clone(), version: ws.toolchain.clone() })),
             Some(Err(e)) => Err(e.to_string()),
-            None => Err("pas de serveur de macros".into()),
+            None => Err("no macro server".into()),
         }.map_err(|e| ProcMacroLoadingError::ProcMacroSrvError(e.into()));
         let macros = macros.into_iter().map(|(k, p)| (k, p.and_then(|(_, p)| crate::macros::load(server.as_ref().map_err(Clone::clone)?, &p)))).collect();
         let facts = |db: &RootDatabase| -> HashMap<Crate, _> { all_crates(db).iter().map(|k| (*k, (k.data(db).clone(), k.extra_data(db).clone(), k.cfg_options(db).clone(), k.env(db).clone()))).collect() };
@@ -121,8 +121,8 @@ impl Front {
         change.set_crate_graph(graph);
         change.set_proc_macros(macros);
         self.db.apply_change(change);
-        // Une dépendance ne bouge pas quand un autre worktree change le graphe : sans cela, tout ce qui en est déduit
-        // serait revérifié, donc recopié dans chaque session.
+        // A dependency does not move when another worktree changes the graph: otherwise, everything derived from it
+        // would be verified again, hence copied in each session.
         for k in all_crates(&self.db).iter().copied() {
             if before.contains_key(&k) || k.data(&self.db).origin.is_local() { continue; }
             let db = &mut self.db;
@@ -138,16 +138,16 @@ impl Front {
         let after = facts(&self.db);
         self.kept.clear();
         let touched = self.crates_of(&edited.into_iter().filter(|f| self.vfs.exists(*f)).collect::<Vec<_>>());
-        // Les dépendances viennent avant les crates qui les utilisent.
+        // The dependencies come before the crates that use them.
         for k in all_crates(&self.db).iter() {
             let new = &after[k];
             if !touched.contains(k) && before.get(k).is_some_and(|old| old.0 == new.0 && old.1 == new.1 && old.2 == new.2 && old.3 == new.3) && new.0.dependencies.iter().all(|d| self.kept.contains(&d.crate_id)) { self.kept.insert(*k); }
         }
         Ok([metadata, built, reading, lap()])
     }
-    /// Refait les macros des crates de ces paquets : elles ont pu lire un fichier qui a changé. Même chose pour les crates
-    /// qui demandent leur dossier, dont le nom n'est plus vrai.
-    /// Rend ces crates.
+    /// Redoes the macros of the crates of these packages: they may have read a file that changed. Same thing for the crates
+    /// that ask for their folder, whose name is no longer true.
+    /// Returns these crates.
     pub fn refresh_macros(&mut self, packages: &HashSet<PathBuf>, moved: bool) -> Vec<Crate> {
         let db = &self.db;
         let dir = |k: &Crate| k.env(db).get("CARGO_MANIFEST_DIR").map(PathBuf::from);
@@ -165,23 +165,23 @@ impl Front {
         }
         old
     }
-    /// Crates qui contiennent un de ces fichiers.
+    /// Crates that contain one of these files.
     pub fn crates_of(&self, files: &[vfs::FileId]) -> HashSet<Crate> { files.iter().flat_map(|f| relevant_crates(&self.db, *f).iter().copied()).collect() }
     pub fn locals(&self) -> HashSet<Crate> { all_crates(&self.db).iter().copied().filter(|k| k.data(&self.db).origin.is_local()).collect() }
-    /// Toutes les crates, sauf celles-ci et celles qui en dépendent.
+    /// All the crates, except these and those that depend on them.
     pub fn without(&self, touched: &HashSet<Crate>) -> HashSet<Crate> {
         let mut kept = HashSet::new();
         for k in all_crates(&self.db).iter() { if !touched.contains(k) && k.data(&self.db).dependencies.iter().all(|d| kept.contains(&d.crate_id)) { kept.insert(*k); } }
         kept
     }
-    /// Range les fichiers par racine. Une racine inchangée garde son numéro et n'est pas réécrite.
+    /// Sorts the files by root. An unchanged root keeps its number and is not rewritten.
     fn set_roots(&mut self, config: &SourceRootConfig) {
         let mut names: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
         for (path, id) in config.fsc.roots() { names.entry(id as usize).or_default().push(path.clone()); }
         let mut kinds = [vec![], vec![]];
         for (i, root) in config.partition(&self.vfs).into_iter().enumerate() {
             let Some(mut name) = names.remove(&i) else {
-                // Fichiers hors de toute racine de ce projet : ceux d'un projet précédent gardent la leur.
+                // Files outside any root of this project: those of a previous project keep theirs.
                 let mut rest = FileSet::default();
                 for f in root.iter() { if !self.rooted.contains_key(&f) && let Some(p) = root.path_for_file(&f) { rest.insert(f, p.clone()); } }
                 if rest.iter().next().is_some() { let n = self.roots.len(); self.set_root((false, vec![n.to_ne_bytes().to_vec()]), SourceRoot::new_local(rest)); }
@@ -209,22 +209,22 @@ impl Front {
     }
 }
 
-/// Le nom sous lequel ce fichier entre dans la base.
+/// The name under which this file enters the database.
 fn known_as(p: &AbsPath) -> AbsPathBuf { AbsPathBuf::assert_utf8(logical(p.as_ref())) }
-/// Les racines, sous ce même nom.
+/// The roots, under this same name.
 fn under(c: SourceRootConfig) -> SourceRootConfig {
     if hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()).is_none() { return c; }
     let mut sets: std::collections::BTreeMap<u64, Vec<vfs::VfsPath>> = Default::default();
     for (p, i) in c.fsc.roots() {
-        // Encodage de `VfsPath` : un octet de genre, puis le chemin.
+        // Encoding of `VfsPath`: a kind byte, then the path.
         if let Some(p) = p.get(1..).and_then(|p| std::str::from_utf8(p).ok()) { sets.entry(i).or_default().push(known_as(&AbsPathBuf::assert(p.into())).into()); }
     }
     let mut b = vfs::file_set::FileSetConfig::builder();
     for i in 0..=sets.keys().last().copied().unwrap_or(0) { b.add_file_set(sets.remove(&i).unwrap_or_default()); }
     SourceRootConfig { fsc: b.build(), local_filesets: c.local_filesets }
 }
-/// Donne aux crates locales les dossiers sous lesquels la base les connaît déjà ; `refresh_macros` rendra les vrais à
-/// celles qui les lisent. Les numéros de crates ne changent pas.
+/// Gives the local crates the folders under which the base already knows them; `refresh_macros` will give the real ones
+/// back to those that read them. The crate numbers do not change.
 fn rename(g: CrateGraphBuilder, ws: &ProjectWorkspace) -> CrateGraphBuilder {
     if hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()).is_none() { return g; }
     let data = Arc::new(CrateWorkspaceData { target: ws.target.clone(), toolchain: ws.toolchain.clone() });
@@ -241,7 +241,7 @@ fn rename(g: CrateGraphBuilder, ws: &ProjectWorkspace) -> CrateGraphBuilder {
     new
 }
 
-/// Lit tous les fichiers de ces dossiers, à plusieurs threads.
+/// Reads all the files of these folders, with several threads.
 fn read(dirs: &[(&Directories, AbsPathBuf)]) -> Vec<(AbsPathBuf, Vec<u8>)> {
     fn walk(d: &Directories, dir: &AbsPath, out: &mut Vec<(AbsPathBuf, Vec<u8>)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -259,14 +259,14 @@ fn read(dirs: &[(&Directories, AbsPathBuf)]) -> Vec<(AbsPathBuf, Vec<u8>)> {
             while let Some((d, p)) = dirs.get(next.fetch_add(1, Relaxed)) { walk(d, p, &mut out); }
             out
         })).collect();
-        let mut v: Vec<_> = all.into_iter().flat_map(|t| t.join().expect("lecture")).collect();
+        let mut v: Vec<_> = all.into_iter().flat_map(|t| t.join().expect("reading")).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     })
 }
 
-/// Un `#[cfg]` devant un élément de `vec![…]` est mal rattaché par rust-analyzer : il ne porte que sur le début
-/// de l'expression. On efface donc nous-mêmes les éléments inactifs, sans changer aucune position.
+/// A `#[cfg]` before an element of `vec![…]` is badly attached by rust-analyzer: it only applies to the beginning
+/// of the expression. We therefore erase the inactive elements ourselves, without changing any position.
 pub fn fix(db: &dyn SourceDatabase, file: vfs::FileId, text: &str) -> Option<String> {
     if !text.contains("#[cfg(") || !text.contains("vec![") { return None; }
     let krate = *relevant_crates(db, file).first()?;

@@ -1,7 +1,7 @@
-//! Traduction d'un corps typé (HIR + inférence de rust-analyzer) en IL générique.
+//! Translation of a typed body (HIR + inference of rust-analyzer) to generic IL.
 //!
-//! Le MIR de rust-analyzer n'est pas utilisé : l'ordre d'évaluation, la durée de vie des
-//! temporaires et les chemins de déroulement sont décidés ici.
+//! rust-analyzer's MIR is not used: the evaluation order, the lifetime of the
+//! temporaries and the unwind paths are decided here.
 use std::collections::HashMap;
 
 use hir_def::{
@@ -26,20 +26,20 @@ use syntax::{AstNode, Edition, ast::{self, CmpOp, LogicOp, Ordering, RangeOp}};
 use crate::find::Sources;
 use crate::{Res, bail, coroutine::Coroutine, il::*, ty::Cx};
 
-/// Place et son type.
+/// Place and its type.
 #[derive(Clone, Debug)]
 struct Pl<'db> { p: Place, ty: Ty<'db> }
 
 #[derive(Default)]
 struct Scope {
-    /// Registres à détruire, avec le bloc de déroulement déjà construit pour chacun.
+    /// Registers to drop, with the unwind block already built for each one.
     drops: Vec<(Local, Option<Block>)>,
 }
 
 struct Target<'db> { label: Option<LabelId>, is_loop: bool, dest: Pl<'db>, depth: usize, exit: Block, next: Block }
 
 pub enum Root<'db> { Item(InferBodyId<'db>), Closure(InternedClosureId<'db>), Inline(InferBodyId<'db>, ExprId, bool),
-    /// Corps `async` ; `true` : ses captures sont celles d'une fermeture `async` consommée par l'appel.
+    /// `async` body; `true`: its captures are those of an `async` closure consumed by the call.
     Coroutine(InternedCoroutineId<'db>, bool) }
 
 struct Lower<'a, 'db> {
@@ -53,49 +53,49 @@ struct Lower<'a, 'db> {
     body: Body<'db>,
     cur: Block,
     scopes: Vec<Scope>,
-    /// Portée qui reçoit les temporaires de l'expression en cours.
+    /// Scope that receives the temporaries of the current expression.
     temp_scope: usize,
     targets: Vec<Target<'db>>,
     bindings: HashMap<BindingId, Local>,
-    /// Pendant une garde, une liaison par valeur désigne encore l'expression filtrée.
+    /// During a guard, a by-value binding still denotes the matched expression.
     alias: HashMap<BindingId, Pl<'db>>,
-    /// Temporaires dont la vie est prolongée par `let x = &…`.
+    /// Temporaries whose life is extended by `let x = &…`.
     extended: HashMap<ExprId, usize>,
-    /// Portée des `super let` d'une expression prolongée par un `let`.
+    /// Scope of the `super let`s of an expression extended by a `let`.
     supers: HashMap<PatId, usize>,
     or_choice: HashMap<PatId, PatId>,
     resume: Option<Block>,
-    /// Dans un corps `async` : le registre du `Context`.
+    /// In an `async` body: the register of the `Context`.
     context: Option<Local>,
-    /// Registres dont la portée s'est terminée avant l'entrée d'un bloc, pour `coroutine::split`.
+    /// Registers whose scope ended before the entry of a block, for `coroutine::split`.
     dead: Vec<(Block, Local)>,
-    /// Expression en cours de traduction.
+    /// Expression being translated.
     here: At,
 }
 
-/// Type de la fermeture `async` dont `e` est le corps.
+/// Type of the `async` closure of which `e` is the body.
 fn infer_closure<'db>(infer: &InferenceResult<'db>, e: ExprId) -> Ty<'db> { infer.expr_ty(ExpressionStore::closure_for_coroutine(e)) }
-/// Variable capturée, partie capturée, et où la trouver depuis le premier paramètre du corps.
+/// Captured variable, captured part, and where to find it from the first parameter of the body.
 type Capture = (BindingId, Vec<Proj>, Vec<Proj>);
-/// Ce que capture une fermeture ou un corps `async`, dans l'ordre de ses champs.
+/// What a closure or an `async` body captures, in the order of its fields.
 #[derive(Clone)]
 pub struct Captured { pub local: BindingId, pub from: Vec<Proj>, pub by_ref: bool }
 
 pub fn captures(infer: &InferenceResult<'_>, e: ExprId) -> Res<Vec<Captured>> {
     infer.closures_data[&e].min_captures.values().flatten().map(|c| Ok(Captured { local: c.captured_local(), from: capture_projs(&c.place)?, by_ref: c.is_by_ref() })).collect()
 }
-/// Capture d'une fermeture `async` dont dépend une capture de son corps : son numéro, elle, et le reste du chemin.
+/// Capture of an `async` closure on which a capture of its body depends: its number, itself, and the rest of the path.
 type Parent = (usize, Captured, Vec<Proj>);
-/// Captures du corps `e` d'une fermeture `async`, et nombre de ses paramètres, qui viennent en premier.
+/// Captures of the body `e` of an `async` closure, and number of its parameters, which come first.
 pub fn async_captures(store: &ExpressionStore, infer: &InferenceResult<'_>, e: ExprId) -> Res<(usize, Vec<(Captured, Option<Parent>)>)> {
     let closure = ExpressionStore::closure_for_coroutine(e);
-    let Expr::Closure { args, .. } = &store[closure] else { bail!("fermeture async attendue") };
+    let Expr::Closure { args, .. } = &store[closure] else { bail!("async closure expected") };
     let parents = captures(infer, closure)?;
     let all = captures(infer, e)?;
-    if all.len() < args.len() { bail!("paramètre de fermeture async non capturé"); }
+    if all.len() < args.len() { bail!("async closure parameter not captured"); }
     let all = all.into_iter().enumerate().map(|(i, c)| {
         if i < args.len() { return Ok((c, None)); }
-        let Some(k) = parents.iter().position(|p| p.local == c.local && c.from.starts_with(&p.from)) else { bail!("capture d'une fermeture async introuvable") };
+        let Some(k) = parents.iter().position(|p| p.local == c.local && c.from.starts_with(&p.from)) else { bail!("capture of an async closure not found") };
         let rest = c.from[parents[k].from.len()..].to_vec();
         Ok((c, Some((k, parents[k].clone(), rest))))
     }).collect::<Res<Vec<_>>>()?;
@@ -108,15 +108,15 @@ fn capture_projs(p: &hir_ty::closure_analysis::Place) -> Res<Vec<Proj>> {
             let is_enum = matches!(p.ty_before_projection(i).kind(), TyKind::Adt(a, _) if a.is_enum());
             Proj::Field(is_enum.then_some(variant_idx), field_idx)
         }
-        _ => bail!("capture non prise en charge"),
+        _ => bail!("unsupported capture"),
     })).collect()
 }
 
-/// Portée des temporaires qui vivent autant que le programme.
+/// Scope of the temporaries that live as long as the program.
 const STATIC: usize = usize::MAX;
 
 pub fn lower<'db>(db: &'db dyn HirDatabase, root: &Root<'db>) -> Res<Body<'db>> { build(db, root, |_, body, _| Ok(body)) }
-/// Traduit un corps `async` en deux fonctions.
+/// Translates an `async` body to two functions.
 pub fn coroutine<'db>(db: &'db dyn HirDatabase, id: InternedCoroutineId<'db>, by_move: bool) -> Res<Coroutine<'db>> {
     build(db, &Root::Coroutine(id, by_move), |cx, body, dead| {
         crate::coroutine::split(cx, id, crate::coroutine::type_of(cx, id, by_move)?, body, dead)
@@ -138,10 +138,10 @@ fn build<'db, T>(db: &'db dyn HirDatabase, root: &Root<'db>, end: impl FnOnce(&C
             InferenceDiagnostic::TypeMismatch { expected, found, .. } => Some((expected.as_ref(), found.as_ref())),
             _ => None,
         }).collect();
-        if lw.body.same.is_empty() { bail!("types incohérents"); }
+        if lw.body.same.is_empty() { bail!("inconsistent types"); }
     }
-    // Une macro introuvable dans un appel isolé disparaîtrait sans laisser de trace.
-    if let Some(m) = crate::find::unresolved_macros(db, owner).find(|m| m != "vec") { bail!("macro {m}! introuvable"); }
+    // A macro that is not found in an isolated call would disappear without leaving a trace.
+    if let Some(m) = crate::find::unresolved_macros(db, owner).find(|m| m != "vec") { bail!("macro {m}! not found"); }
     lw.block();
     let ret = |lw: &Lower<'_, 'db>, e| lw.cx.norm(lw.infer.type_of_expr_with_adjust(e).unwrap_or_else(|| lw.infer.expr_ty(e)));
     match root {
@@ -153,9 +153,9 @@ fn build<'db, T>(db: &'db dyn HirDatabase, root: &Root<'db>, end: impl FnOnce(&C
         }
         Root::Closure(c) => {
             let e = c.loc(db).expr;
-            let Expr::Closure { args, body, .. } = &store[e] else { bail!("fermeture attendue") };
+            let Expr::Closure { args, body, .. } = &store[e] else { bail!("closure expected") };
             let cty = lw.infer.expr_ty(e);
-            let TyKind::Closure(_, substs) = cty.kind() else { bail!("type de fermeture attendu") };
+            let TyKind::Closure(_, substs) = cty.kind() else { bail!("closure type expected") };
             let kind = substs.as_closure().kind();
             let t = ret(&lw, *body);
             lw.local(t);
@@ -172,22 +172,22 @@ fn build<'db, T>(db: &'db dyn HirDatabase, root: &Root<'db>, end: impl FnOnce(&C
         }
         Root::Coroutine(c, by_move) => {
             let e = c.loc(db).expr;
-            // Après un rechargement, ce numéro peut ne plus rien désigner.
-            if e.into_raw().into_u32() as usize >= store.exprs().count() { bail!("corps async disparu"); }
-            let Expr::Closure { body, closure_kind, .. } = &store[e] else { bail!("corps async attendu") };
-            if !matches!(closure_kind, hir_def::hir::ClosureKind::Coroutine { kind: hir_def::hir::CoroutineKind::Async, .. }) { bail!("les générateurs ne sont pas pris en charge"); }
-            let TyKind::Coroutine(_, a) = crate::coroutine::type_of(&lw.cx, *c, *by_move)?.kind() else { bail!("type de futur attendu") };
+            // After a reload, this number may no longer denote anything.
+            if e.into_raw().into_u32() as usize >= store.exprs().count() { bail!("async body is gone"); }
+            let Expr::Closure { body, closure_kind, .. } = &store[e] else { bail!("async body expected") };
+            if !matches!(closure_kind, hir_def::hir::ClosureKind::Coroutine { kind: hir_def::hir::CoroutineKind::Async, .. }) { bail!("generators are not supported"); }
+            let TyKind::Coroutine(_, a) = crate::coroutine::type_of(&lw.cx, *c, *by_move)?.kind() else { bail!("future type expected") };
             let a = a.as_coroutine();
             let (ret, this) = (lw.cx.norm(a.return_ty()), lw.cx.norm(a.tupled_upvars_ty()));
             lw.local(ret);
             let this = lw.local(this);
-            // Le même `Context` pour tout le corps ne serait pas juste : chaque reprise donne le sien.
-            let Some(poll) = lw.cx.it().lang_items().FuturePoll else { bail!("Future::poll introuvable") };
+            // The same `Context` for the whole body would not be right: each resumption gives its own.
+            let Some(poll) = lw.cx.it().lang_items().FuturePoll else { bail!("Future::poll not found") };
             let context = lw.cx.open(db.callable_item_signature(CallableDefId::FunctionId(poll)).instantiate_identity().skip_norm_wip()).inputs()[1];
             lw.context = Some(lw.local(context));
             lw.schedule(this, 0);
             lw.function(*body)?;
-            // Une fermeture qui ne sert qu'une fois donne déjà tout à son corps.
+            // A closure that is used only once already gives everything to its body.
             let shared = *by_move && matches!(infer_closure(lw.infer, e).kind(), TyKind::CoroutineClosure(_, a) if a.as_coroutine_closure().kind() != ClosureKind::FnOnce);
             let caps = if shared { lw.moved_captures(e)? } else { lw.captures(e, false)? };
             lw.upvars(e, this, caps)?;
@@ -208,23 +208,23 @@ fn build<'db, T>(db: &'db dyn HirDatabase, root: &Root<'db>, end: impl FnOnce(&C
             lw.local(t);
             if let Some((b, t)) = self_param { let l = lw.local(t); lw.bindings.insert(b, l); lw.schedule(l, 0); }
             lw.params(&params)?;
-            // Les temporaires prolongés d'une constante ou d'une statique ne meurent jamais.
+            // The extended temporaries of a constant or a static never die.
             if o.as_function().is_none() { lw.extend(root_expr, STATIC); }
             lw.function(root_expr)?;
         }
     }
-    // Les paramètres sont les seuls registres créés avant le corps.
+    // The parameters are the only registers created before the body.
     let mut body = lw.body;
     crate::elaborate::run(&lw.cx, &mut body)?;
     end(&lw.cx, body, &lw.dead)
 }
 
 impl<'a, 'db> Lower<'a, 'db> {
-    // ----- registres, blocs, portées -----
+    // ----- registers, blocks, scopes -----
     fn local(&mut self, ty: Ty<'db>) -> Local { self.body.locals.push(ty); self.body.locals.len() as Local - 1 }
     fn block(&mut self) -> Block { self.body.blocks.push(Bb { stmts: vec![], term: Term::Unreachable }); self.body.blocks.len() as Block - 1 }
     fn end(&mut self, term: Term<'db>, next: Block) { self.body.blocks[self.cur as usize].term = term; self.cur = next; }
-    /// Termine le bloc et continue dans un bloc inatteignable.
+    /// Ends the block and continues in an unreachable block.
     fn diverge(&mut self, term: Term<'db>) { let b = self.block(); self.end(term, b); }
     fn set(&mut self, dest: impl Into<Place>, rv: Rvalue<'db>) { self.body.blocks[self.cur as usize].stmts.push(Stmt { dest: dest.into(), rv }); }
     fn pl(&self, l: Local) -> Pl<'db> { Pl { p: l.into(), ty: self.body.locals[l as usize] } }
@@ -232,12 +232,12 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn schedule(&mut self, l: Local, scope: usize) {
         if scope == STATIC || !self.cx.needs_drop(self.body.locals[l as usize]) { return; }
         self.scopes[scope].drops.push((l, None));
-        // Les portées plus internes doivent maintenant dérouler vers cette destruction.
+        // The inner scopes must now unwind to this drop.
         for s in &mut self.scopes[scope + 1..] { for d in &mut s.drops { d.1 = None; } }
     }
-    /// Bloc de déroulement qui détruit tout ce qui est vivant.
+    /// Unwind block that drops everything that is alive.
     fn unwind(&mut self) -> Option<Block> { let n = self.scopes.len(); let k = self.scopes[n - 1].drops.len(); self.unwind_at(n - 1, k) }
-    /// Idem, en ne gardant que les `keep` premières destructions de la portée `scope`.
+    /// Same, keeping only the first `keep` drops of the scope `scope`.
     fn unwind_at(&mut self, scope: usize, keep: usize) -> Option<Block> {
         let mut next = None;
         for s in 0..=scope {
@@ -250,7 +250,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                         let target = match next { Some(b) => b, None => self.resume_block() };
                         let b = self.block();
                         self.body.blocks[b as usize].term = Term::Drop { place: l.into(), target, unwind: None };
-                        // Le reste du nettoyage ne concerne que les portées plus larges.
+                        // The rest of the cleanup only concerns the wider scopes.
                         if self.context.is_some() { self.dead.push((target, l)); }
                         self.scopes[s].drops[i].1 = Some(b);
                         b
@@ -278,12 +278,12 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
     fn push(&mut self) -> usize { self.scopes.push(Scope::default()); self.scopes.len() - 1 }
     fn pop(&mut self) { let s = self.scopes.len() - 1; self.emit_drops(s); self.scopes.pop(); }
-    /// Quitte les portées `depth..` vers `to`, sans les fermer pour la suite de la traduction.
+    /// Leaves the scopes `depth..` towards `to`, without closing them for the rest of the translation.
     fn exit(&mut self, depth: usize, to: Block) {
         for s in (depth..self.scopes.len()).rev() { self.emit_drops(s); }
         self.diverge(Term::Goto(to));
     }
-    /// Évalue `f` avec une portée de temporaires propre, fermée à la fin.
+    /// Evaluates `f` with its own scope for temporaries, closed at the end.
     fn temps<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         let s = self.push();
         let old = std::mem::replace(&mut self.temp_scope, s);
@@ -304,7 +304,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn usize_ty(&self) -> Ty<'db> { rustc_type_ir::inherent::Ty::new_usize(self.cx.it()) }
     fn variant_index(&self, v: VariantId) -> Option<u32> { match v { VariantId::EnumVariantId(v) => Some(v.index(self.cx.db) as u32), _ => None } }
 
-    // ----- fonctions et paramètres -----
+    // ----- functions and parameters -----
     fn params(&mut self, ps: &[(PatId, Ty<'db>)]) -> Res<()> {
         let locals: Vec<_> = ps.iter().map(|(_, t)| self.local(*t)).collect();
         for (&(p, _), l) in ps.iter().zip(locals) {
@@ -325,23 +325,23 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.diverge(Term::Return);
         Ok(())
     }
-    /// Remplace, dans le corps d'une fermeture, les variables capturées par les champs de la fermeture.
+    /// Replaces, in the body of a closure, the captured variables by the fields of the closure.
     fn upvars(&mut self, e: ExprId, this: Local, caps: Vec<Capture>) -> Res<()> {
         let caps: Vec<(Local, Vec<Proj>, Vec<Proj>)> = caps.into_iter().filter_map(|(b, from, to)| Some((*self.bindings.get(&b)?, from, to))).collect();
         let mut err = None;
-        // Une variable d'un corps englobant que rust-analyzer n'a pas capturée n'aurait aucune valeur.
+        // A variable of an enclosing body that rust-analyzer did not capture would have no value.
         let foreign: HashMap<Local, BindingId> = self.bindings.iter().filter(|(b, l)| !self.owned(**b, e) && !caps.iter().any(|c| c.0 == **l)).map(|(b, l)| (*l, *b)).collect();
-        for_places(&mut self.body, |p| if let Some(b) = foreign.get(&p.local) { err = Some(format!("variable {} utilisée sans être capturée", self.store[*b].name.as_str())); });
+        for_places(&mut self.body, |p| if let Some(b) = foreign.get(&p.local) { err = Some(format!("variable {} used without being captured", self.store[*b].name.as_str())); });
         for_places(&mut self.body, |p| {
             if !caps.iter().any(|c| c.0 == p.local) { return; }
             match caps.iter().find(|(l, from, _)| *l == p.local && p.proj.starts_with(from)) {
                 Some((_, from, to)) => { let rest = p.proj[from.len()..].to_vec(); p.local = this; p.proj = to.iter().copied().chain(rest).collect(); }
-                None => err = Some(format!("capture introuvable pour {p:?}")),
+                None => err = Some(format!("capture not found for {p:?}")),
             }
         });
         err.map_or(Ok(()), Err)
     }
-    /// La variable est-elle définie dans ce corps ?
+    /// Is the variable defined in this body?
     fn owned(&self, b: BindingId, e: ExprId) -> bool { self.store.binding_owner(b) == Some(e) }
     fn captures(&self, e: ExprId, by_ref: bool) -> Res<Vec<Capture>> {
         captures(self.infer, e)?.into_iter().enumerate().map(|(i, c)| {
@@ -351,7 +351,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Ok((c.local, c.from, to))
         }).collect()
     }
-    /// Captures du corps d'une fermeture `async` consommée : ses paramètres, puis tout ce que possédait la fermeture.
+    /// Captures of the body of a consumed `async` closure: its parameters, then everything the closure owned.
     fn moved_captures(&self, e: ExprId) -> Res<Vec<Capture>> {
         let (n, all) = async_captures(self.store, self.infer, e)?;
         all.into_iter().enumerate().map(|(i, (c, parent))| Ok(match parent {
@@ -366,11 +366,11 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
     fn capture_projs(&self, p: &hir_ty::closure_analysis::Place) -> Res<Vec<Proj>> { capture_projs(p) }
 
-    /// `x.await`. Les temporaires de `x` vivent jusqu'à la fin de l'instruction, comme ceux d'un `match`.
+    /// `x.await`. The temporaries of `x` live until the end of the statement, like those of a `match`.
     fn await_expr(&mut self, dest: &Pl<'db>, x: ExprId) -> Res<()> {
-        let Some(context) = self.context else { bail!("`.await` hors d'un corps async") };
+        let Some(context) = self.context else { bail!("`.await` outside an async body") };
         let li = self.cx.it().lang_items();
-        let (Some(into), Some(poll), Some(ready)) = (li.IntoFutureIntoFuture, li.FuturePoll, li.PollReady) else { bail!("Future introuvable") };
+        let (Some(into), Some(poll), Some(ready)) = (li.IntoFutureIntoFuture, li.FuturePoll, li.PollReady) else { bail!("Future not found") };
         let sig = |s: &Self, f, t: Ty<'db>| { let ga = GenericArgs::new_from_slice(&[t.into()]); (ga, s.cx.open(s.cx.db.callable_item_signature(CallableDefId::FunctionId(f)).instantiate(s.cx.it(), ga).skip_norm_wip())) };
         let arg = self.operand(x)?;
         let (ga, s) = sig(self, into, self.ty_adj(x));
@@ -381,7 +381,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         let head = self.block();
         self.end(Term::Goto(head), head);
         let (ga, s) = sig(self, poll, fut.ty);
-        let TyKind::Adt(pin, _) = s.inputs()[0].kind() else { bail!("Pin attendu") };
+        let TyKind::Adt(pin, _) = s.inputs()[0].kind() else { bail!("Pin expected") };
         let r = self.temp(self.cx.mk_ref(fut.ty));
         self.set(r.p.clone(), Rvalue::Addr(fut.p.clone()));
         let pinned = self.temp(s.inputs()[0]);
@@ -406,7 +406,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         Ok(())
     }
 
-    // ----- expressions vers une destination -----
+    // ----- expressions into a destination -----
     fn into(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> { self.into_adj(dest, e, self.adj(e)) }
     fn into_adj(&mut self, dest: &Pl<'db>, e: ExprId, adj: &[Adjustment]) -> Res<()> {
         let Some((last, rest)) = adj.split_last() else { return self.into_raw(dest, e) };
@@ -436,7 +436,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn adjusted_ty(&self, e: ExprId, adj: &[Adjustment]) -> Ty<'db> { match adj.last() { Some(a) => self.cx.norm(a.target.as_ref()), None => self.ty(e) } }
     fn temp(&mut self, ty: Ty<'db>) -> Pl<'db> { let l = self.local(ty); self.pl(l) }
 
-    /// Évalue dans un temporaire détruit à la fin de la portée des temporaires.
+    /// Evaluates into a temporary dropped at the end of the scope of temporaries.
     fn to_temp(&mut self, e: ExprId, adj: &[Adjustment]) -> Res<Pl<'db>> {
         let t = self.temp(self.adjusted_ty(e, adj));
         self.into_adj(&t, e, adj)?;
@@ -445,12 +445,12 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.schedule(t.p.local, scope.unwrap_or(self.temp_scope));
         Ok(t)
     }
-    /// Valeur d'une expression, figée au moment de l'évaluation.
+    /// Value of an expression, frozen at the time of evaluation.
     fn operand(&mut self, e: ExprId) -> Res<Operand<'db>> { self.operand_adj(e, self.adj(e)) }
     fn operand_adj(&mut self, e: ExprId, adj: &[Adjustment]) -> Res<Operand<'db>> {
         if adj.is_empty() && let Expr::Literal(l) = &self.store[e] { return self.literal(l, self.ty(e)); }
         let ty = self.adjusted_ty(e, adj);
-        // Une valeur non dimensionnée (`*self` d'un `Box<dyn FnOnce>`) reste à sa place.
+        // An unsized value (`*self` of a `Box<dyn FnOnce>`) stays in its place.
         if self.is_place(e) && matches!(ty.kind(), TyKind::Param(_) | TyKind::Dynamic(..)) && !self.cx.infcx.type_is_sized_modulo_regions(self.cx.env.param_env, ty) {
             return Ok(Operand::Move(self.place_adj(e, adj)?.p));
         }
@@ -469,10 +469,10 @@ impl<'a, 'db> Lower<'a, 'db> {
         let d = dest.p.clone();
         match &store[e] {
             Expr::Missing => {
-                // rust-analyzer ne trouve pas `vec!` dans certains modules d'`alloc`.
+                // rust-analyzer does not find `vec!` in some modules of `alloc`.
                 let what = self.missing_macro(e);
                 let vec = if what.as_deref() == Some("vec![]") && let TyKind::Adt(a, args) = dest.ty.kind() { crate::find::inherent(self.cx.db, a.def_id(), "new").map(|f| (f, args)) } else { None };
-                let Some((f, args)) = vec else { bail!("expression manquante {}", what.unwrap_or_default()) };
+                let Some((f, args)) = vec else { bail!("missing expression {}", what.unwrap_or_default()) };
                 self.call(Callee::Fn(f, GenericArgs::new_from_slice(&args.as_slice()[..1])), vec![], dest)?;
             }
             Expr::Literal(l) => { let o = self.literal(l, self.ty(e))?; self.set(d, Rvalue::Use(o)); }
@@ -541,7 +541,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                             self.guard_aliases(arm.pat, &scrut)?;
                             self.cond(g, depth, next)?;
                             self.alias.clear();
-                            if n > 1 && !self.scopes[depth].drops.is_empty() { bail!("garde avec destructions sur un motif alternatif"); }
+                            if n > 1 && !self.scopes[depth].drops.is_empty() { bail!("guard with drops on an or-pattern"); }
                         }
                         self.bind(arm.pat, &scrut)?;
                         self.end(Term::Goto(body), next);
@@ -556,7 +556,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
             Expr::Call { callee, args } => {
                 if let Some((f, ga)) = self.infer.method_resolution(e) {
-                    // `f(x, y)` sur une fermeture : `Fn::call(&f, (x, y))`.
+                    // `f(x, y)` on a closure: `Fn::call(&f, (x, y))`.
                     let this = self.operand(*callee)?;
                     let (mut ops, mut tys) = (vec![], vec![]);
                     for a in args.iter() { ops.push(self.operand(*a)?); tys.push(self.ty_adj(*a)); }
@@ -567,7 +567,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let fty = self.ty_adj(*callee);
                 match fty.kind() {
                     TyKind::FnDef(def, ga) => {
-                        // `_mm_slli_si128(a, 2)` : le 2 est un paramètre générique, déjà dans `ga`.
+                        // `_mm_slli_si128(a, 2)`: the 2 is a generic parameter, already in `ga`.
                         let sig = if let CallableDefId::FunctionId(f) = def.0 { Some((f, hir_def::signatures::FunctionSignature::of(self.cx.db, f))) } else { None };
                         let consts = sig.filter(|(_, s)| args.len() > s.params.len() && !s.is_varargs()).and_then(|(f, s)| s.legacy_const_generics_indices(self.cx.db, f)).unwrap_or_default();
                         let ops = args.iter().enumerate().filter(|(i, _)| !consts.contains(&(*i as u32))).map(|(_, a)| self.operand(*a)).collect::<Res<Vec<_>>>()?;
@@ -582,26 +582,26 @@ impl<'a, 'db> Lower<'a, 'db> {
                         let ops = args.iter().map(|a| self.operand(*a)).collect::<Res<Vec<_>>>()?;
                         self.call(Callee::Ptr(f), ops, dest)?;
                     }
-                    k => bail!("appel de {k:?}"),
+                    k => bail!("call of {k:?}"),
                 }
             }
             Expr::MethodCall { receiver, args, method_name, .. } => {
                 let Some((f, ga)) = self.infer.method_resolution(e) else {
-                    bail!("méthode {} non résolue sur {:?}", method_name.as_str(), self.ty(*receiver)) };
+                    bail!("unresolved method {} on {:?}", method_name.as_str(), self.ty(*receiver)) };
                 let mut ops = vec![self.operand(*receiver)?];
                 for a in args.iter() { ops.push(self.operand(*a)?); }
                 self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
             }
             Expr::RecordLit { fields, spread, .. } => {
-                let Some(v) = self.infer.variant_resolution_for_expr(e) else { bail!("structure non résolue") };
+                let Some(v) = self.infer.variant_resolution_for_expr(e) else { bail!("unresolved struct") };
                 let vf = v.fields(self.cx.db);
                 let mut ops: Vec<Option<Operand<'db>>> = vec![None; vf.fields().len()];
                 for f in fields.iter() {
-                    let Some(i) = vf.field(&f.name) else { bail!("champ inconnu") };
+                    let Some(i) = vf.field(&f.name) else { bail!("unknown field") };
                     ops[u32::from(i.into_raw()) as usize] = Some(self.operand(f.expr)?);
                 }
                 if let VariantId::UnionId(_) = v {
-                    let Some((i, Some(o))) = ops.into_iter().enumerate().find(|(_, o)| o.is_some()) else { bail!("union vide") };
+                    let Some((i, Some(o))) = ops.into_iter().enumerate().find(|(_, o)| o.is_some()) else { bail!("empty union") };
                     self.set(d, Rvalue::Union(i as u32, o));
                     return Ok(());
                 }
@@ -614,9 +614,9 @@ impl<'a, 'db> Lower<'a, 'db> {
                         }
                     }
                     RecordSpread::None => {}
-                    RecordSpread::FieldDefaults => bail!("valeurs par défaut de champs"),
+                    RecordSpread::FieldDefaults => bail!("default field values"),
                 }
-                let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() else { bail!("champ manquant") };
+                let Some(ops) = ops.into_iter().collect::<Option<Vec<_>>>() else { bail!("missing field") };
                 self.set(d, Rvalue::Aggregate(Some(v), ops));
             }
             Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => {
@@ -659,7 +659,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             Expr::Closure { .. } => {
                 let mut ops = vec![];
                 for c in self.infer.closures_data[&e].min_captures.values().flatten() {
-                    let base = match c.place.base { PlaceBase::Local(b) | PlaceBase::Upvar { var_id: b, .. } => self.binding(b), _ => bail!("capture non locale") };
+                    let base = match c.place.base { PlaceBase::Local(b) | PlaceBase::Upvar { var_id: b, .. } => self.binding(b), _ => bail!("non-local capture") };
                     let mut p = base;
                     for x in self.capture_projs(&c.place)? { p = self.project(&p, x)?; }
                     ops.push(match c.info.capture_kind {
@@ -683,24 +683,24 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let o = self.take(&p);
                 self.set(d, Rvalue::Use(o));
             }
-            // Barrière d'optimisation : un texte sans instruction ne change que ce que rustc suppose.
+            // Optimization barrier: a text without instructions only changes what rustc assumes.
             Expr::InlineAsm(a) if self.empty_asm(e) && a.operands.iter().all(|(_, o)| matches!(o, AsmOperand::In { .. } | AsmOperand::InOut { .. })) => {
                 for (_, o) in &a.operands { if let AsmOperand::In { expr, .. } = o { self.to_temp(*expr, self.adj(*expr))?; } }
             }
-            // Barrière mémoire d'`event-listener`.
+            // Memory barrier of `event-listener`.
             Expr::InlineAsm(a) if matches!(self.asm_text(e).as_deref(), Some([t]) if t.trim() == "lock not qword ptr [{0}]") && let [(None, AsmOperand::In { expr, .. })] = &a.operands[..] => {
                 let p = self.to_temp(*expr, self.adj(*expr))?;
-                let TyKind::RawPtr(t, _) = p.ty.kind() else { bail!("adresse d'un `lock not` : {:?}", p.ty) };
-                if self.cx.size(t)? != 8 { bail!("`lock not` sur {t:?}"); }
-                let Some(xor) = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "atomic_xor"]) else { bail!("atomic_xor introuvable") };
-                let Some(hir_def::ModuleDefId::AdtId(order)) = crate::find::type_of(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "Ordering"]) else { bail!("Ordering introuvable") };
+                let TyKind::RawPtr(t, _) = p.ty.kind() else { bail!("address of a `lock not`: {:?}", p.ty) };
+                if self.cx.size(t)? != 8 { bail!("`lock not` on {t:?}"); }
+                let Some(xor) = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "atomic_xor"]) else { bail!("atomic_xor not found") };
+                let Some(hir_def::ModuleDefId::AdtId(order)) = crate::find::type_of(self.cx.db, base_db::LangCrateOrigin::Core, &["sync", "atomic", "Ordering"]) else { bail!("Ordering not found") };
                 let seq = self.temp(Ty::new_adt(self.cx.it(), order, GenericArgs::empty()));
                 self.set(seq.p.clone(), Rvalue::Aggregate(Some(self.cx.variant(order, Some(4))?), vec![]));
                 let old = self.temp(t);
                 let all = Operand::Const(Const::Bits(u64::MAX as u128), t);
                 self.call(Callee::Fn(xor, GenericArgs::new_from_slice(&[t.into(), t.into()])), vec![Operand::Copy(p.p), all, Operand::Copy(seq.p)], &old)?;
             }
-            other => bail!("expression non prise en charge : {}", format!("{other:?}").chars().take(60).collect::<String>()),
+            other => bail!("unsupported expression: {}", format!("{other:?}").chars().take(60).collect::<String>()),
         }
         Ok(())
     }
@@ -718,10 +718,10 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.end(Term::Assert { cond, expected, check, target, unwind, at: self.here }, target);
     }
     fn target(&self, label: Option<LabelId>) -> Res<usize> {
-        self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "étiquette inconnue".into())
+        self.targets.iter().rposition(|t| match label { Some(l) => t.label == Some(l), None => t.is_loop }).ok_or_else(|| "unknown label".into())
     }
 
-    /// `asm!` dont le texte est vide ou en commentaire.
+    /// `asm!` whose text is empty or commented out.
     fn asm_text(&self, e: ExprId) -> Option<Vec<String>> {
         let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
         let ast::Expr::AsmExpr(asm) = ast::Expr::cast(src.value.syntax_node_ptr().to_node(&src.file_id.parse_or_expand(self.cx.db)))? else { return None };
@@ -730,7 +730,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn empty_asm(&self, e: ExprId) -> bool {
         self.asm_text(e).is_some_and(|t| t.iter().flat_map(|t| t.lines()).all(|l| { let l = l.trim(); l.is_empty() || l.starts_with('#') || l.starts_with("/*") && l.find("*/") == Some(l.len() - 2) }))
     }
-    /// Texte de l'appel de macro non résolu à l'origine d'une expression manquante.
+    /// Text of the unresolved macro call at the origin of a missing expression.
     fn missing_macro(&self, e: ExprId) -> Option<String> {
         let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
         let root = src.file_id.parse_or_expand(self.cx.db);
@@ -754,7 +754,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         Ok(Operand::Const(c, ty))
     }
 
-    // ----- opérateurs -----
+    // ----- operators -----
     fn arith(op: ArithOp) -> Bin {
         match op {
             ArithOp::Add => Bin::Add, ArithOp::Sub => Bin::Sub, ArithOp::Mul => Bin::Mul, ArithOp::Div => Bin::Div, ArithOp::Rem => Bin::Rem,
@@ -765,22 +765,22 @@ impl<'a, 'db> Lower<'a, 'db> {
         let (lt, rt) = (self.ty(lhs), self.ty(rhs));
         let prim = |t: Ty<'db>| matches!(t.kind(), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_) | TyKind::RawPtr(..) | TyKind::FnPtr(..));
         let builtin = prim(lt) && prim(rt);
-        // `f64::NAN` : rustc calcule cette division lui-même, et son NaN est positif. Celui du processeur est négatif.
+        // `f64::NAN`: rustc computes this division itself, and its NaN is positive. The processor's is negative.
         let zero = |x: ExprId| matches!(&self.store[x], Expr::Literal(Literal::Float(f, _)) if f.to_string().parse() == Ok(0.0f64));
         if let (BinaryOp::ArithOp(ArithOp::Div), TyKind::Float(_), InferBodyId::DefWithBodyId(hir_def::DefWithBodyId::ConstId(_))) = (op, lt.kind(), self.owner) && zero(lhs) && zero(rhs) {
-            let nan = match self.cx.size(lt)? { 4 => f32::NAN.to_bits() as u128, 8 => f64::NAN.to_bits() as u128, _ => bail!("NaN de type {lt:?}") };
+            let nan = match self.cx.size(lt)? { 4 => f32::NAN.to_bits() as u128, 8 => f64::NAN.to_bits() as u128, _ => bail!("NaN of type {lt:?}") };
             self.set(dest.p.clone(), Rvalue::Use(Operand::Const(Const::Bits(nan), lt)));
             return Ok(());
         }
         if !builtin && let Some((f, ga)) = self.infer.method_resolution(e) {
             let ops = vec![self.operand(lhs)?, self.operand(rhs)?];
             self.call(Callee::Fn(f, self.cx.norm(ga)), ops, dest)?;
-            if matches!(op, BinaryOp::Assignment { .. }) { /* renvoie déjà () */ }
+            if matches!(op, BinaryOp::Assignment { .. }) { /* already returns () */ }
             return Ok(());
         }
         match op {
             BinaryOp::Assignment { op: Some(op) } => {
-                // Types primitifs : l'opérande de droite d'abord.
+                // Primitive types: the right operand first.
                 let r = self.operand_adj(rhs, &[])?;
                 let l = self.place_adj(lhs, &[])?;
                 let v = self.arith_op(Self::arith(op), Operand::Copy(l.p.clone()), lt, r, rt)?;
@@ -803,11 +803,11 @@ impl<'a, 'db> Lower<'a, 'db> {
                 };
                 self.set(dest.p.clone(), Rvalue::Bin(b, l, r));
             }
-            _ => bail!("opérateur inattendu"),
+            _ => bail!("unexpected operator"),
         }
         Ok(())
     }
-    /// Arithmétique avec ses contrôles explicites.
+    /// Arithmetic with its explicit checks.
     fn arith_op(&mut self, op: Bin, l: Operand<'db>, lt: Ty<'db>, r: Operand<'db>, rt: Ty<'db>) -> Res<Rvalue<'db>> {
         if !matches!(lt.kind(), TyKind::Int(_) | TyKind::Uint(_)) { return Ok(Rvalue::Bin(op, l, r)); }
         match op {
@@ -858,7 +858,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
     fn overloaded_deref(&mut self, p: &Pl<'db>, target: Ty<'db>, mutable: bool) -> Res<Pl<'db>> {
         let li = self.cx.it().lang_items();
-        let Some(f) = (if mutable { li.DerefMut_deref_mut } else { li.Deref_deref }) else { bail!("Deref introuvable") };
+        let Some(f) = (if mutable { li.DerefMut_deref_mut } else { li.Deref_deref }) else { bail!("Deref not found") };
         let r = self.temp(self.cx.mk_ref(p.ty));
         self.set(r.p.clone(), Rvalue::Addr(p.p.clone()));
         let out = self.temp(self.cx.mk_ref(target));
@@ -897,7 +897,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                     }
                 }
                 let mutable = matches!(self.infer.method_resolution(e), Some((f, _)) if Some(f) == self.cx.it().lang_items().DerefMut_deref_mut);
-                // L'ajustement de l'opérande est l'emprunt fait par `deref` : on part de la place nue.
+                // The adjustment of the operand is the borrow made by `deref`: start from the bare place.
                 let p = self.place_adj(*expr, &[])?;
                 let target = self.ty(e);
                 self.overloaded_deref(&p, target, mutable)
@@ -907,7 +907,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let i = match self.infer.field_resolution(e) {
                     Some(either::Either::Left(f)) => u32::from(f.local_id.into_raw()),
                     Some(either::Either::Right(t)) => t.index,
-                    None => bail!("champ non résolu"),
+                    None => bail!("unresolved field"),
                 };
                 self.project(&b, Proj::Field(None, i))
             }
@@ -916,14 +916,14 @@ impl<'a, 'db> Lower<'a, 'db> {
                 let bare = self.ty_adj(*base).strip_reference();
                 let is_usize = self.ty_adj(*index).is_usize();
                 if !(is_usize && matches!(bare.kind(), TyKind::Array(..) | TyKind::Slice(_))) {
-                    let Some((f, ga)) = self.infer.method_resolution(e) else { bail!("indexation non résolue") };
+                    let Some((f, ga)) = self.infer.method_resolution(e) else { bail!("unresolved indexing") };
                     let ops = vec![self.operand(*base)?, self.operand(*index)?];
                     let ty = self.ty(e);
                     let out = self.temp(self.cx.mk_ref(ty));
                     self.call(Callee::Fn(f, self.cx.norm(ga)), ops, &out)?;
                     return Ok(Pl { p: out.p.then(Proj::Deref), ty });
                 }
-                // Le dernier ajustement est l'emprunt pour `Index::index`, inutile ici.
+                // The last adjustment is the borrow for `Index::index`, useless here.
                 let adj = if matches!(self.adjusted_ty(*base, adj).kind(), TyKind::Ref(..)) && matches!(adj.last(), Some(Adjustment { kind: Adjust::Borrow(_), .. })) { &adj[..adj.len() - 1] } else { adj };
                 let b = self.place_adj(*base, adj)?;
                 let i = self.temp(self.usize_ty());
@@ -938,17 +938,17 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
     }
 
-    // ----- chemins -----
+    // ----- paths -----
     fn resolve(&self, e: ExprId) -> Res<ValueNs> {
-        let Expr::Path(p) = &self.store[e] else { bail!("chemin attendu") };
+        let Expr::Path(p) = &self.store[e] else { bail!("path expected") };
         if self.infer.assoc_resolutions_for_expr(e).is_none() && let Some(v) = self.infer.variant_resolution_for_expr(e) {
-            return Ok(match v { VariantId::EnumVariantId(v) => ValueNs::EnumVariantId(v), VariantId::StructId(s) => ValueNs::StructId(s), _ => bail!("union comme valeur") });
+            return Ok(match v { VariantId::EnumVariantId(v) => ValueNs::EnumVariantId(v), VariantId::StructId(s) => ValueNs::StructId(s), _ => bail!("union as a value") });
         }
         if let Some((CandidateId::ConstId(c), _)) = self.infer.assoc_resolutions_for_expr(e) { return Ok(ValueNs::ConstId(c)); }
         if let Some((CandidateId::FunctionId(f), _)) = self.infer.assoc_resolutions_for_expr(e) { return Ok(ValueNs::FunctionId(f)); }
         let mut r = self.resolver.clone();
         let _ = r.update_to_inner_scope(self.cx.db, self.store_owner, e);
-        r.resolve_path_in_value_ns_fully(self.cx.db, p, self.store.expr_path_hygiene(e)).ok_or_else(|| "nom introuvable".into())
+        r.resolve_path_in_value_ns_fully(self.cx.db, p, self.store.expr_path_hygiene(e)).ok_or_else(|| "name not found".into())
     }
     fn const_args(&self, r: Option<(CandidateId, GenericArgs<'db>)>) -> GenericArgs<'db> { r.map_or_else(GenericArgs::empty, |r| self.cx.norm(r.1)) }
     fn path_value(&mut self, dest: &Pl<'db>, e: ExprId) -> Res<()> {
@@ -961,16 +961,16 @@ impl<'a, 'db> Lower<'a, 'db> {
             ValueNs::GenericParam(p) => {
                 let _ = p;
                 let id = GenericArgs::identity_for_item(self.cx.it(), self.owner.generic_def(self.cx.db).into());
-                let Some(c) = id.iter().filter_map(|a| a.konst()).find(|c| matches!(c.kind(), rustc_type_ir::ConstKind::Param(x) if x.id == p)) else { bail!("paramètre constant introuvable") };
+                let Some(c) = id.iter().filter_map(|a| a.konst()).find(|c| matches!(c.kind(), rustc_type_ir::ConstKind::Param(x) if x.id == p)) else { bail!("const parameter not found") };
                 Rvalue::Use(Operand::Const(Const::Param(c), ty))
             }
-            ValueNs::LocalBinding(_) | ValueNs::StaticId(_) => bail!("place inattendue"),
+            ValueNs::LocalBinding(_) | ValueNs::StaticId(_) => bail!("unexpected place"),
         };
         self.set(dest.p.clone(), rv);
         Ok(())
     }
 
-    /// `&expr` peut-il désigner une statique plutôt qu'un temporaire ?
+    /// Can `&expr` denote a static rather than a temporary?
     fn promotable(&self, e: ExprId) -> bool {
         self.adj(e).iter().all(|a| matches!(a.kind, Adjust::Borrow(_) | Adjust::Deref(None) | Adjust::Pointer(_))) && match &self.store[e] {
             Expr::Literal(_) => true,
@@ -992,8 +992,8 @@ impl<'a, 'db> Lower<'a, 'db> {
             _ => false,
         }
     }
-    /// Le type n'a par lui-même ni destruction ni mutabilité intérieure. Quand on voit la valeur, ses champs se jugent
-    /// un par un : `Cow::Borrowed("a")` n'a rien à détruire, même si un autre `Cow` le peut.
+    /// The type by itself has neither drop nor interior mutability. When the value is visible, its fields are judged
+    /// one by one: `Cow::Borrowed("a")` has nothing to drop, even if another `Cow` may.
     fn inert(&self, t: Ty<'db>) -> bool {
         let TyKind::Adt(a, _) = t.kind() else { return true };
         match a.def_id() {
@@ -1001,7 +1001,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             d => self.cx.db.destructor(d).is_none() && Some(d) != self.cx.it().lang_items().UnsafeCell.map(AdtId::StructId),
         }
     }
-    /// Ni destruction, ni mutabilité intérieure.
+    /// Neither drop nor interior mutability.
     fn promotable_ty(&self, t: Ty<'db>) -> bool { !self.cx.needs_drop(t) && self.freeze(t, 8) }
     fn freeze(&self, t: Ty<'db>, fuel: u32) -> bool {
         if fuel == 0 { return false; }
@@ -1022,7 +1022,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         }
     }
 
-    // ----- blocs et instructions -----
+    // ----- blocks and statements -----
     fn block_expr(&mut self, dest: &Pl<'db>, e: ExprId, stmts: &[Statement], tail: Option<ExprId>, label: Option<LabelId>) -> Res<()> {
         let exit = label.map(|_| self.block());
         if let Some(exit) = exit { self.targets.push(Target { label, is_loop: false, dest: dest.clone(), depth: self.scopes.len(), exit, next: exit }); }
@@ -1032,7 +1032,7 @@ impl<'a, 'db> Lower<'a, 'db> {
                 Statement::Item(_) => {}
                 Statement::Expr { expr, .. } => self.temps(|s| s.to_temp(*expr, s.adj(*expr)).map(|_| ()))?,
                 Statement::Let { pat, initializer: None, .. } => self.schedule_bindings(*pat, scope),
-                // Ni les variables ni les temporaires d'un `super let` ne meurent avec le bloc.
+                // Neither the variables nor the temporaries of a `super let` die with the block.
                 Statement::Let { pat, initializer: Some(init), .. } if self.is_super(*pat) => {
                     let scope = self.supers.get(pat).copied().unwrap_or(self.temp_scope);
                     self.let_stmt(*pat, *init, None, scope)?;
@@ -1041,7 +1041,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             }
         }
         match tail {
-            // Depuis l'édition 2024, les temporaires finaux meurent avant les variables du bloc.
+            // Since the 2024 edition, the final temporaries die before the variables of the block.
             Some(t) if !self.extended.contains_key(&t) && self.since_2024(e) => self.temps(|s| s.into(dest, t))?,
             Some(t) => self.into(dest, t)?,
             None => if dest.ty.is_unit() { self.set(dest.p.clone(), Rvalue::Aggregate(None, vec![])) },
@@ -1050,8 +1050,8 @@ impl<'a, 'db> Lower<'a, 'db> {
         if let Some(exit) = exit { self.targets.pop(); self.end(Term::Goto(exit), exit); }
         Ok(())
     }
-    /// Règles de l'édition 2024 pour les temporaires de cette expression ? C'est l'édition du texte qui compte : un bloc
-    /// écrit par une macro suit celle de la crate qui définit la macro.
+    /// 2024 edition rules for the temporaries of this expression? The edition of the text is what counts: a block
+    /// written by a macro follows that of the crate that defines the macro.
     fn since_2024(&self, e: ExprId) -> bool {
         let made = || {
             let src = self.owner.source_map(self.cx.db)?.expr_syntax(e).ok()?;
@@ -1060,8 +1060,8 @@ impl<'a, 'db> Lower<'a, 'db> {
         };
         made().unwrap_or(self.edition) >= Edition::Edition2024
     }
-    /// `super let`, que rust-analyzer lit comme un `let` : variable qu'il crée pour `format_args!`, ou macro de
-    /// `std` comme `pin!`. Les paramètres d'une `async fn` ont le même genre de nom, mais sont `mut`.
+    /// `super let`, which rust-analyzer reads as a `let`: variable that it creates for `format_args!`, or macro of
+    /// `std` like `pin!`. The parameters of an `async fn` have the same kind of name, but are `mut`.
     fn is_super(&self, p: PatId) -> bool {
         if matches!(&self.store[p], Pat::Bind { id, .. } if self.store[*id].mode == BindingAnnotation::Unannotated && self.store[*id].name.as_str().starts_with("<ra@gennew>")) { return true; }
         let Some(src) = self.owner.source_map(self.cx.db).and_then(|m| m.pat_syntax(p).ok()) else { return false };
@@ -1091,7 +1091,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             self.end(Term::Goto(bound), next);
         }
         if let Some(e) = else_branch {
-            // Les temporaires de l'initialiseur meurent avant le bloc `else`.
+            // The temporaries of the initializer die before the `else` block.
             let top = self.scopes.len() - 1;
             self.emit_drops(top);
             let saved = std::mem::take(&mut self.scopes[top].drops);
@@ -1103,7 +1103,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         self.schedule_bindings(pat, scope);
         Ok(())
     }
-    /// Marque les temporaires prolongés jusqu'à la fin du bloc par un `let`.
+    /// Marks the temporaries extended until the end of the block by a `let`.
     fn extend(&mut self, e: ExprId, scope: usize) {
         let store = self.store;
         match &store[e] {
@@ -1135,7 +1135,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             _ => false,
         }
     }
-    /// Continue si `e` est vrai, sinon quitte les portées `depth..` vers `no`.
+    /// Continues if `e` is true, otherwise leaves the scopes `depth..` towards `no`.
     fn cond(&mut self, e: ExprId, depth: usize, no: Block) -> Res<()> {
         let store = self.store;
         match &store[e] {
@@ -1183,7 +1183,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         Ok(())
     }
 
-    // ----- motifs -----
+    // ----- patterns -----
     fn simple_binding(&self, p: PatId) -> Option<BindingId> {
         match &self.store[p] {
             Pat::Bind { id, subpat: None } if matches!(self.infer.binding_mode(p), None | Some(BindingMode(ByRef::No, _))) && self.infer.pat_adjustment(p).is_none_or(|a| a.is_empty()) => Some(*id),
@@ -1199,7 +1199,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     fn schedule_bindings(&mut self, p: PatId, scope: usize) {
         for (_, b) in self.bindings_of(p) { let l = self.binding(b).p.local; self.schedule(l, scope); }
     }
-    /// Choix possibles pour les motifs `a | b` qui lient des variables. Les autres sont testés sur place.
+    /// Possible choices for the `a | b` patterns that bind variables. The others are tested in place.
     fn alternatives(&self, p: PatId) -> Res<Vec<Vec<(PatId, PatId)>>> {
         let mut out = vec![vec![]];
         if let Pat::Or(alts) = &self.store[p] {
@@ -1213,20 +1213,20 @@ impl<'a, 'db> Lower<'a, 'db> {
         for k in kids {
             let ks = self.alternatives(k)?;
             out = out.iter().flat_map(|o| ks.iter().map(|k| o.iter().chain(k).copied().collect())).collect();
-            if out.len() > 256 { bail!("trop de motifs alternatifs"); }
+            if out.len() > 256 { bail!("too many or-patterns"); }
         }
         Ok(out)
     }
-    /// Place filtrée après les déréférencements implicites du motif.
+    /// Matched place after the implicit dereferences of the pattern.
     fn pat_place(&self, p: PatId, v: &Pl<'db>) -> Res<Pl<'db>> {
         let mut v = v.clone();
         for a in self.infer.pat_adjustment(p).unwrap_or(&[]) {
-            if format!("{:?}", a.kind) != "BuiltinDeref" { bail!("déréférencement surchargé dans un motif"); }
+            if format!("{:?}", a.kind) != "BuiltinDeref" { bail!("overloaded dereference in a pattern"); }
             v = self.project(&v, Proj::Deref)?;
         }
         Ok(v)
     }
-    /// Sous-motifs et leurs places.
+    /// Subpatterns and their places.
     fn sub_pats(&self, p: PatId, v: &Pl<'db>) -> Res<Vec<(PatId, Pl<'db>)>> {
         let db = self.cx.db;
         let tuple = |args: &[PatId], ellipsis: Option<u32>, n: usize| -> Vec<(PatId, u32)> {
@@ -1235,19 +1235,19 @@ impl<'a, 'db> Lower<'a, 'db> {
         };
         Ok(match &self.store[p] {
             Pat::Tuple { args, ellipsis } => {
-                let TyKind::Tuple(ts) = v.ty.kind() else { bail!("motif de tuple sur {:?}", v.ty) };
+                let TyKind::Tuple(ts) = v.ty.kind() else { bail!("tuple pattern on {:?}", v.ty) };
                 tuple(args, *ellipsis, ts.len()).into_iter().map(|(a, i)| Ok((a, self.project(v, Proj::Field(None, i))?))).collect::<Res<_>>()?
             }
             Pat::TupleStruct { args, ellipsis, .. } => {
-                let Some(var) = self.infer.variant_resolution_for_pat(p) else { bail!("variante non résolue") };
+                let Some(var) = self.infer.variant_resolution_for_pat(p) else { bail!("unresolved variant") };
                 let vi = self.variant_index(var);
                 tuple(args, *ellipsis, self.cx.field_count(var) as usize).into_iter().map(|(a, i)| Ok((a, self.project(v, Proj::Field(vi, i))?))).collect::<Res<_>>()?
             }
             Pat::Record { args, .. } => {
-                let Some(var) = self.infer.variant_resolution_for_pat(p) else { bail!("variante non résolue") };
+                let Some(var) = self.infer.variant_resolution_for_pat(p) else { bail!("unresolved variant") };
                 let vi = self.variant_index(var);
                 args.iter().map(|f| {
-                    let Some(i) = var.fields(db).field(&f.name) else { bail!("champ inconnu") };
+                    let Some(i) = var.fields(db).field(&f.name) else { bail!("unknown field") };
                     Ok((f.pat, self.project(v, Proj::Field(vi, u32::from(i.into_raw())))?))
                 }).collect::<Res<_>>()?
             }
@@ -1283,8 +1283,8 @@ impl<'a, 'db> Lower<'a, 'db> {
             TyKind::Ref(_, t, _) if t.is_str() || matches!(t.kind(), TyKind::Slice(e) if e.is_u8()) => self.check(Rvalue::BytesEq(here, c), no),
             TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Array(e, _) if e.is_u8()) => self.check(Rvalue::BytesEq(here, c), no),
             _ => {
-                // Constante structurée : `PartialEq::eq`.
-                let Some(f) = self.cx.it().lang_items().PartialEq.and_then(|t| t.trait_items(self.cx.db).method_by_name(&crate::ty::name("eq"))) else { bail!("PartialEq introuvable") };
+                // Structured constant: `PartialEq::eq`.
+                let Some(f) = self.cx.it().lang_items().PartialEq.and_then(|t| t.trait_items(self.cx.db).method_by_name(&crate::ty::name("eq"))) else { bail!("PartialEq not found") };
                 let (k, a, b, r) = (self.temp(v.ty), self.temp(self.cx.mk_ref(v.ty)), self.temp(self.cx.mk_ref(v.ty)), self.temp(self.bool_ty()));
                 self.set(k.p.clone(), Rvalue::Use(c));
                 self.set(a.p.clone(), Rvalue::Addr(v.p.clone()));
@@ -1307,7 +1307,7 @@ impl<'a, 'db> Lower<'a, 'db> {
             _ => { let t = self.temp(ty); self.into_adj(&t, e, &[])?; Ok(Operand::Copy(t.p)) }
         }
     }
-    /// Vérifie que `v` correspond au motif, sinon va à `no`. Ne lie rien.
+    /// Checks that `v` matches the pattern, otherwise goes to `no`. Binds nothing.
     fn test(&mut self, p: PatId, v: &Pl<'db>, no: Block) -> Res<()> {
         let store = self.store;
         let v = &self.pat_place(p, v)?;
@@ -1355,15 +1355,15 @@ impl<'a, 'db> Lower<'a, 'db> {
                     self.check(Rvalue::Bin(if slice.is_some() { Bin::Ge } else { Bin::Eq }, Operand::Copy(n.p), k), no);
                 }
             }
-            Pat::NotNull | Pat::Box { .. } | Pat::Deref { .. } => bail!("motif non pris en charge"),
+            Pat::NotNull | Pat::Box { .. } | Pat::Deref { .. } => bail!("unsupported pattern"),
             _ => {}
         }
         for (s, sv) in self.sub_pats(p, v)? { self.test(s, &sv, no)?; }
         Ok(())
     }
-    /// Constante locale à un bloc : le résolveur de la fonction ne la voit pas, celui du bloc si.
+    /// Constant local to a block: the resolver of the function does not see it, that of the block does.
     fn pat_block_const(&mut self, p: PatId, v: &Pl<'db>, no: Block) -> Res<()> {
-        let Pat::Path(path) = &self.store[p] else { bail!("chemin attendu") };
+        let Pat::Path(path) = &self.store[p] else { bail!("path expected") };
         let hygiene = self.store.pat_path_hygiene(p);
         for (e, _) in self.store.exprs() {
             let mut r = self.resolver.clone();
@@ -1372,9 +1372,9 @@ impl<'a, 'db> Lower<'a, 'db> {
                 return self.test_eq(v, Operand::Const(Const::Item(c, GenericArgs::empty()), v.ty), no);
             }
         }
-        bail!("constante de motif introuvable")
+        bail!("pattern constant not found")
     }
-    /// Lie les variables du motif, déjà vérifié.
+    /// Binds the variables of the pattern, already checked.
     fn bind(&mut self, p: PatId, v: &Pl<'db>) -> Res<()> {
         let v = &self.pat_place(p, v)?;
         if let Some(a) = self.or_choice.get(&p).copied() { return self.bind(a, v); }
@@ -1400,13 +1400,13 @@ impl<'a, 'db> Lower<'a, 'db> {
         Ok(())
     }
 
-    // ----- affectation -----
+    // ----- assignment -----
     fn assignment(&mut self, target: PatId, value: ExprId) -> Res<()> {
         match &self.store[target] {
             Pat::Wild => { if self.is_place(value) { self.place(value)?; } else { self.to_temp(value, self.adj(value))?; } Ok(()) }
             Pat::Expr(_) | Pat::Path(_) => { let v = self.to_temp(value, self.adj(value))?; self.assign_to(target, &v) }
             _ => {
-                // Comme `{ let (x, y) = valeur; a = x; b = y; }` : le reste de la valeur meurt avant.
+                // Like `{ let (x, y) = value; a = x; b = y; }`: the rest of the value dies before.
                 let scope = self.push();
                 let parts = self.temps(|s| {
                     let v = s.place(value)?;
@@ -1442,19 +1442,19 @@ impl<'a, 'db> Lower<'a, 'db> {
             Pat::Expr(e) => self.place_adj(*e, &[])?,
             Pat::Path(path) if self.infer.variant_resolution_for_pat(target).is_none() => {
                 let hygiene = self.store.pat_path_hygiene(target);
-                // Une variable locale : on la cherche par le résolveur, puis par nom.
+                // A local variable: looked up through the resolver, then by name.
                 let found = match self.resolver.resolve_path_in_value_ns_fully(self.cx.db, path, hygiene) {
                     Some(ValueNs::LocalBinding(b)) => Some(b),
                     _ => None,
                 };
-                let Some(b) = found else { bail!("cible d'affectation introuvable") };
+                let Some(b) = found else { bail!("assignment target not found") };
                 self.binding(b)
             }
             _ => { for (s, sv) in self.sub_pats(target, v)? { self.assign_to(s, &sv)?; } return Ok(()); }
         };
         let o = self.take(v);
         if self.cx.needs_drop(dest.ty) {
-            // L'ancienne valeur est détruite ; la nouvelle est posée même si cette destruction panique.
+            // The old value is dropped; the new one is stored even if this drop panics.
             let on_unwind = match self.unwind() { Some(b) => b, None => self.resume_block() };
             let pad = self.block();
             self.body.blocks[pad as usize] = Bb { stmts: vec![Stmt { dest: dest.p.clone(), rv: Rvalue::Use(o.clone()) }], term: Term::Goto(on_unwind) };
@@ -1466,7 +1466,7 @@ impl<'a, 'db> Lower<'a, 'db> {
     }
 }
 
-/// Applique `f` à toutes les places du corps, y compris les registres d'indice.
+/// Applies `f` to all the places of the body, including the index registers.
 pub fn for_places(b: &mut Body<'_>, mut f: impl FnMut(&mut Place)) {
     fn op(o: &mut Operand<'_>, f: &mut impl FnMut(&mut Place)) { if let Operand::Copy(p) | Operand::Move(p) = o { f(p) } }
     for bb in &mut b.blocks {

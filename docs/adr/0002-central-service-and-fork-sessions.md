@@ -150,7 +150,7 @@ Measured on 2026-12-26: the web server of the backend project (PostgreSQL, backg
 
 ## Known limits
 
-- `--natif` and `--eco` are not accepted with `--service`.
+- `--native` and `--eco` are not accepted with `--service`.
 - The program has no controlling terminal: it does read from and write to the terminal, but cannot open `/dev/tty`.
 - A worktree shares the outputs of the base's build scripts if their inputs are identical. A script that
   reads something else, such as the commit number, will give the base's value.
@@ -172,7 +172,7 @@ Measured on 2026-12-26: the web server of the backend project (PostgreSQL, backg
 ## Steps
 
 1. **Feasibility**: done, see above. The `project::Front` loader and `Machine::switch` came out of it.
-2. **Shared disk cache**: done for build scripts, macros and C libraries. The `--natif` bridges
+2. **Shared disk cache**: done for build scripts, macros and C libraries. The `--native` bridges
    and the cleanup remain.
 3. **Service and sessions**: done. `run` and `watch` accept `--service` (or `KAO_SERVICE=1`), `list` and `stop` control
    the service. A base without a program stops after 30 minutes.

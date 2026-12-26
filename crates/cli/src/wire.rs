@@ -1,12 +1,12 @@
-//! Échanges entre clients, service et bases, par sockets Unix : une demande est une suite de champs, accompagnée des
-//! descripteurs que la session doit reprendre. Les réponses sont des lignes de texte.
+//! Exchanges between clients, service and bases, over Unix sockets: a request is a sequence of fields, along with the
+//! descriptors that the session must take over. The answers are lines of text.
 use std::{io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::net::UnixStream}};
 
-/// Plus qu'aucun environnement réel ; protège d'un client qui parlerait un autre langage.
+/// More than any real environment; protects from a client that would speak another language.
 const MAX: usize = 64 << 20;
 const FDS: usize = 8;
 
-/// Envoie les champs ; les descripteurs voyagent avec les premiers octets.
+/// Sends the fields; the descriptors travel with the first bytes.
 pub fn send(s: &UnixStream, fields: &[Vec<u8>], fds: &[RawFd]) -> io::Result<()> {
     assert!(fds.len() <= FDS);
     let mut b = vec![0; 8];
@@ -32,7 +32,7 @@ pub fn send(s: &UnixStream, fields: &[Vec<u8>], fds: &[RawFd]) -> io::Result<()>
     s.write_all(&b[sent as usize..])
 }
 
-/// Reçoit une demande. `None` : l'autre côté a fermé.
+/// Receives a request. `None`: the other side closed.
 pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)>> {
     let mut head = [0u8; 8];
     let mut control = [0u64; 16];
@@ -56,7 +56,7 @@ pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)
     if n == 0 { return Ok(None); }
     let mut s = s;
     s.read_exact(&mut head[n as usize..])?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "demande mal formée");
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed request");
     let len = usize::try_from(u64::from_ne_bytes(head)).ok().filter(|n| *n <= MAX).ok_or_else(bad)?;
     let mut b = vec![0; len];
     s.read_exact(&mut b)?;
@@ -70,10 +70,10 @@ pub fn receive(s: &UnixStream) -> io::Result<Option<(Vec<Vec<u8>>, Vec<OwnedFd>)
     Ok(Some((fields, fds)))
 }
 
-/// Une ligne de réponse. Le client a pu partir.
+/// One line of answer. The client may be gone.
 pub fn say(s: &UnixStream, line: &str) { let mut s = s; let _ = s.write_all(format!("{}\n", line.replace('\n', "\u{1f}")).as_bytes()); }
 
-/// Attend qu'un de ces descripteurs soit lisible ou fermé. Vide : délai écoulé.
+/// Waits for one of these descriptors to be readable or closed. Empty: the delay ran out.
 pub fn wait(fds: &[RawFd], delay: Option<std::time::Duration>) -> Vec<RawFd> {
     let mut p: Vec<libc::pollfd> = fds.iter().map(|f| libc::pollfd { fd: *f, events: libc::POLLIN, revents: 0 }).collect();
     let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, delay.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32)) };

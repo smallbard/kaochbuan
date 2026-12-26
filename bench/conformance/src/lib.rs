@@ -1,4 +1,4 @@
-//! Chaque cas renvoie une trace de 32 u64, comparée entre natif et MIR interprété.
+//! Each case returns a trace of 32 u64, compared between native code and interpreted MIR.
 #![allow(dead_code, unused_variables, unused_assignments, clippy::all)]
 use std::cell::Cell;
 
@@ -17,9 +17,9 @@ impl T {
         o
     }
 }
-/// Enregistre son numéro quand il est détruit.
+/// Records its number when it is dropped.
 pub struct D<'a>(pub &'a T, pub u64);
-/// Empreinte de nombreuses valeurs : la trace n'en garde que 32.
+/// Digest of many values: the trace keeps only 32 of them.
     pub struct H(pub Cell<u64>);
     impl H { pub fn p(&self, x: u64) { self.0.set(self.0.get().wrapping_mul(1_000_003).wrapping_add(x)); } }
     impl Drop for D<'_> { fn drop(&mut self) { self.0.p(self.1); } }
@@ -75,9 +75,9 @@ pub mod support {
     impl Pick for u64 { fn pick(&self) -> u64 { 1 } }
     impl Pick for &u64 { fn pick(&self) -> u64 { 2 } }
     pub fn caught(f: impl FnOnce()) -> bool { std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() }
-    pub fn boom(t: &T) { if t.n.get() < 1000 { panic!("boum"); } }
+    pub fn boom(t: &T) { if t.n.get() < 1000 { panic!("boom"); } }
     pub fn boom_d(t: &T) -> D<'_> { boom(t); D(t, 99) }
-    /// Panique pendant sa destruction.
+    /// Panics while being dropped.
     pub struct Bomb<'a>(pub &'a T, pub u64);
     impl Drop for Bomb<'_> { fn drop(&mut self) { self.0.p(self.1); boom(self.0); } }
     pub struct Bomb2<'a>(pub &'a T, pub u64, pub bool);
@@ -92,16 +92,16 @@ pub mod support {
     impl Sub_ for Sq {}
     #[repr(i8)] #[derive(Clone, Copy)] pub enum Sig { A = -3, B, C = 7 }
     pub use std::{future::Future, pin::{Pin, pin}, task::{Context, Poll, Waker}};
-    /// Suspendu `n` fois, puis rend sa deuxième valeur.
+    /// Suspended `n` times, then returns its second value.
     pub struct Later<V>(pub u32, pub Option<V>);
     impl<V: Unpin> Future for Later<V> { type Output = V; fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<V> { if self.0 == 0 { Poll::Ready(self.1.take().unwrap()) } else { self.0 -= 1; Poll::Pending } } }
     pub fn later<V: Unpin>(n: u32, v: V) -> Later<V> { Later(n, Some(v)) }
     pub fn step<F: Future + ?Sized>(f: Pin<&mut F>) -> Option<F::Output> { match f.poll(&mut Context::from_waker(Waker::noop())) { Poll::Ready(v) => Some(v), Poll::Pending => None } }
-    /// Résultat, et nombre d'appels à `poll`.
+    /// Result, and number of calls to `poll`.
     pub fn run<F: Future>(f: F) -> (F::Output, u64) { let mut f = pin!(f); let mut n = 1; loop { if let Some(v) = step(f.as_mut()) { return (v, n); } n += 1; } }
-    /// Empreinte d'une trace à part.
+    /// Digest of a separate trace.
     pub fn apart(f: impl FnOnce(&T)) -> u64 { let t = T::new(); f(&t); t.out().iter().fold(t.n.get() as u64, |h, x| h.wrapping_mul(1_000_003).wrapping_add(*x)) }
-    /// Une valeur par essai : le futur est abandonné après 0, 1, 2… `poll`, jusqu'à ce qu'il se termine.
+    /// One value per try: the future is dropped after 0, 1, 2… `poll`, until it completes.
     pub fn abandon(t: &T, f: impl AsyncFn(&T)) {
         for n in 0..32 {
             let mut done = false;
@@ -201,18 +201,18 @@ cases! {
         hash_fixed => |t| { use std::hash::*; for k in 0..20u64 { let mut h = std::hash::DefaultHasher::new(); (k * 77, "ab", k as u8).hash(&mut h); t.p(h.finish()); } }
         hashmap_fixed => |t| { use std::{collections::HashMap, hash::*}; type M = HashMap<u64, u64, BuildHasherDefault<DefaultHasher>>; for s in 0..30u64 { let mut m = M::default(); for i in 0..20 { *m.entry(i % 7 + s * 1000).or_insert(0) += i; } t.p(m.values().sum::<u64>() * 100 + m.len() as u64); } }
         hashmap_grow => |t| { use std::{collections::HashMap, hash::*}; let mut m: HashMap<u64, u64, BuildHasherDefault<DefaultHasher>> = Default::default(); for i in 0..300 { m.insert(i * 13, i); } for i in 0..300 { if i % 3 != 0 { m.remove(&(i * 13)); } } t.p(m.len() as u64); for i in 0..200 { m.insert(i, i); } t.p(m.len() as u64); t.p(m.iter().map(|(k, v)| k * 31 + v).sum()); t.p(m.keys().fold(7, |a, k| a * 31 % 1_000_003 + k)); }
-        hashmap_strings => |t| { let mut m = std::collections::HashMap::new(); for w in "le vent se lève il faut tenter de vivre le vent le".split(' ') { *m.entry(w.to_string()).or_insert(0u64) += 1; } let mut v: Vec<_> = m.into_iter().collect(); v.sort(); for (w, n) in v { t.p(fnv(w.as_bytes()) ^ n); } }
+        hashmap_strings => |t| { let mut m = std::collections::HashMap::new(); for w in "the wind is rising we must try to live the wind the".split(' ') { *m.entry(w.to_string()).or_insert(0u64) += 1; } let mut v: Vec<_> = m.into_iter().collect(); v.sort(); for (w, n) in v { t.p(fnv(w.as_bytes()) ^ n); } }
         threads_shared => |t| { use std::sync::{*, atomic::*}; let n = Arc::new(AtomicU64::new(0)); let m = Arc::new(Mutex::new(vec![])); let hs: Vec<_> = (0..4u64).map(|i| { let (n, m) = (n.clone(), m.clone()); std::thread::spawn(move || { for k in 0..200 { n.fetch_add(k, Ordering::Relaxed); } m.lock().unwrap().push(i); i * 10 }) }).collect(); let s: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum(); t.p(s); t.p(n.load(Ordering::SeqCst)); let mut v = m.lock().unwrap().clone(); v.sort(); for x in v { t.p(x); } }
-        threads_contention => |t| { use std::sync::{*, atomic::*}; static PASSE: AtomicU8 = AtomicU8::new(0); static UNE: LazyLock<Vec<u64>> = LazyLock::new(|| { PASSE.fetch_add(1, Ordering::SeqCst); (0..50).collect() }); let (c, m, rw, cv) = (AtomicU64::new(0), Mutex::new([0u64; 4]), RwLock::new(vec![0u64; 3]), (Mutex::new(0u32), Condvar::new())); let (x, y, both) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)); std::thread::scope(|s| { for i in 0..6u64 { let (c, m, rw, cv) = (&c, &m, &rw, &cv); s.spawn(move || { for k in 0..500 { c.fetch_add(k, Ordering::Relaxed); m.lock().unwrap()[k as usize % 4] += i + UNE[7]; if k % 50 == 0 { for v in rw.write().unwrap().iter_mut() { *v += 1; } } else { let g = rw.read().unwrap(); assert!(g[0] == g[1] && g[1] == g[2]); } } *cv.0.lock().unwrap() += 1; cv.1.notify_all(); }); } let mut g = cv.0.lock().unwrap(); while *g < 6 { g = cv.1.wait(g).unwrap(); } }); for _ in 0..200 { let b = Barrier::new(2); x.store(0, Ordering::SeqCst); y.store(0, Ordering::SeqCst); let (r1, r2) = std::thread::scope(|s| { let h = s.spawn(|| { b.wait(); x.store(1, Ordering::SeqCst); y.load(Ordering::SeqCst) }); b.wait(); y.store(1, Ordering::SeqCst); let r = x.load(Ordering::SeqCst); (r, h.join().unwrap()) }); if r1 == 0 && r2 == 0 { both.fetch_add(1, Ordering::Relaxed); } } t.p(c.into_inner()); for v in m.into_inner().unwrap() { t.p(v); } t.p(rw.into_inner().unwrap()[2]); t.p(PASSE.load(Ordering::SeqCst) as u64); t.p(both.into_inner() as u64); }
+        threads_contention => |t| { use std::sync::{*, atomic::*}; static RUNS: AtomicU8 = AtomicU8::new(0); static LIST: LazyLock<Vec<u64>> = LazyLock::new(|| { RUNS.fetch_add(1, Ordering::SeqCst); (0..50).collect() }); let (c, m, rw, cv) = (AtomicU64::new(0), Mutex::new([0u64; 4]), RwLock::new(vec![0u64; 3]), (Mutex::new(0u32), Condvar::new())); let (x, y, both) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)); std::thread::scope(|s| { for i in 0..6u64 { let (c, m, rw, cv) = (&c, &m, &rw, &cv); s.spawn(move || { for k in 0..500 { c.fetch_add(k, Ordering::Relaxed); m.lock().unwrap()[k as usize % 4] += i + LIST[7]; if k % 50 == 0 { for v in rw.write().unwrap().iter_mut() { *v += 1; } } else { let g = rw.read().unwrap(); assert!(g[0] == g[1] && g[1] == g[2]); } } *cv.0.lock().unwrap() += 1; cv.1.notify_all(); }); } let mut g = cv.0.lock().unwrap(); while *g < 6 { g = cv.1.wait(g).unwrap(); } }); for _ in 0..200 { let b = Barrier::new(2); x.store(0, Ordering::SeqCst); y.store(0, Ordering::SeqCst); let (r1, r2) = std::thread::scope(|s| { let h = s.spawn(|| { b.wait(); x.store(1, Ordering::SeqCst); y.load(Ordering::SeqCst) }); b.wait(); y.store(1, Ordering::SeqCst); let r = x.load(Ordering::SeqCst); (r, h.join().unwrap()) }); if r1 == 0 && r2 == 0 { both.fetch_add(1, Ordering::Relaxed); } } t.p(c.into_inner()); for v in m.into_inner().unwrap() { t.p(v); } t.p(rw.into_inner().unwrap()[2]); t.p(RUNS.load(Ordering::SeqCst) as u64); t.p(both.into_inner() as u64); }
         threads_spin => |t| { use std::sync::atomic::*; let f = AtomicBool::new(false); let mut x = 1u64; std::thread::scope(|s| { s.spawn(|| { while !f.load(Ordering::Acquire) {} x += 4; }); f.store(true, Ordering::Release); }); t.p(x); }
         threads_channel => |t| { let (tx, rx) = std::sync::mpsc::channel(); for i in 0..3u64 { let tx = tx.clone(); std::thread::spawn(move || tx.send(i * i).unwrap()); } drop(tx); let mut v: Vec<u64> = rx.iter().collect(); v.sort(); for x in v { t.p(x); } }
-        threads_panic => |t| { let r = std::thread::spawn(|| -> u64 { panic!("perdu") }).join(); t.p((*r.unwrap_err().downcast_ref::<&str>().unwrap() == "perdu") as u64); }
+        threads_panic => |t| { let r = std::thread::spawn(|| -> u64 { panic!("lost") }).join(); t.p((*r.unwrap_err().downcast_ref::<&str>().unwrap() == "lost") as u64); }
         thread_locals => |t| { thread_local! { static N: std::cell::Cell<u64> = const { std::cell::Cell::new(3) }; static S: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(vec![1]); } N.set(8); S.with_borrow_mut(|v| *v = vec![1, 2]); let r = std::thread::spawn(|| { S.with_borrow_mut(|v| v.push(9)); (N.get(), S.with_borrow(|v| v.len() as u64)) }).join().unwrap(); t.p(r.0); t.p(r.1); t.p(N.get()); t.p(S.with_borrow(|v| v.len() as u64)); }
-        debug_derive => |t| { #[derive(Debug, Default, Clone)] struct P { x: u32, nom: String, o: Option<(i8, char)> } #[derive(Debug, Default)] enum E { A(P), B { v: Vec<u8> }, #[default] C } let p = P { x: 3, nom: "é\n".into(), o: Some((-1, 'z')) }; t.p(fnv(format!("{p:?} {p:#?}").as_bytes())); t.p(fnv(format!("{:?} {:?} {:?}", E::A(P::default()), E::B { v: vec![1, 2] }, E::default()).as_bytes())); }
-        format_temps => |t| { let s = format!("{:?}|{}", vec![1u8, 2], { let d = D(t, 1); d.1 }); t.p(fnv(s.as_bytes())); fn f(a: std::fmt::Arguments) -> u64 { fnv(a.to_string().as_bytes()) } t.p(f(format_args!("{:?} {:>3}", vec![D(t, 2).1, 3], String::from("x").as_str()))); let a = format_args!("{}{}", 1, String::from("fin")); t.p(f(a)); }
-        static_temps => |t| { use std::sync::{Mutex, atomic::*}; struct Tags { n: [u8; 0], tags: [u8; 8] } const TAGS: Tags = Tags { n: [], tags: [7; 8] }; fn vide() -> &'static [u8; 8] { &TAGS.tags } static M: Mutex<Vec<u64>> = Mutex::new(Vec::new()); static A: AtomicU64 = AtomicU64::new(4); const fn double(x: u64) -> [u64; 2] { [x, x * 2] } static R: &[&[u64; 2]] = &[&double(4), &double(5)]; let a = vide(); fn pile(n: u64) -> u64 { let v = [n; 20]; v.iter().sum() } t.p(pile(3)); t.p(fnv(a)); M.lock().unwrap().push(5); t.p(M.lock().unwrap().len().min(1) as u64); A.store(9, Ordering::Relaxed); t.p(pile(4)); t.p(A.load(Ordering::Relaxed)); t.p(R[0][1] * 100 + R[1][1]); let s: &'static i32 = &(3 + 4 * 2); t.p(*s as u64); }
-        threads_statics => |t| { const fn table() -> [u64; 4096] { let mut a = [0; 4096]; let mut i = 0; while i < 4096 { a[i] = (i as u64).wrapping_mul(0x9E37) ^ 7; i += 1; } a } static GRANDE: [u64; 4096] = table(); static REF: &[u64; 4096] = &GRANDE; let v: Vec<_> = (0..8).map(|k| std::thread::spawn(move || { let mut n = 0u64; for i in 0..2000 * k { n = n.wrapping_add(i ^ 3); } std::hint::black_box(n); REF.iter().fold(0u64, |a, x| a.wrapping_add(*x)) })).collect(); for h in v { t.p(h.join().unwrap()); } }
-        files => |t| { use std::io::{Read, Write}; let p = std::env::temp_dir().join(format!("kao-{}", std::process::id())); std::fs::File::create(&p).unwrap().write_all(b"un\ndeux\n").unwrap(); let mut s = String::new(); std::fs::File::open(&p).unwrap().read_to_string(&mut s).unwrap(); t.p(fnv(s.as_bytes())); t.p(std::fs::metadata(&p).unwrap().len()); std::fs::remove_file(&p).unwrap(); t.p(std::fs::read(&p).is_err() as u64); }
+        debug_derive => |t| { #[derive(Debug, Default, Clone)] struct P { x: u32, name: String, o: Option<(i8, char)> } #[derive(Debug, Default)] enum E { A(P), B { v: Vec<u8> }, #[default] C } let p = P { x: 3, name: "é\n".into(), o: Some((-1, 'z')) }; t.p(fnv(format!("{p:?} {p:#?}").as_bytes())); t.p(fnv(format!("{:?} {:?} {:?}", E::A(P::default()), E::B { v: vec![1, 2] }, E::default()).as_bytes())); }
+        format_temps => |t| { let s = format!("{:?}|{}", vec![1u8, 2], { let d = D(t, 1); d.1 }); t.p(fnv(s.as_bytes())); fn f(a: std::fmt::Arguments) -> u64 { fnv(a.to_string().as_bytes()) } t.p(f(format_args!("{:?} {:>3}", vec![D(t, 2).1, 3], String::from("x").as_str()))); let a = format_args!("{}{}", 1, String::from("end")); t.p(f(a)); }
+        static_temps => |t| { use std::sync::{Mutex, atomic::*}; struct Tags { n: [u8; 0], tags: [u8; 8] } const TAGS: Tags = Tags { n: [], tags: [7; 8] }; fn empty() -> &'static [u8; 8] { &TAGS.tags } static M: Mutex<Vec<u64>> = Mutex::new(Vec::new()); static A: AtomicU64 = AtomicU64::new(4); const fn double(x: u64) -> [u64; 2] { [x, x * 2] } static R: &[&[u64; 2]] = &[&double(4), &double(5)]; let a = empty(); fn stack(n: u64) -> u64 { let v = [n; 20]; v.iter().sum() } t.p(stack(3)); t.p(fnv(a)); M.lock().unwrap().push(5); t.p(M.lock().unwrap().len().min(1) as u64); A.store(9, Ordering::Relaxed); t.p(stack(4)); t.p(A.load(Ordering::Relaxed)); t.p(R[0][1] * 100 + R[1][1]); let s: &'static i32 = &(3 + 4 * 2); t.p(*s as u64); }
+        threads_statics => |t| { const fn table() -> [u64; 4096] { let mut a = [0; 4096]; let mut i = 0; while i < 4096 { a[i] = (i as u64).wrapping_mul(0x9E37) ^ 7; i += 1; } a } static LARGE: [u64; 4096] = table(); static REF: &[u64; 4096] = &LARGE; let v: Vec<_> = (0..8).map(|k| std::thread::spawn(move || { let mut n = 0u64; for i in 0..2000 * k { n = n.wrapping_add(i ^ 3); } std::hint::black_box(n); REF.iter().fold(0u64, |a, x| a.wrapping_add(*x)) })).collect(); for h in v { t.p(h.join().unwrap()); } }
+        files => |t| { use std::io::{Read, Write}; let p = std::env::temp_dir().join(format!("kao-{}", std::process::id())); std::fs::File::create(&p).unwrap().write_all(b"one\ntwo\n").unwrap(); let mut s = String::new(); std::fs::File::open(&p).unwrap().read_to_string(&mut s).unwrap(); t.p(fnv(s.as_bytes())); t.p(std::fs::metadata(&p).unwrap().len()); std::fs::remove_file(&p).unwrap(); t.p(std::fs::read(&p).is_err() as u64); }
         time_env => |t| { let i = std::time::Instant::now(); t.p((i.elapsed().as_secs() < 5) as u64); t.p(std::env::var("KAO_ABSENT").is_err() as u64); t.p((std::time::SystemTime::now() > std::time::UNIX_EPOCH) as u64); }
         mutex_arc => |t| { let m = std::sync::Arc::new(std::sync::Mutex::new(4u64)); *m.lock().unwrap() += 1; t.p(*m.lock().unwrap()); }
         threads => |t| { let h = std::thread::spawn(|| 5u64); t.p(h.join().unwrap()); }
@@ -234,7 +234,7 @@ cases! {
         memchr => |t| { t.p(::memchr::memchr(b'z', b"abcdefghijklmnopqrstuvwxyz0123456789").unwrap() as u64); t.p(::memchr::memmem::find(b"hello world", b"wor").unwrap() as u64); }
         globset => |t| { let g = ::globset::Glob::new("*.{rs,toml}").unwrap().compile_matcher(); t.p(g.is_match("main.rs") as u64); t.p(g.is_match("main.c") as u64); }
     }
-    // Écrits après la première version complète de la VM, pour vérifier qu'elle n'est pas ajustée au reste.
+    // Written after the first complete version of the VM, to check that it is not tuned to the rest.
     unwind {
         order => |t| { caught(|| { let a = D(t, 1); let b = D(t, 2); { let c = D(t, 3); } if t.n.get() == 1 { panic!("x"); } t.p(99); }); t.p(9); }
         args => |t| { fn f(a: D, b: D) {} caught(|| f(D(t, 1), { let k = D(t, 2); boom(t); k })); t.p(9); }
@@ -259,7 +259,7 @@ cases! {
         pointers => |t| { fn a(x: u64) -> u64 { x + 1 } fn b(x: u64) -> u64 { x * 3 } fn c(x: u64) -> u64 { if x > 50 { x - 50 } else { x } } let f: [fn(u64) -> u64; 3] = [a, b, c]; let mut s = 1u64; for i in 0..2000 { s = f[i % 3](s) % 1000; } t.p(s); let mut g: Vec<Box<dyn FnOnce(u64) -> u64>> = vec![]; for i in 0..20u64 { let v = vec![i; 2]; g.push(Box::new(move |x| x + v[1])); } for h in g { s = h(s); } t.p(s); }
         mutual => |t| { fn even(n: u64) -> bool { n == 0 || odd(n - 1) } fn odd(n: u64) -> bool { n != 0 && even(n - 1) } for i in 0..30 { t.p(even(i * 7) as u64); } }
         overflow_inside => |t| { fn f(n: u8) -> u8 { if n > 200 { n + std::hint::black_box(100) } else { f(n + 1) } } for i in 0..5 { t.p(caught(|| { t.p(f(180 + i) as u64); }) as u64); } }
-        in_threads => |t| { let v: Vec<_> = (0..8u64).map(|i| std::thread::spawn(move || { let mut s = 0; for k in 0..6 { s += fib(12 + (i + k) % 4); let r = std::panic::catch_unwind(|| { fn p(n: u64) -> u64 { let b = Box::new(n); if n == 0 { panic!("fond") } p(n - 1) + *b } p(20 + i) }); s += r.is_err() as u64; } s })).collect(); for h in v { t.p(h.join().unwrap()); } }
+        in_threads => |t| { let v: Vec<_> = (0..8u64).map(|i| std::thread::spawn(move || { let mut s = 0; for k in 0..6 { s += fib(12 + (i + k) % 4); let r = std::panic::catch_unwind(|| { fn p(n: u64) -> u64 { let b = Box::new(n); if n == 0 { panic!("bottom") } p(n - 1) + *b } p(20 + i) }); s += r.is_err() as u64; } s })).collect(); for h in v { t.p(h.join().unwrap()); } }
     }
     moves {
         array_pattern => |t| { let a = [D(t, 1), D(t, 2), D(t, 3)]; let [x, _, z] = a; t.p(9); drop(z); t.p(8); }
@@ -311,17 +311,17 @@ cases! {
         iters => |t| { let a = [3u64, 1, 4, 1, 5]; t.p(a.iter().zip(a.iter().skip(1)).filter(|(x, y)| x < y).count() as u64); t.p(a.windows(2).map(|w| w[0] * w[1]).sum()); t.p(a.iter().enumerate().min_by_key(|(_, x)| **x).unwrap().0 as u64); t.p(a.iter().take_while(|x| **x != 4).count() as u64); t.p(a.iter().rev().position(|x| *x == 1).unwrap() as u64); t.p((1..4u64).flat_map(|i| (0..i).map(move |j| i * j)).sum()); let mut p = a.iter().peekable(); let mut n = 0; while let Some(x) = p.next() { if p.peek().is_some_and(|y| *y > x) { n += 1; } } t.p(n); t.p(a.iter().any(|x| *x == 5) as u64); t.p((0..10u64).chain(20..22).skip_while(|x| *x < 8).fold(0, |s, x| s * 3 + x)); }
         text => |t| { t.p("héé".chars().rev().map(|c| c as u64).sum()); t.p("a,b,,c".split(',').count() as u64); t.p("  x y ".trim().len() as u64); t.p("-123".parse::<i64>().unwrap() as u64); t.p("2.5".parse::<f64>().unwrap().to_bits()); t.p('f'.to_digit(16).unwrap() as u64); t.p("z9".bytes().fold(0, |a, b| a * 256 + b as u64)); t.p("abc".cmp("abd") as i8 as u64); t.p("x".parse::<u8>().is_err() as u64); t.p("é".is_char_boundary(1) as u64); }
         numbers => |t| { t.p(7u64.pow(3)); t.p(10u32.isqrt() as u64); t.p((-7i32).div_euclid(2) as u64); t.p(200u8.checked_mul(2).is_none() as u64); t.p(u8::try_from(300i32).is_err() as u64); t.p(12345u32.reverse_bits() as u64); t.p(5i8.signum() as u64); t.p(i16::from_str_radix("-7f", 16).unwrap() as u64); t.p((3.7f32 as i8) as u64); t.p((0.1f32 + 0.2f32) as f64 as u64); t.p(1e300f64.powi(2).is_infinite() as u64); t.p((-1i128 as u128 >> 100) as u64); t.p(9u64.abs_diff(20)); t.p(1u64.leading_zeros() as u64); }
-        // Comme les événements de `tracing` : chacune contient l'adresse de l'autre.
-        statics_mutual => |t| { struct Site { meta: &'static Meta, n: std::sync::atomic::AtomicU64 } struct Meta { site: &'static dyn Num, n: u64 } trait Num: Sync { fn num(&self) -> u64; } impl Num for Site { fn num(&self) -> u64 { self.n.load(std::sync::atomic::Ordering::Relaxed) } } const fn meta(site: &'static dyn Num, n: u64) -> Meta { Meta { site, n } } static SITE: Site = Site { meta: &META, n: std::sync::atomic::AtomicU64::new(3) }; static META: Meta = meta(&SITE, 4); struct Boucle(&'static Boucle, u64); static BOUCLE: Boucle = Boucle(&BOUCLE, 9); t.p(SITE.meta.site.num()); SITE.n.store(8, std::sync::atomic::Ordering::Relaxed); t.p(META.site.num() + SITE.meta.n); t.p(BOUCLE.0.0.1); t.p(std::ptr::eq(BOUCLE.0, &BOUCLE) as u64); SITE.n.store(3, std::sync::atomic::Ordering::Relaxed) }
+        // Like the events of `tracing`: each one contains the address of the other.
+        statics_mutual => |t| { struct Site { meta: &'static Meta, n: std::sync::atomic::AtomicU64 } struct Meta { site: &'static dyn Num, n: u64 } trait Num: Sync { fn num(&self) -> u64; } impl Num for Site { fn num(&self) -> u64 { self.n.load(std::sync::atomic::Ordering::Relaxed) } } const fn meta(site: &'static dyn Num, n: u64) -> Meta { Meta { site, n } } static SITE: Site = Site { meta: &META, n: std::sync::atomic::AtomicU64::new(3) }; static META: Meta = meta(&SITE, 4); struct Cycle(&'static Cycle, u64); static CYCLE: Cycle = Cycle(&CYCLE, 9); t.p(SITE.meta.site.num()); SITE.n.store(8, std::sync::atomic::Ordering::Relaxed); t.p(META.site.num() + SITE.meta.n); t.p(CYCLE.0.0.1); t.p(std::ptr::eq(CYCLE.0, &CYCLE) as u64); SITE.n.store(3, std::sync::atomic::Ordering::Relaxed) }
         derive_in_const_block => |t| { trait P { type I; fn make(x: u32) -> Self; fn all() -> u64; } #[derive(PartialEq, Clone, Hash, Debug)] struct F(<F as P>::I); const _: () = { #[derive(PartialEq, PartialOrd, Clone, Hash, Debug)] pub struct In(u32); impl P for F { type I = In; fn make(x: u32) -> F { F(In(x)) } fn all() -> u64 { (In(1) < In(2)) as u64 } } }; let (a, b) = (F::make(3), F::make(4)); t.p((a == b) as u64); t.p((a == a.clone()) as u64); t.p(F::all()); t.p(fnv(format!("{b:?}").as_bytes())); }
-        await_trait_method => |t| { trait Get<S>: Sized { type No; fn get(n: &mut u64, s: &S) -> impl Future<Output = Result<Self, Self::No>> + Send; fn twice(n: u64) -> impl Future<Output = u64> { async move { n * 2 } } } struct V(u64); impl<S: Send + Sync> Get<S> for V { type No = String; async fn get(n: &mut u64, _s: &S) -> Result<Self, Self::No> { *n += later(2, 5u64).await; if *n > 20 { Err("trop".into()) } else { Ok(V(*n)) } } } async fn go(n: &mut u64) -> u64 { match V::get(n, &()).await { Ok(v) => v.0 + <V as Get<u8>>::twice(4).await, Err(e) => 100 + e.len() as u64 } } let mut n = 4; for _ in 0..4 { let mut f = pin!(go(&mut n)); let mut turns = 0; let r = loop { turns += 1; if let Some(r) = step(f.as_mut()) { break r; } }; t.p(r); t.p(turns); } }
-        promoted_by_value => |t| { use std::borrow::Cow; struct M { version: u64, name: Cow<'static, str>, sums: Cow<'static, [u8]>, more: Option<String> } enum L { Own(Vec<M>), Lent(&'static [M]) } struct All { list: L } fn all() -> All { All { list: L::Lent(&[M { version: 41, name: Cow::Borrowed("un"), sums: Cow::Borrowed(&[1, 2, 3]), more: None }, M { version: 42, name: Cow::Borrowed("deux"), sums: Cow::Borrowed(&[4]), more: None }]) } } fn none() -> &'static Option<Vec<u8>> { &None } fn deep(n: u64) -> u64 { let a = [n; 40]; if n == 0 { 0 } else { std::hint::black_box(&a)[7] + deep(n - 1) } } let (a, n) = (all(), none()); t.p(deep(20)); for m in match &a.list { L::Own(v) => &v[..], L::Lent(l) => l } { t.p(m.version); t.p(fnv(m.name.as_bytes())); t.p(fnv(&m.sums)); t.p(m.more.is_none() as u64); } t.p(n.is_none() as u64); }
+        await_trait_method => |t| { trait Get<S>: Sized { type No; fn get(n: &mut u64, s: &S) -> impl Future<Output = Result<Self, Self::No>> + Send; fn twice(n: u64) -> impl Future<Output = u64> { async move { n * 2 } } } struct V(u64); impl<S: Send + Sync> Get<S> for V { type No = String; async fn get(n: &mut u64, _s: &S) -> Result<Self, Self::No> { *n += later(2, 5u64).await; if *n > 20 { Err("too_many".into()) } else { Ok(V(*n)) } } } async fn go(n: &mut u64) -> u64 { match V::get(n, &()).await { Ok(v) => v.0 + <V as Get<u8>>::twice(4).await, Err(e) => 100 + e.len() as u64 } } let mut n = 4; for _ in 0..4 { let mut f = pin!(go(&mut n)); let mut turns = 0; let r = loop { turns += 1; if let Some(r) = step(f.as_mut()) { break r; } }; t.p(r); t.p(turns); } }
+        promoted_by_value => |t| { use std::borrow::Cow; struct M { version: u64, name: Cow<'static, str>, sums: Cow<'static, [u8]>, more: Option<String> } enum L { Own(Vec<M>), Lent(&'static [M]) } struct All { list: L } fn all() -> All { All { list: L::Lent(&[M { version: 41, name: Cow::Borrowed("one"), sums: Cow::Borrowed(&[1, 2, 3]), more: None }, M { version: 42, name: Cow::Borrowed("two"), sums: Cow::Borrowed(&[4]), more: None }]) } } fn none() -> &'static Option<Vec<u8>> { &None } fn deep(n: u64) -> u64 { let a = [n; 40]; if n == 0 { 0 } else { std::hint::black_box(&a)[7] + deep(n - 1) } } let (a, n) = (all(), none()); t.p(deep(20)); for m in match &a.list { L::Own(v) => &v[..], L::Lent(l) => l } { t.p(m.version); t.p(fnv(m.name.as_bytes())); t.p(fnv(&m.sums)); t.p(m.more.is_none() as u64); } t.p(n.is_none() as u64); }
         statics_temporaries => |t| { struct N<const L: usize>([u8; L]); impl<const L: usize> N<L> { const fn new(s: &str) -> Self { let (s, mut o, mut i) = (s.as_bytes(), [0; L], 0); while i < L { o[i] = s[i]; i += 1; } N(o) } const fn text(&self) -> &str { match std::str::from_utf8(&self.0) { Ok(s) => s, Err(_) => panic!() } } } struct Set { names: &'static [&'static str], n: u64 } const fn set(names: &'static [&'static str], n: u64) -> Set { Set { names, n } } static S: Set = set(&[{ const A: N<4> = N::new("abcd"); A.text() }, { const B: N<2> = N::new("ef"); B.text() }], 3); const C: Set = set(&[{ const A: N<3> = N::new("xyz"); A.text() }], 4); fn deep(n: u64) -> u64 { let a = [n; 40]; if n == 0 { 0 } else { std::hint::black_box(&a)[7] + deep(n - 1) } } let (s, c) = (&S, C); t.p(deep(20)); for x in s.names.iter().chain(c.names) { t.p(fnv(x.as_bytes())); } t.p(s.n + c.n); }
         statics => |t| { static A: [u64; 3] = [1, 2, 3]; static B: &[u64] = &A; static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5); const F: fn(u64) -> u64 = fib; const L: usize = B2.len(); const B2: &str = "abcd"; t.p(B[2]); t.p((B.as_ptr() == A.as_ptr()) as u64); let o = N.swap(5, std::sync::atomic::Ordering::SeqCst); t.p(o); t.p(F(10)); t.p([0u8; L].len() as u64); }
         operators => |t| { #[derive(Clone, Copy)] struct V(i64); impl std::ops::Neg for V { type Output = V; fn neg(self) -> V { V(-self.0) } } impl std::ops::Not for V { type Output = u64; fn not(self) -> u64 { 77 } } impl std::ops::IndexMut<usize> for M { fn index_mut(&mut self, i: usize) -> &mut u64 { &mut self.0 } } t.p((-V(3)).0 as u64); t.p(!V(1)); let mut m = M(1); m[4] += 6; m[1] *= 2; t.p(m.0); let r = &3u64; t.p(r + 4); t.p(*r * *r); }
         assoc_consts => |t| { trait Z { const N: usize; const M: usize = Self::N * 2; fn arr() -> [u8; 4] { [Self::M as u8; 4] } } impl Z for u8 { const N: usize = 3; } impl Z for u16 { const N: usize = 4; const M: usize = 1; } fn s<X: Z>() -> u64 { X::arr().iter().map(|x| *x as u64).sum() } t.p(s::<u8>()); t.p(s::<u16>()); t.p(<u8 as Z>::M as u64); }
     }
-    // Sondes minimales : une seule construction par cas, sans `for` quand ce n'est pas le sujet.
+    // Minimal probes: a single construct per case, without `for` when it is not the subject.
     system {
         signals => |t| {
             use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -338,13 +338,13 @@ cases! {
         command => |t| {
             use std::{io::{Read, Write}, process::{Command, Stdio}};
             t.p(Command::new("sh").args(["-c", "exit 3"]).status().unwrap().code().unwrap() as u64);
-            let o = Command::new("sh").args(["-c", "echo $A; pwd; echo err >&2"]).env("A", "bonjour").current_dir("/usr").output().unwrap();
+            let o = Command::new("sh").args(["-c", "echo $A; pwd; echo err >&2"]).env("A", "greeting").current_dir("/usr").output().unwrap();
             t.p(o.status.success() as u64); t.p(fnv(&o.stdout)); t.p(fnv(&o.stderr));
             let mut c = Command::new("tr").args(["a-z", "A-Z"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             c.stdin.take().unwrap().write_all(b"abc").unwrap();
             let mut s = String::new(); c.stdout.take().unwrap().read_to_string(&mut s).unwrap();
             t.p(fnv(s.as_bytes())); t.p(c.wait().unwrap().success() as u64);
-            t.p((Command::new("/n/existe/pas").spawn().unwrap_err().kind() == std::io::ErrorKind::NotFound) as u64);
+            t.p((Command::new("/does/not/exist").spawn().unwrap_err().kind() == std::io::ErrorKind::NotFound) as u64);
         }
         split_paths => |t| { for p in std::env::split_paths("/a:/b/c::d") { t.p(fnv(p.as_os_str().as_encoded_bytes())); } }
         backtrace => |t| { let b = std::backtrace::Backtrace::disabled(); t.p((b.status() == std::backtrace::BacktraceStatus::Disabled) as u64); let _ = std::backtrace::Backtrace::force_capture(); t.p(1); }
@@ -409,7 +409,7 @@ cases! {
             fn cut(s: &[u16], a: usize, b: usize) -> &[u16] { &s[a..b] }
             fn swap(mut s: &str) -> &str { for _ in 0..2 { s = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(s.as_ptr().add(1), s.len() - 1)) }; } s }
             let v: Vec<u16> = (0..40).collect();
-            for i in 0..5 { let c = cut(&v, i, 40 - i * 3); t.p(c.len() as u64); t.p(c[c.len() - 1] as u64); t.p(swap("bonjour").len() as u64); t.p(swap("été").len() as u64); }
+            for i in 0..5 { let c = cut(&v, i, 40 - i * 3); t.p(c.len() as u64); t.p(c[c.len() - 1] as u64); t.p(swap("greeting").len() as u64); t.p(swap("été").len() as u64); }
             let mut m = [1u8, 2, 3, 4, 5];
             for _ in 0..3 { let (a, b) = m.split_at_mut(2); a[0] += b.len() as u8; b[2] += a.len() as u8; }
             for x in m { t.p(x as u64); }
@@ -426,11 +426,11 @@ cases! {
         }
         constructor_visibility => |t| { t.p(super::outer::inner::direct(3)); t.p(super::outer::inner::mapped(4)); }
         included_files => |t| {
-            static B: &[u8] = include_bytes!("donnees.bin");
-            const N: usize = include_bytes!("donnees.bin").len();
+            static B: &[u8] = include_bytes!("data.bin");
+            const N: usize = include_bytes!("data.bin").len();
             macro_rules! text { ($p:expr) => { include_str!($p) }; }
             t.p(N as u64); for b in B { t.p(*b as u64); }
-            for x in [text!("donnees.txt"), concat!("a", include_str!("donnees.txt")), include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/../src/donnees.txt"))] { t.p(x.len() as u64); t.p(x.chars().map(|c| c as u64).sum()); }
+            for x in [text!("data.txt"), concat!("a", include_str!("data.txt")), include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/../src/data.txt"))] { t.p(x.len() as u64); t.p(x.chars().map(|c| c as u64).sum()); }
         }
         sse2 => |t| { use std::arch::x86_64::*; fn add(h: &mut u64, v: u64) { *h = (*h ^ v).wrapping_mul(0x100000001b3).rotate_left(17); } let mut h = 1u64; unsafe {
             let (a, b, n) = (_mm_setr_epi16(-3, 700, 32767, -32768, 5, -1, 256, 9000), _mm_setr_epi16(12, -700, 32767, 2, -5, -1, 300, 11), _mm_cvtsi32_si128(3));
@@ -480,11 +480,11 @@ cases! {
             }
         }
     }
-    asynchrone {
+    asynchronous {
         simple => |t| {
-            async fn un() -> u64 { 1 }
-            async fn deux(a: u64, b: u32) -> u64 { let x = un().await; later(2, ()).await; x + a + later(b, 5u64).await }
-            for r in [run(un()), run(deux(10, 0)), run(deux(20, 3)), run(async { 4 }), run(async { let s = String::from("abc"); later(1, ()).await; s.len() as u64 })] { t.p(r.0); t.p(r.1); }
+            async fn one() -> u64 { 1 }
+            async fn two(a: u64, b: u32) -> u64 { let x = one().await; later(2, ()).await; x + a + later(b, 5u64).await }
+            for r in [run(one()), run(two(10, 0)), run(two(20, 3)), run(async { 4 }), run(async { let s = String::from("abc"); later(1, ()).await; s.len() as u64 })] { t.p(r.0); t.p(r.1); }
         }
         order => |t| {
             async fn f(a: D<'_>, _: D<'_>, (b, _): (D<'_>, D<'_>), t: &T) { let c = D(t, 5); t.p(20); later(1, ()).await; t.p(21); let _ = D(t, 6); let _d = D(t, 7); }
@@ -541,7 +541,7 @@ cases! {
             async fn f(n: usize) -> u64 { let mut a = [1u64; 20]; let (x, y) = a.split_at_mut(n); let p = &raw const x[0] as usize; for i in 0..4 { x[i % n] += y[i]; later(1, ()).await; y[0] += x[0]; } let same = p == &raw const x[0] as usize; a.iter().sum::<u64>() * 2 + same as u64 }
             let mut v = vec![Box::pin(f(3)), Box::pin(f(5))]; for _ in 0..3 { for x in &mut v { t.p(step(x.as_mut()).is_none() as u64); } } v.reserve(100);
             for x in v { t.p(run(x).0); }
-            let s = String::from("un deux trois"); t.p(run(async { let mut n = 0; for w in s.split(' ') { later(1, ()).await; n = n * 10 + w.len() as u64; } n }).0);
+            let s = String::from("one two three"); t.p(run(async { let mut n = 0; for w in s.split(' ') { later(1, ()).await; n = n * 10 + w.len() as u64; } n }).0);
         }
         moved_before_start => |t| {
             async fn f(a: [u64; 10], d: D<'_>) -> u64 { let r = &a; later(1, ()).await; r.iter().sum::<u64>() + d.1 }
@@ -565,7 +565,7 @@ cases! {
             async fn c(n: u32) -> u64 { b(n).await + b(n + 1).await }
             let f = c(1); let g: Box<dyn Future<Output = u64>> = Box::new(c(1));
             t.p((size_of_val(&f) == size_of_val(&*g)) as u64); t.p((align_of_val(&f) == align_of_val(&*g)) as u64);
-            // Des futurs attendus l'un après l'autre partagent leur place : sinon, huit feuilles.
+            // Futures awaited one after the other share their place: otherwise, eight leaves.
             t.p((size_of_val(&f) < 400) as u64); t.p(run(f).0);
             #[repr(align(64))] struct Big(u8); let h = async { let b = Big(3); later(1, ()).await; (&raw const b as usize % 64) as u64 + b.0 as u64 }; t.p((align_of_val(&h) >= 64) as u64); t.p(run(h).0);
         }
@@ -601,7 +601,7 @@ cases! {
             struct Wait(u32); impl IntoFuture for Wait { type Output = u64; type IntoFuture = Later<u64>; fn into_future(self) -> Later<u64> { later(self.0, 77) } } let r = run(async { Wait(3).await }); t.p(r.0 + r.1);
         }
         held => |t| {
-            // Aucune capture à détruire, mais le futur garde une valeur qui l'est.
+            // No capture to drop, but the future keeps a value that needs it.
             enum Stage<F: Future> { Run(F), Done(F::Output), Gone }
             async fn f(t: &T) -> u64 { let d = D(t, 1); later(2, ()).await; d.1 }
             for n in 0..4 { let mut s = Stage::Run(f(t)); for _ in 0..n { if let Stage::Run(f) = &mut s { if let Some(v) = step(unsafe { Pin::new_unchecked(f) }) { s = Stage::Done(v); } } } t.p(match &s { Stage::Run(_) => 10, Stage::Done(v) => 20 + v, Stage::Gone => 30 }); s = Stage::Gone; t.p(40); }
@@ -627,7 +627,7 @@ cases! {
     }
 }
 
-/// Structure et champ réservés à deux modules différents : le constructeur suit le plus étroit.
+/// Struct and field restricted to two different modules: the constructor follows the narrower one.
 mod outer {
     pub mod inner {
         mod deep {

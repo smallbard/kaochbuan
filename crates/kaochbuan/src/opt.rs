@@ -1,19 +1,19 @@
-//! Optimise le code instancié d'une fonction chaude.
+//! Optimizes the instantiated code of a hot function.
 //!
-//! On travaille sur les octets du cadre, pas sur les types : intégrer une fonction revient à décaler ses
-//! registres. Un registre n'est suivi que si son adresse n'est jamais prise ; tout le reste (tas, registres
-//! exposés) est laissé tel quel. Le résultat garde la place des registres d'origine, donc une boucle en cours
-//! peut passer dans le nouveau code à son prochain tour (`Ir::roots`).
+//! The work is done on the bytes of the frame, not on the types: inlining a function amounts to shifting its
+//! registers. A register is tracked only if its address is never taken; everything else (heap, exposed
+//! registers) is left as is. The result keeps the place of the original registers, so a loop in progress
+//! can move to the new code at its next turn (`Ir::roots`).
 use crate::{code::*, fast, interp::{arith, convert, get_variant, load}};
 
 #[derive(Clone)]
 pub struct Ir<'db> {
-    /// Le dernier élément d'un bloc est son saut ; `Assert` peut sortir avant.
+    /// The last element of a block is its jump; `Assert` can exit before.
     pub blocks: Vec<Vec<Op<'db>>>,
-    /// Registres : position et taille, triés.
+    /// Registers: position and size, sorted.
     locals: Vec<(u32, u32)>,
     frame: usize,
-    /// Têtes de boucle du code d'origine, où l'on peut entrer : (instruction d'origine, bloc).
+    /// Loop heads of the original code, where one can enter: (original instruction, block).
     pub roots: Vec<(u32, u32)>,
     inlined: Vec<&'db Entry<'db>>,
     weight: usize,
@@ -22,14 +22,14 @@ pub struct Ir<'db> {
 const SMALL: usize = 50;
 const GROWTH: usize = 1500;
 const MAX_FRAME: usize = 32 << 10;
-/// Au-delà, un registre n'est pas suivi octet par octet.
+/// Beyond this, a register is not tracked byte by byte.
 const MAX_LOCAL: u32 = 256;
 
-/// Accès d'une instruction au cadre.
+/// Access of an instruction to the frame.
 pub enum A<'a> {
     Read(&'a mut Val, usize),
     ReadAt(&'a mut Lp, usize, usize),
-    /// Adresse prise.
+    /// Address taken.
     Escape(&'a mut Lp),
     Meta(&'a mut Lp),
     Write(&'a mut Lp, usize),
@@ -48,7 +48,7 @@ pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
         Op::Conv { from, to, d, a } => vec![Read(a, from.size as usize), Write(d, to.size as usize)],
         Op::Fatten { d, s, .. } => vec![Read(s, 8), Write(d, 16)],
         Op::Repeat { d, s, n, count } => vec![Read(s, *n), Write(d, *n * *count)],
-        Op::SetTag { .. } | Op::Loop(_) => unreachable!("retiré par `simplify`"),
+        Op::SetTag { .. } | Op::Loop(_) => unreachable!("removed by `simplify`"),
         Op::Variant { d, p, tag, size, .. } => vec![ReadAt(p, tag.off, tag.size as usize), Write(d, *size as usize)],
         Op::Len { d, p, .. } => vec![Meta(p), Write(d, 8)],
         Op::Switch { a, t, .. } => vec![Read(a, t.size as usize)],
@@ -68,7 +68,7 @@ pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
         Op::Load { d, p, n } => vec![Read(p, 8), Write(d, *n as usize)],
         Op::Store { p, s, n, .. } => vec![Read(p, 8), Read(s, *n as usize)],
         Op::Jump(_) | Op::Yield | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) => vec![],
-        Op::Fast { .. } | Op::FastBr { .. } | Op::FastOv { .. } | Op::FastAssert { .. } | Op::Tick(_) | Op::Jit { .. } | Op::Failed => unreachable!("produit par `emit`"),
+        Op::Fast { .. } | Op::FastBr { .. } | Op::FastOv { .. } | Op::FastAssert { .. } | Op::Tick(_) | Op::Jit { .. } | Op::Failed => unreachable!("produced by `emit`"),
     }
 }
 
@@ -77,7 +77,7 @@ fn kind<'db>(op: &Op<'db>) -> (std::mem::Discriminant<Op<'db>>, u8) { (std::mem:
 pub fn is_end(op: &Op<'_>) -> bool {
     matches!(op, Op::Jump(_) | Op::Switch { .. } | Op::Call { .. } | Op::CallPtr { .. } | Op::CallDyn(_) | Op::DropAt { .. } | Op::Catch { .. } | Op::Raise { .. } | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_))
 }
-/// Sauts normaux (`false`) et de déroulement (`true`).
+/// Normal (`false`) and unwind (`true`) jumps.
 pub fn targets(op: &mut Op<'_>, mut f: impl FnMut(&mut u32, bool)) {
     let un = |u: &mut u32, f: &mut dyn FnMut(&mut u32, bool)| if *u != NONE { f(u, true) };
     match op {
@@ -93,7 +93,7 @@ pub fn targets(op: &mut Op<'_>, mut f: impl FnMut(&mut u32, bool)) {
     }
 }
 
-/// Octets du cadre lus pour calculer l'adresse elle-même.
+/// Bytes of the frame read to compute the address itself.
 pub fn base_reads(p: &Lp) -> impl Iterator<Item = (u32, u32)> + '_ {
     let first = match p.steps.first() { Some(Step::Deref) => Some((p.base, 8)), Some(Step::DerefFat) => Some((p.base, 16)), _ => None };
     first.into_iter().chain(p.steps.iter().filter_map(|s| if let Step::Index { local, .. } = s { Some((*local, 8)) } else { None }))
@@ -102,10 +102,10 @@ fn via_pointer(p: &Lp) -> bool { matches!(p.steps.first(), Some(Step::Deref | St
 pub fn lp_of<'a>(a: &'a A<'_>) -> Option<&'a Lp> {
     match a { A::Read(Val::P(p), _) => Some(p), A::ReadAt(p, ..) | A::Escape(p) | A::Meta(p) | A::Write(p, _) => Some(p), _ => None }
 }
-/// Le chemin utilise-t-il encore les métadonnées lues au départ ?
+/// Does the path still use the metadata read at the start?
 fn wants_meta(p: &Lp) -> bool { p.steps.iter().any(|s| matches!(s, Step::FromEnd { .. } | Step::Sub { .. } | Step::DynOff(_))) }
 
-/// Fait passer un chemin sous forme réduite : décalages fusionnés, et intégrés à la base si elle est directe.
+/// Puts a path in reduced form: offsets merged, and folded into the base if it is direct.
 fn tidy(base: u32, steps: impl IntoIterator<Item = Step>) -> Option<Lp> {
     let (mut base, mut out): (u32, Vec<Step>) = (base, vec![]);
     for s in steps {
@@ -129,7 +129,7 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
         for op in &code.ops[*s as usize..end] {
             match op.clone() {
                 Op::Loop(t) => { if !roots.iter().any(|r: &(u32, u32)| r.0 == t) { roots.push((t, block(t))); } b.push(Op::Jump(block(t))); }
-                // Un discriminant est une constante écrite au bon endroit.
+                // A discriminant is a constant written at the right place.
                 Op::SetTag { d, tag, variant } => {
                     let bits = match &tag.enc {
                         Enc::Single(_) => None,
@@ -139,7 +139,7 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
                     if let Some(c) = bits { b.push(Op::Copy { d: at(&d, tag.off), s: Val::C(c), n: tag.size as usize }); }
                 }
                 Op::Fatten { d, s, meta } => {
-                    // La source peut être la destination : l'adresse d'abord, elle garde sa place.
+                    // The source can be the destination: the address first, it keeps its place.
                     b.push(Op::Copy { d: d.clone(), s, n: 8 });
                     b.push(Op::Copy { d: at(&d, 8), s: Val::C(meta as u128), n: 8 });
                 }
@@ -162,7 +162,7 @@ fn shift(op: &mut Op<'_>, off: u32, blocks: u32) {
 }
 
 impl<'db> Ir<'db> {
-    /// Taille du chemin normal : les blocs qui ne servent qu'aux paniques ne comptent pas.
+    /// Size of the normal path: the blocks used only for panics do not count.
     fn size(&mut self) -> usize {
         let mut seen = vec![false; self.blocks.len()];
         let (mut todo, mut n) = (vec![0u32], 0);
@@ -173,7 +173,7 @@ impl<'db> Ir<'db> {
         }
         n
     }
-    /// Fin du registre qui contient cet octet, et son numéro.
+    /// End of the register that contains this byte, and its number.
     pub fn local(&self, at: u32) -> Option<(usize, u32)> {
         let i = self.locals.partition_point(|l| l.0 <= at).checked_sub(1)?;
         let (o, n) = self.locals[i];
@@ -181,7 +181,7 @@ impl<'db> Ir<'db> {
     }
     pub fn calls(&self) -> Vec<&'db Entry<'db>> { self.blocks.iter().filter_map(|b| match b.last() { Some(Op::Call { e, .. }) => Some(*e), _ => None }).collect() }
 
-    /// Remplace les appels aux petites fonctions déjà traduites par leur corps.
+    /// Replaces the calls to small functions already translated by their body.
     pub fn inline(&mut self, keep: &dyn Fn(&Entry<'db>) -> bool) {
         let mut budget = GROWTH;
         for b in 0..self.blocks.len() {
@@ -200,7 +200,7 @@ impl<'db> Ir<'db> {
             }
             self.locals.extend(sub.locals.iter().map(|(o, n)| (o + off as u32, *n)));
             self.frame = off + sub.frame;
-            // La destination est calculée avant l'appel, comme le ferait un vrai appel.
+            // The destination is computed before the call, as a real call would do.
             let d = if d.steps.is_empty() || ret == 0 { d } else {
                 let slot = self.frame.next_multiple_of(16) as u32;
                 self.locals.push((slot, 8));
@@ -235,7 +235,7 @@ impl<'db> Ir<'db> {
 
     fn is_root(&self, b: u32) -> bool { b == 0 || self.roots.iter().any(|r| r.1 == b) }
 
-    /// Nombre d'arrivées par bloc (une racine en a toujours une de plus), et ordre de parcours.
+    /// Number of arrivals per block (a root always has one more), and traversal order.
     pub fn preds(&mut self) -> (Vec<u32>, Vec<u32>) {
         let mut n = vec![0u32; self.blocks.len()];
         let mut seen = vec![false; self.blocks.len()];
@@ -258,7 +258,7 @@ impl<'db> Ir<'db> {
         (n, order)
     }
 
-    /// Raccourcit les chaînes de sauts, vide le code mort et fusionne les blocs qui se suivent.
+    /// Shortens the chains of jumps, empties dead code and merges the blocks that follow each other.
     fn cfg(&mut self) {
         let hop: Vec<u32> = (0..self.blocks.len() as u32).map(|b| {
             let mut t = b;
@@ -283,7 +283,7 @@ impl<'db> Ir<'db> {
         }
     }
 
-    /// Recopie un petit bloc de test chez ceux qui y sautent : l'issue y est souvent connue.
+    /// Copies a small test block into those that jump to it: the outcome is often known there.
     fn split_joins(&mut self, budget: &mut usize) -> bool {
         let before = *budget;
         for b in 0..self.blocks.len() {
@@ -298,7 +298,7 @@ impl<'db> Ir<'db> {
         *budget != before
     }
 
-    /// Registres suivis : leur position dans les ensembles d'octets, ou `NONE`.
+    /// Tracked registers: their position in the byte sets, or `NONE`.
     pub fn tracked(&mut self) -> Tracked {
         let mut ok: Vec<bool> = self.locals.iter().map(|l| l.1 <= MAX_LOCAL).collect();
         let mut bad = vec![];
@@ -312,15 +312,15 @@ impl<'db> Ir<'db> {
         Tracked { at, words: (n as usize).div_ceil(64) }
     }
 
-    /// Faits connus à l'entrée de chaque bloc : ceux que toutes les arrivées partagent.
+    /// Facts known at the entry of each block: those that all arrivals share.
     fn facts(&mut self, tr: &Tracked, order: &[u32]) -> Vec<Vec<Fact>> {
         let n = self.blocks.len();
-        // Rien de connu à l'entrée, sur une racine, ni après un déroulement, qui peut partir du milieu d'un bloc.
+        // Nothing known at the entry, on a root, or after an unwind, which can start from the middle of a block.
         let mut blank = vec![false; n];
         blank[0] = true;
         for r in &self.roots { blank[r.1 as usize] = true; }
         for b in order { for op in &mut self.blocks[*b as usize] { targets(op, |t, u| if u { blank[*t as usize] = true; }); } }
-        // Absent : pas encore atteint, donc sans influence. On part de là et l'on retire des faits.
+        // Absent: not reached yet, hence without influence. We start from there and remove facts.
         let mut input: Vec<Option<Vec<Fact>>> = blank.iter().map(|b| b.then(Vec::new)).collect();
         let mut dirty = vec![true; n];
         for _ in 0..12 {
@@ -351,7 +351,7 @@ impl<'db> Ir<'db> {
             }
             if !again { return input.into_iter().map(Option::unwrap_or_default).collect(); }
         }
-        // Pas de point fixe à temps : ne rien supposer reste correct.
+        // No fixed point in time: assuming nothing remains correct.
         vec![vec![]; n]
     }
 
@@ -378,10 +378,10 @@ impl<'db> Ir<'db> {
 
     pub fn is_tracked(&self, tr: &Tracked, at: u32) -> bool { self.local(at).is_some_and(|l| tr.at[l.0] != NONE) }
 
-    /// Remplace les lectures par leur origine connue.
+    /// Replaces the reads by their known origin.
     fn rewrite(&self, op: &mut Op<'db>, st: &Facts, tr: &Tracked) -> bool {
         let mut changed = false;
-        // Une fonction native peut écrire son résultat avant d'avoir lu tous ses arguments.
+        // A native function can write its result before having read all its arguments.
         let guard = match op { Op::Native { d, ret, .. } if d.steps.is_empty() => Some((d.base, *ret as u32)), Op::Repeat { d, n, count, .. } if d.steps.is_empty() => Some((d.base, (*n * *count) as u32)), _ => None };
         for a in accesses(op) {
             let meta = matches!(a, A::Escape(_) | A::Meta(_));
@@ -431,7 +431,7 @@ impl<'db> Ir<'db> {
             }
             if !hit { break; }
             let Some(q) = tidy(base, steps) else { break };
-            // Une base directe doit rester dans son registre.
+            // A direct base must stay in its register.
             if !via_pointer(&q) && q.base != p.base && self.local(q.base).is_none() { break; }
             if !via_pointer(&q) && !via_pointer(p) && self.local(q.base).map(|l| l.0) != self.local(p.base).map(|l| l.0) { break; }
             *p = q;
@@ -440,7 +440,7 @@ impl<'db> Ir<'db> {
         changed
     }
 
-    /// Calcule ce qui est constant. `None` : l'instruction ne sert à rien.
+    /// Computes what is constant. `None`: the instruction is useless.
     fn fold(&self, op: Op<'db>, st: &Facts) -> Option<Op<'db>> {
         let bits = |d: Lp, c: u128, n: usize| Op::Copy { d, s: Val::C(trunc(c, n as u8)), n };
         Some(match op {
@@ -471,7 +471,7 @@ impl<'db> Ir<'db> {
                 };
                 if let Some(v) = known { return Some(bits(d, value(v), size as usize)); }
                 match &tag.enc {
-                    // Discriminants 0, 1, 2… : le lire suffit.
+                    // Discriminants 0, 1, 2…: reading it is enough.
                     Enc::Direct(t) if t.iter().enumerate().all(|(i, x)| *x == i as u128 && value(i as u32) == *x) && tag.size <= size => {
                         let u = |size| Num { kind: Kind::U, size };
                         Op::Conv { from: u(tag.size), to: u(size), d, a: Val::P(at(&p, tag.off)) }
@@ -493,13 +493,13 @@ impl<'db> Ir<'db> {
         })
     }
 
-    /// Met à jour ce que l'on sait après l'instruction.
+    /// Updates what is known after the instruction.
     fn learn(&self, op: &mut Op<'db>, st: &mut Facts, tr: &Tracked) {
-        // Copier une adresse connue, c'est la recalculer.
+        // Copying a known address amounts to computing it again.
         if let Op::Copy { d, s: Val::P(s), n: 8 } = op && s.steps.is_empty() && let Some(Src::Addr(p)) = st.find(s.base, 8) { *op = Op::Addr { d: d.clone(), p, fat: false }; }
         let mut moved = vec![];
         if let Op::Copy { d, s: Val::P(s), n } = &*op && d.steps.is_empty() && s.steps.is_empty() && self.is_tracked(tr, d.base) {
-            // Ce que l'on sait des morceaux de la source vaut pour la copie.
+            // What is known about the pieces of the source holds for the copy.
             for f in &st.v { if f.at >= s.base && f.at + f.n <= s.base + *n as u32 && !matches!(f.src, Src::Slot(_)) { moved.push(Fact { at: f.at - s.base + d.base, ..f.clone() }); } }
         }
         for a in accesses(op) { if let A::Write(p, n) = a && p.steps.is_empty() { st.forget(p.base, n as u32); } }
@@ -525,7 +525,7 @@ impl<'db> Ir<'db> {
         }
     }
 
-    /// Octets vivants à l'entrée de chaque bloc.
+    /// Bytes alive at the entry of each block.
     pub fn liveness(&mut self, tr: &Tracked, ret: usize) -> Vec<Vec<u64>> {
         let (_, order) = self.preds();
         let mut live = vec![vec![0u64; tr.words]; self.blocks.len()];
@@ -547,7 +547,7 @@ impl<'db> Ir<'db> {
         let (o, size) = self.locals[i];
         for k in at..(at + n).min(o + size) { f((tr.at[i] + k - o) as usize); }
     }
-    /// Remonte l'ensemble vivant d'avant à après une instruction.
+    /// Takes the live set from after an instruction to before it.
     pub fn back(&self, op: &mut Op<'db>, l: &mut [u64], live: &[Vec<u64>], tr: &Tracked, ret: usize) {
         let mut pads = vec![];
         targets(op, |t, u| if u { pads.push(*t) } else { l.iter_mut().zip(&live[*t as usize]).for_each(|(a, b)| *a |= b) });
@@ -560,19 +560,19 @@ impl<'db> Ir<'db> {
             match a { A::Read(Val::P(p), n) if p.steps.is_empty() => read(p.base, *n as u32), A::ReadAt(p, o, n) if p.steps.is_empty() => read(p.base + *o as u32, *n as u32), _ => {} }
         }
         drop(acc);
-        // Le déroulement part avant l'écriture du résultat.
+        // The unwind starts before the result is written.
         for t in pads { l.iter_mut().zip(&live[t as usize]).for_each(|(a, b)| *a |= b); }
     }
     pub fn any_live(&self, tr: &Tracked, l: &[u64], at: u32, n: u32) -> bool { let mut r = false; self.bits(tr, at, n, |i| r |= l[i / 64] >> (i % 64) & 1 != 0); r }
 
-    /// Retire les écritures jamais lues, et écrit directement à destination ce qui n'est calculé que pour être copié.
+    /// Removes the writes that are never read, and writes directly to the destination what is computed only to be copied.
     fn backward(&mut self, ret: usize) -> bool {
         let tr = self.tracked();
         let live = self.liveness(&tr, ret);
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let mut ops = std::mem::take(&mut self.blocks[b]);
-            // `after[i]` : vivant juste après l'instruction i.
+            // `after[i]`: alive just after instruction i.
             let mut after = vec![vec![]; ops.len()];
             let mut l = vec![0u64; tr.words];
             let mut keep = vec![true; ops.len()];
@@ -608,7 +608,7 @@ impl<'db> Ir<'db> {
         }
         changed
     }
-    /// Instruction de ce bloc qui calcule `s`, si elle peut écrire dans `d` à la place.
+    /// Instruction of this block that computes `s`, if it can write to `d` instead.
     #[allow(clippy::too_many_arguments)]
     fn definition(&self, ops: &mut [Op<'db>], keep: &[bool], j: usize, s: u32, d: u32, n: u32, live: &[Vec<u64>], tr: &Tracked) -> Option<usize> {
         let hits = |at: u32, m: u32, x: u32| at < x + n && x < at + m;
@@ -632,7 +632,7 @@ impl<'db> Ir<'db> {
             }
             if blocked { return None; }
             if found {
-                // Soit c'est la définition de `s`, soit seulement une lecture de `d`, qui interdit d'aller plus haut.
+                // Either it is the definition of `s`, or only a read of `d`, which forbids going any higher.
                 let writes = accesses(&mut ops[i]).iter().any(|a| matches!(a, A::Write(p, m) if p.steps.is_empty() && p.base == s && *m as u32 == n));
                 return writes.then_some(i);
             }
@@ -655,7 +655,7 @@ impl<'db> Ir<'db> {
         self.weight = self.size();
     }
 
-    /// Retire les blocs morts, pour que la taille reflète le vrai code.
+    /// Removes the dead blocks, so that the size reflects the real code.
     fn compact(&mut self) {
         let (_, mut order) = self.preds();
         order.sort();
@@ -667,7 +667,7 @@ impl<'db> Ir<'db> {
         for r in &mut self.roots { r.1 = to[r.1 as usize]; }
     }
 
-    /// Choisit les opérations spécialisées et remet les blocs bout à bout.
+    /// Chooses the specialized operations and puts the blocks end to end.
     pub fn emit(mut self, old: &Code<'db>) -> Code<'db> {
         let kept = self.clone();
         let scratch = self.frame.next_multiple_of(16) as u32;
@@ -677,7 +677,7 @@ impl<'db> Ir<'db> {
         let (_, order) = self.preds();
         let mut starts = vec![NONE; self.blocks.len()];
         let mut placed = vec![];
-        // L'exécution commence à la première instruction : le bloc d'entrée passe devant.
+        // Execution starts at the first instruction: the entry block goes first.
         for b in std::iter::once(0).chain(order) {
             let mut b = b;
             while starts[b as usize] == NONE {
@@ -686,7 +686,7 @@ impl<'db> Ir<'db> {
                 match self.blocks[b as usize].last() { Some(Op::Jump(t)) => b = *t, _ => break }
             }
         }
-        // Toute boucle passe par un saut vers un bloc déjà parcouru : c'est là que l'on compte les tours.
+        // Every loop goes through a jump to a block already visited: that is where the turns are counted.
         let (_, order) = self.preds();
         let mut rank = vec![0; self.blocks.len()];
         for (i, b) in order.iter().enumerate() { rank[*b as usize] = i; }
@@ -698,7 +698,7 @@ impl<'db> Ir<'db> {
             if heads[*b as usize] { ops.push(Op::Tick(*b)); }
             let mut src = std::mem::take(&mut self.blocks[*b as usize]);
             let mut dead_after = vec![false; src.len()];
-            // La condition d'un saut est souvent un booléen qui ne sert qu'à lui.
+            // The condition of a jump is often a boolean used only by it.
             let mut l = vec![0u64; tr.words];
             for i in (0..src.len()).rev() {
                 if let Op::Switch { a: Val::P(p), .. } | Op::Assert { a: Val::P(p), .. } = &src[i] && p.steps.is_empty() && self.is_tracked(&tr, p.base) {
@@ -734,7 +734,7 @@ enum Src { Slot(u32), C(u128), M(*const u8), Addr(Lp), Zext(u32, u8) }
 struct Fact { at: u32, n: u32, src: Src }
 struct Facts { v: Vec<Fact> }
 
-/// Octets du cadre dont dépend cette origine.
+/// Bytes of the frame on which this origin depends.
 fn base_of(s: &Src) -> Box<dyn Iterator<Item = (u32, u32)> + '_> {
     match s { Src::Addr(p) => Box::new(base_reads(p)), Src::Zext(s, n) => Box::new(std::iter::once((*s, *n as u32))), _ => Box::new(std::iter::empty()) }
 }
@@ -750,7 +750,7 @@ impl Facts {
             _ => return None,
         })
     }
-    /// Origine de ces octets, de préférence une constante ou une adresse.
+    /// Origin of these bytes, preferably a constant or an address.
     fn find(&self, at: u32, n: u32) -> Option<Src> {
         let mut best = None;
         for f in self.v.iter().rev().filter(|f| f.at <= at && at + n <= f.at + f.n) {
@@ -763,13 +763,13 @@ impl Facts {
         let f = Fact { at, n, src };
         if !self.v.contains(&f) { self.v.push(f); }
     }
-    /// Ces octets viennent de changer.
+    /// These bytes have just changed.
     fn forget(&mut self, at: u32, n: u32) {
         if n == 0 { return; }
         let mut more = vec![];
         self.v.retain(|f| {
             let cut = |s: u32, m: u32| at < s + m && s < at + n;
-            // Trous, relatifs au début du fait, à retirer.
+            // Holes, relative to the start of the fact, to be removed.
             let mut holes = vec![];
             if cut(f.at, f.n) { holes.push((at.max(f.at) - f.at, (at + n).min(f.at + f.n) - f.at)); }
             if let Src::Slot(s) = f.src && cut(s, f.n) { holes.push((at.max(s) - s, (at + n).min(s + f.n) - s)); }

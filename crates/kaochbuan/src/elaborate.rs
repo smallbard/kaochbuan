@@ -1,7 +1,7 @@
-//! Destructions explicites : `Drop` devient inconditionnel, conditionnel (drapeau) ou partiel.
+//! Explicit drops: `Drop` becomes unconditional, conditional (flag) or partial.
 //!
-//! Chaque registre à détruire, et chaque partie déplacée séparément, reçoit un drapeau
-//! « initialisé ». Les drapeaux dont la valeur est connue partout disparaissent ensuite.
+//! Each register to drop, and each part moved separately, receives an "initialized"
+//! flag. The flags whose value is known everywhere then disappear.
 use std::collections::HashMap;
 
 use hir_def::AdtId;
@@ -13,7 +13,7 @@ use crate::{Res, bail, il::*, ty::Cx};
 struct Elab<'a, 'db> {
     cx: &'a Cx<'db>,
     body: &'a mut Body<'db>,
-    /// Drapeau de chaque chemin suivi.
+    /// Flag of each tracked path.
     flags: HashMap<Place, Local>,
     bool_ty: Ty<'db>,
     resume: Option<Block>,
@@ -62,22 +62,22 @@ impl<'db> Elab<'_, 'db> {
         self.body.locals.push(self.bool_ty);
         self.flags.insert(p.clone(), self.body.locals.len() as Local - 1);
     }
-    /// Le chemin reste-t-il dans la mémoire possédée par le registre ?
+    /// Does the path stay in the memory owned by the register?
     fn trackable(&self, p: &Place) -> Res<bool> {
         let mut t = self.body.locals[p.local as usize];
         for x in &p.proj {
             match x {
                 Proj::Field(..) | Proj::ConstIndex { from_end: false, .. } => {}
                 Proj::Deref if t.is_box() => {}
-                Proj::Subslice { .. } if t.is_array() => bail!("déplacement d'une partie de tableau"),
+                Proj::Subslice { .. } if t.is_array() => bail!("move out of part of an array"),
                 _ => return Ok(false),
             }
             t = self.cx.proj_ty(t, x)?;
         }
         Ok(true)
     }
-    /// Drapeaux dans leur ordre de création : le même corps donne toujours le même IL, ce que compare le
-    /// rechargement.
+    /// Flags in their order of creation: the same body always gives the same IL, which is what
+    /// reloading compares.
     fn ordered(&self) -> Vec<(&Place, Local)> {
         let mut v: Vec<_> = self.flags.iter().map(|(p, f)| (p, *f)).collect();
         v.sort_by_key(|f| f.1);
@@ -85,7 +85,7 @@ impl<'db> Elab<'_, 'db> {
     }
     fn place_ty(&self, p: &Place) -> Res<Ty<'db>> { p.proj.iter().try_fold(self.body.locals[p.local as usize], |t, x| self.cx.proj_ty(t, x)) }
     fn store(&self, f: Local, v: bool) -> Stmt<'db> { Stmt { dest: f.into(), rv: Rvalue::Use(Operand::Const(Const::Bits(v as u128), self.bool_ty)) } }
-    /// Met à jour les drapeaux d'un chemin et de ses parties.
+    /// Updates the flags of a path and of its parts.
     fn mark(&self, p: &Place, v: bool, out: &mut Vec<Stmt<'db>>) {
         for (q, f) in self.ordered() { if q.local == p.local && q.proj.starts_with(&p.proj) { out.push(self.store(f, v)); } }
     }
@@ -116,7 +116,7 @@ impl<'db> Elab<'_, 'db> {
                 for p in m { self.mark(&p, false, &mut out); }
                 let mut init = vec![];
                 self.mark(&dest, true, &mut init);
-                // Le bloc cible n'a que cet appel pour prédécesseur ; il a pu être réécrit ou non.
+                // The target block has only this call as predecessor; it may have been rewritten or not.
                 self.body.blocks[target as usize].stmts.splice(0..0, init);
             }
             Term::Drop { place, target, unwind } if self.flags.contains_key(&place) => {
@@ -125,14 +125,14 @@ impl<'db> Elab<'_, 'db> {
             }
             _ => {}
         }
-        // Un `Call` précédent a pu poser des drapeaux en tête de ce bloc : on les garde.
+        // A previous `Call` may have put flags at the head of this block: they are kept.
         let head = std::mem::take(&mut self.body.blocks[b].stmts);
         self.body.blocks[b].stmts = head.into_iter().chain(out).collect();
         Ok(())
     }
     fn block(&mut self, stmts: Vec<Stmt<'db>>, term: Term<'db>) -> Block { self.body.blocks.push(Bb { stmts, term }); self.body.blocks.len() as Block - 1 }
 
-    /// Construit la destruction de `p` et renvoie son bloc d'entrée.
+    /// Builds the drop of `p` and returns its entry block.
     fn expand(&mut self, p: &Place, target: Block, unwind: Option<Block>, cleanup: bool) -> Res<Block> {
         let ty = self.place_ty(p)?;
         if !self.cx.needs_drop(ty) { return Ok(target); }
@@ -142,8 +142,8 @@ impl<'db> Elab<'_, 'db> {
         let inner = if kids.is_empty() { whole(self) } else {
             match ty.kind() {
                 _ if ty.is_box() => {
-                    // Le contenu d'abord, puis la boîte : `Drop for Box` ne libère que la mémoire.
-                    let Some(f) = self.cx.it().lang_items().Drop.and_then(|t| t.trait_items(self.cx.db).method_by_name(&crate::ty::name("drop"))) else { bail!("Drop introuvable") };
+                    // The content first, then the box: `Drop for Box` only frees the memory.
+                    let Some(f) = self.cx.it().lang_items().Drop.and_then(|t| t.trait_items(self.cx.db).method_by_name(&crate::ty::name("drop"))) else { bail!("Drop not found") };
                     let free = |s: &mut Self, target, unwind| {
                         let r = s.cx.mk_ref(ty);
                         s.body.locals.push(r);
@@ -175,7 +175,7 @@ impl<'db> Elab<'_, 'db> {
                         TyKind::Tuple(t) => (0..t.len() as u32).map(|i| Proj::Field(None, i)).collect(),
                         TyKind::Closure(_, a) => (0..a.as_closure().upvar_tys().len() as u32).map(|i| Proj::Field(None, i)).collect(),
                         TyKind::Array(_, n) => (0..self.cx.len(n)?).map(|offset| Proj::ConstIndex { offset, from_end: false }).collect(),
-                        k => bail!("destruction partielle de {k:?}"),
+                        k => bail!("partial drop of {k:?}"),
                     };
                     self.ladder(parts.into_iter().map(|x| p.then(x)).collect(), target, unwind, cleanup)?
                 }
@@ -191,7 +191,7 @@ impl<'db> Elab<'_, 'db> {
         self.resume = Some(b);
         b
     }
-    /// Détruit chaque partie dans l'ordre ; si l'une panique, les suivantes sont détruites quand même.
+    /// Drops each part in order; if one panics, the following ones are dropped anyway.
     fn ladder(&mut self, parts: Vec<Place>, target: Block, unwind: Option<Block>, cleanup: bool) -> Res<Block> {
         let (mut next, mut pad) = (target, if cleanup { None } else { Some(self.unwind_or_resume(unwind)) });
         for p in parts.iter().rev() {
@@ -212,10 +212,10 @@ pub fn succ(t: &Term<'_>, mut f: impl FnMut(Block)) {
     }
 }
 
-/// Propage la valeur des drapeaux ; retire ceux dont tous les tests ont une issue connue.
+/// Propagates the value of the flags; removes those whose tests all have a known outcome.
 fn fold_flags(body: &mut Body<'_>, flags: &[Local]) {
     let index: HashMap<Local, usize> = flags.iter().enumerate().map(|(i, f)| (*f, i)).collect();
-    // Bit 1 : peut être faux ; bit 2 : peut être vrai.
+    // Bit 1: can be false; bit 2: can be true.
     let mut input: Vec<Option<Vec<u8>>> = vec![None; body.blocks.len()];
     input[0] = Some(vec![1; flags.len()]);
     let mut todo = vec![0u32];

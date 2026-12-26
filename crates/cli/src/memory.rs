@@ -1,27 +1,27 @@
-//! Allocateur : celui du système, sauf dans une session.
+//! Allocator: the system's, except in a session.
 //!
-//! Une session partage la mémoire de sa base tant qu'elle n'y écrit pas. Or `malloc` y remplirait les trous, un peu
-//! partout, et chaque petit bloc ferait recopier une page de 4 Ko. Les petits blocs d'une session vont donc dans une
-//! zone à elle, et ceux de la base ne sont jamais rendus : ils ne coûtent rien tant qu'on n'y touche pas.
+//! A session shares the memory of its base as long as it does not write to it. But `malloc` would fill the holes there,
+//! a bit everywhere, and each small block would copy a 4 KB page. The small blocks of a session therefore go to an area
+//! of its own, and those of the base are never freed: they cost nothing as long as they are not touched.
 use std::{alloc::{GlobalAlloc, Layout, System}, cell::{Cell, UnsafeCell}, ptr::null_mut, sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
-/// Espace d'adresses réservé, sans mémoire derrière tant qu'il ne sert pas.
+/// Reserved address space, with no memory behind it as long as it is not used.
 const ZONE: usize = 256 << 30;
 const CHUNK: usize = 256 << 10;
-/// Au-delà, `malloc` prend ou rend des pages entières.
+/// Beyond this, `malloc` takes or gives back whole pages.
 const SMALL: usize = 32 << 10;
 const CLASSES: usize = 84;
-/// En-tête d'un morceau : octets donnés, une fois qu'il est plein.
+/// Header of a chunk: bytes handed out, once it is full.
 const HEAD: usize = 16;
 
 pub struct Memory;
 #[global_allocator]
 static MEMORY: Memory = Memory;
 
-/// Début de la zone ; 0 hors d'une session.
+/// Start of the area; 0 outside a session.
 static START: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-/// Blocs libres laissés par des threads terminés.
+/// Free blocks left by finished threads.
 struct Lists([*mut u8; CLASSES]);
 unsafe impl Send for Lists {}
 static LEFT: Mutex<Lists> = Mutex::new(Lists([null_mut(); CLASSES]));
@@ -32,7 +32,7 @@ thread_local! {
     static LAST: Cell<bool> = const { Cell::new(false) };
     static LEAVE: Leave = const { Leave };
 }
-/// Rend les blocs libres à la fin du thread.
+/// Gives back the free blocks at the end of the thread.
 struct Leave;
 impl Drop for Leave {
     fn drop(&mut self) {
@@ -55,24 +55,24 @@ impl Drop for Leave {
     }
 }
 
-/// Ce processus partage la mémoire d'une base.
+/// This process shares the memory of a base.
 pub fn separated() -> bool { START.load(Relaxed) != 0 }
-/// À appeler dans une session neuve, qui n'a qu'un thread.
+/// To be called in a new session, which has a single thread.
 pub fn separate() {
     let p = unsafe { libc::mmap(null_mut(), ZONE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
-    // Sans zone, tout marche quand même, en partageant moins.
+    // Without the area, everything still works, with less sharing.
     if p == libc::MAP_FAILED { return; }
     NEXT.store(p as usize, Relaxed);
     START.store(p as usize, Relaxed);
 }
 
-/// Rend au système les morceaux de zone entièrement libres, et ce que `malloc` peut rendre. Les autres threads peuvent
-/// allouer : les blocs qu'ils ont en réserve comptent comme occupés.
+/// Gives back to the system the chunks of the area that are entirely free, and what `malloc` can give back. The other
+/// threads may allocate: the blocks they hold in reserve count as used.
 pub fn trim() {
     let start = START.load(Relaxed);
     if start == 0 { return; }
     let used = (NEXT.load(Relaxed) - start) / CHUNK;
-    // Hors de la zone, que l'on est en train de parcourir.
+    // Outside the area, which is being traversed.
     let bytes = used.max(1) * 4;
     let free = unsafe { libc::mmap(null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
     if free == libc::MAP_FAILED { return; }
@@ -82,7 +82,7 @@ pub fn trim() {
         let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = |p: *mut u8| (p as usize - start) / CHUNK;
         for c in 0..CLASSES { for mut p in [l.free[c], left.0[c]] { while !p.is_null() { count[chunk(p)] += size_of(c) as u32; p = unsafe { *(p as *mut *mut u8) }; } } }
-        // Tout ce que le morceau a donné est revenu. Zéro : il sert encore à de nouvelles allocations.
+        // Everything the chunk handed out came back. Zero: it is still used for new allocations.
         for (i, n) in count.iter_mut().enumerate() { let given = unsafe { *((start + i * CHUNK) as *const u32) }; *n = (*n != 0 && *n == given) as u32; }
         for c in 0..CLASSES {
             for list in [&mut l.free[c], &mut left.0[c]] {
@@ -101,12 +101,12 @@ pub fn trim() {
     });
     unsafe { libc::munmap(free, bytes); libc::malloc_trim(0); }
 }
-/// Taille des blocs d'une classe.
+/// Size of the blocks of a class.
 fn size_of(c: usize) -> usize { if c < 64 { (c + 1) * 16 } else { let (d, k) = ((c - 64) / 4, (c - 64) % 4); (1024 << d) + (k + 1) * (256 << d) } }
-/// Un morceau est plein : note ce qu'il a donné, dans son en-tête.
+/// A chunk is full: notes what it handed out, in its header.
 fn retire(l: &Local) { if l.end != 0 { unsafe { *((l.end - CHUNK) as *mut u32) = (l.at - (l.end - CHUNK) - HEAD) as u32; } } }
 
-/// Classe d'une taille, et taille des blocs de cette classe : de 16 en 16 jusqu'à 1 Ko, puis quatre par doublement.
+/// Class of a size, and size of the blocks of that class: in steps of 16 up to 1 KB, then four per doubling.
 fn class(n: usize) -> (usize, usize) {
     if n <= 1024 { let c = n.div_ceil(16).max(1); return (c - 1, c * 16); }
     let top = (n - 1).ilog2() as usize;
@@ -119,7 +119,7 @@ fn mine(p: *mut u8, start: usize) -> bool { (p as usize).wrapping_sub(start) < Z
 
 #[cold]
 fn refill(l: &mut Local, c: usize, size: usize) -> *mut u8 {
-    // Enregistre `Leave` ; refusé si le thread se termine déjà.
+    // Registers `Leave`; refused if the thread is already finishing.
     if !LAST.replace(true) { let _ = LEAVE.try_with(|_| ()); }
     if let Ok(mut left) = LEFT.try_lock() && !left.0[c].is_null() {
         let p = std::mem::replace(&mut left.0[c], null_mut());
@@ -183,14 +183,14 @@ mod tests {
         let mut last = (0, 16);
         for n in 1..=SMALL {
             let (c, size) = class(n);
-            assert!(size >= n && size.is_multiple_of(16) && c < CLASSES && (n <= 64 || size <= n + n / 4 + 16), "{n} : {c} {size}");
+            assert!(size >= n && size.is_multiple_of(16) && c < CLASSES && (n <= 64 || size <= n + n / 4 + 16), "{n}: {c} {size}");
             assert_eq!(size_of(c), size);
             assert!((c, size) == last || c == last.0 + 1 && size > last.1, "{n}");
             last = (c, size);
         }
         assert_eq!(last, (CLASSES - 1, SMALL));
     }
-    /// Blocs d'avant et d'après, à plusieurs threads, dans un processus à part.
+    /// Blocks from before and after, with several threads, in a separate process.
     #[test]
     fn session() {
         let old: Vec<Vec<u8>> = (0..2000).map(|i| vec![i as u8; i * 7 % 40000 + 1]).collect();
@@ -208,7 +208,7 @@ mod tests {
                         assert!(vec![0u8; 777].iter().all(|x| *x == 0));
                     }); });
                 }
-                // Des blocs vivants au milieu de beaucoup de blocs rendus.
+                // Live blocks in the middle of many freed blocks.
                 let mut v: Vec<Vec<u8>> = (0..20000).map(|i| vec![i as u8; i % 3000 + 1]).collect();
                 let mut i = 0;
                 v.retain(|_| { i += 1; i % 997 == 0 || i > 19000 });

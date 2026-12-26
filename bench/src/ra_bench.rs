@@ -14,18 +14,18 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
 
     let t = Instant::now();
     let Front { mut db, vfs, .. } = load(project)?;
-    println!("== rust-analyzer\n  chargement du projet        : {:.1?}", t.elapsed());
+    println!("== rust-analyzer\n  project loading             : {:.1?}", t.elapsed());
 
     let t = Instant::now();
     let all = lower_all(&db, false);
-    println!("  premier MIR du workspace    : {:.1?} (1 thread)", t.elapsed());
+    println!("  first MIR of the workspace  : {:.1?} (1 thread)", t.elapsed());
     all.print("workspace");
 
     for s in scenarios {
         let path = project.join(&s.file);
         let file = Restore::new(path.clone())?;
         let vfs_path = vfs::VfsPath::from(vfs::AbsPathBuf::assert_utf8(path));
-        let (file_id, _) = vfs.file_id(&vfs_path).context("fichier inconnu du VFS")?;
+        let (file_id, _) = vfs.file_id(&vfs_path).context("file unknown to the VFS")?;
         let baseline = lower_all(&db, false).failures();
         let (mut one, mut whole) = (vec![], vec![]);
         for i in 0..=iterations {
@@ -35,15 +35,15 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
             let mut change = ChangeWithProcMacros::default();
             change.change_file(file_id, Some(text));
             db.apply_change(change);
-            // Retrouver la fonction fait partie du coût : la VM doit le payer aussi.
+            // Finding the function is part of the cost: the VM has to pay it too.
             let mir = mir_of(&db, file_id, &s.function, s.kind)?;
             let first = t.stop();
-            anyhow::ensure!(mir.contains(&format!("{}", 1000 + i * 10)), "MIR périmé pour {}", s.name);
+            anyhow::ensure!(mir.contains(&format!("{}", 1000 + i * 10)), "stale MIR for {}", s.name);
             let after = lower_all(&db, false).failures();
-            anyhow::ensure!(after == baseline, "échecs MIR : {baseline} -> {after}");
+            anyhow::ensure!(after == baseline, "MIR failures: {baseline} -> {after}");
             if i > 0 { one.push(first); whole.push(t.stop()); }
         }
-        println!("  {:<40}\n    MIR de la fonction  {}\n    + tout le workspace {}",
+        println!("  {:<40}\n    MIR of the function   {}\n    + the whole workspace {}",
             s.name, summary(&one), summary(&whole));
         let mut change = ChangeWithProcMacros::default();
         change.change_file(file_id, Some(file.original.clone()));
@@ -53,15 +53,15 @@ pub fn run(project: &Path, scenarios: &[Scenario], rest: &[String]) -> anyhow::R
     if with_deps {
         let t = Instant::now();
         let deps = lower_all(&db, true);
-        println!("  MIR des dépendances et de std : {:.1?}", t.elapsed());
-        deps.print("dépendances + std");
+        println!("  MIR of the dependencies and std: {:.1?}", t.elapsed());
+        deps.print("dependencies + std");
     }
     Ok(())
 }
 
 pub use kaochbuan::project::{Front, load};
 
-/// Le texte du MIR sert à vérifier qu'on mesure bien la nouvelle version.
+/// The text of the MIR is used to check that the new version is the one being measured.
 fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyhow::Result<String> {
     hir::attach_db(db, || {
         let mut found = None;
@@ -73,8 +73,8 @@ fn mir_of(db: &RootDatabase, file: vfs::FileId, name: &str, kind: Kind) -> anyho
                 }
             }
         }
-        let f = found.with_context(|| format!("fonction {name} introuvable ({})", kind == Kind::Item))?;
-        let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("pas de corps")?;
+        let f = found.with_context(|| format!("function {name} not found ({})", kind == Kind::Item))?;
+        let id = DefWithBodyId::try_from(DefWithBody::from(f)).ok().context("no body")?;
         let body = db.mir_body(InferBodyId::from(id)).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let _ = body;
         Ok(DefWithBody::from(f).debug_mir(db))
@@ -114,7 +114,7 @@ struct Report { ok: usize, closures: usize, by_crate: BTreeMap<String, (usize, u
 impl Report {
     fn failures(&self) -> usize { self.errors.values().map(|e| e.0).sum() }
     fn fail(&mut self, db: &RootDatabase, def: DefWithBody, e: String) {
-        // Regroupe par variante d'erreur, sans les détails.
+        // Groups by error variant, without the details.
         let kind = if e.contains("NotSupported") { e.chars().take(70).collect::<String>() }
             else { e.split(['{', '(', '\n']).next().unwrap_or("").trim().to_owned() };
         let name = def.name(db).map_or("_".into(), |n| n.as_str().to_owned());
@@ -123,9 +123,9 @@ impl Report {
     }
     fn print(&self, label: &str) {
         let total = self.ok + self.failures();
-        println!("  {label} : {total} corps (dont {} closures), {} échecs ({:.2} %)",
+        println!("  {label}: {total} bodies ({} of them closures), {} failures ({:.2}%)",
             self.closures, self.failures(), 100.0 * self.failures() as f64 / total.max(1) as f64);
-        for (kind, (n, example)) in &self.errors { println!("    {n:>5} × {kind}   ex. {example}"); }
+        for (kind, (n, example)) in &self.errors { println!("    {n:>5} × {kind}   e.g. {example}"); }
         let mut worst: Vec<_> = self.by_crate.iter().filter(|(_, v)| v.1 > 0).collect();
         worst.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
         for (k, (n, bad)) in worst.into_iter().take(8) { println!("      {k:<24} {bad}/{n}"); }
@@ -144,7 +144,7 @@ fn lower_all(db: &RootDatabase, deps: bool) -> Report {
                 match db.mir_body(InferBodyId::from(id)) {
                     Ok(body) => {
                         r.ok += 1;
-                        // Les closures ont leur propre MIR, éventuellement imbriqué.
+                        // Closures have their own MIR, possibly nested.
                         let mut todo = body.closures.clone();
                         while let Some(c) = todo.pop() {
                             r.closures += 1;

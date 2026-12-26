@@ -1,23 +1,23 @@
-//! Mémoire de l'analyse. rust-analyzer garde tout ce qu'il a lu jusqu'à la modification suivante : `Machine::tidy`
-//! lui en simule une. Ici, quand le faire.
+//! Memory of the analysis. rust-analyzer keeps everything it has read until the next modification: `Machine::tidy`
+//! simulates one for it. Here, when to do it.
 use std::{sync::atomic::{AtomicUsize, Ordering::Relaxed}, time::Duration};
 
 use ide_db::RootDatabase;
 
 use crate::{interp::Machine, sync::Thread};
 
-/// Avec `--eco`, mémoire gagnée par le processus avant un nouveau ménage.
+/// With `--eco`, memory gained by the process before a new cleanup.
 const STEP: usize = 400 << 20;
 
-/// Mémoire résidente du processus, en octets.
+/// Resident memory of the process, in bytes.
 fn resident() -> usize { std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<usize>().ok()).unwrap_or(0) * 4096 }
 
-/// Résout les noms du binaire crate par crate, avec un ménage de temps en temps : d'un seul coup, c'est le premier pic
-/// de mémoire du lancement.
+/// Resolves the names of the binary crate by crate, with a cleanup from time to time: all at once, it is the first
+/// memory peak of the launch.
 pub fn resolve(db: &mut RootDatabase, bin: Option<&str>) {
     let used = crate::names::used(db, bin);
     let mut last = resident();
-    // Les dépendances viennent avant les crates qui les utilisent.
+    // The dependencies come before the crates that use them.
     for k in used {
         hir_ty::attach_db(db, || { hir_def::nameres::crate_def_map(db, k); });
         if resident() < last + STEP { continue; }
@@ -31,43 +31,43 @@ fn forget(db: &mut RootDatabase) {
     unsafe { libc::malloc_trim(0); }
 }
 
-/// Ménage pendant la traduction, avec `--eco`.
+/// Cleanup during translation, with `--eco`.
 pub struct Economy { db: *mut RootDatabase, last: AtomicUsize }
 
 impl<'db> Machine<'db> {
-    /// Fait aussi le ménage pendant le lancement : moins de mémoire, mais un lancement plus long.
+    /// Also cleans up during the launch: less memory, but a longer launch.
     ///
     /// # Safety
-    /// Comme `reload`, tant que la machine existe.
+    /// Like `reload`, as long as the machine exists.
     pub unsafe fn with_economy(mut self: Box<Self>, db: *mut RootDatabase) -> Box<Self> {
         self.economy = Some(Economy { db, last: AtomicUsize::new(resident()) });
         self
     }
-    /// Avant une traduction : ménage si la mémoire a beaucoup grandi depuis le dernier.
+    /// Before a translation: cleanup if the memory has grown a lot since the last one.
     pub(crate) fn relieve(&self, t: &Thread) {
         let n = self.translated.fetch_add(1, Relaxed);
         let Some(e) = &self.economy else { return };
         if n % 64 != 0 || t.busy.get() != 0 || resident() < e.last.load(Relaxed) + STEP { return; }
-        // Un seul thread s'en charge.
+        // A single thread takes care of it.
         e.last.store(usize::MAX - STEP, Relaxed);
         self.outside(|| { unsafe { self.tidy(e.db); } });
         e.last.store(resident(), Relaxed);
     }
-    /// Fait le ménage à la fin du lancement, puis chaque fois que le programme a encore traduit beaucoup de code.
-    /// Ne revient jamais : à lancer dans son propre thread.
+    /// Cleans up at the end of the launch, then each time the program has translated a lot of code again.
+    /// Never returns: to be started in its own thread.
     ///
     /// # Safety
-    /// Comme `reload`, tant que la machine existe.
+    /// Like `reload`, as long as the machine exists.
     pub unsafe fn keep_tidy(&self, db: *mut RootDatabase) -> ! {
         std::thread::sleep(Duration::from_secs(3));
-        // Fonctions traduites au dernier passage, et au dernier ménage.
+        // Functions translated at the last pass, and at the last cleanup.
         let (mut before, mut done) = (self.translated.load(Relaxed), None);
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let n = self.translated.load(Relaxed);
-            // Pendant une rafale de traductions, on relirait aussitôt ce qu'on vient d'oublier.
+            // During a burst of translations, what was just forgotten would be read again at once.
             if n - before < 50 && done.is_none_or(|d| n - d >= 500) {
-                // Le second passage prend ce que le premier a rendu inutile.
+                // The second pass takes what the first one made useless.
                 for _ in 0..2 { while !unsafe { self.tidy(db) } { std::thread::sleep(Duration::from_millis(100)); } }
                 done = Some(n);
             }

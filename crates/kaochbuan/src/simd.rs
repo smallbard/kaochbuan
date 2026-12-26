@@ -1,4 +1,4 @@
-//! Intrinsèques SIMD, élément par élément.
+//! SIMD intrinsics, element by element.
 use std::rc::Rc;
 
 use hir_ty::next_solver::{Ty, TyKind};
@@ -11,9 +11,9 @@ fn lanes<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<(Num, usize)> {
     let l = cx.layout(t)?;
     let dl = cx.db.target_data_layout_or_default(cx.env.krate);
     let BackendRepr::SimdVector { element, count } = &l.backend_repr else {
-        // Masques et tables d'indices : tableaux ordinaires.
+        // Masks and index tables: ordinary arrays.
         if let TyKind::Array(e, n) = t.kind() { return Ok((crate::code::num(cx, e)?, cx.len(n)? as usize)); }
-        bail!("vecteur attendu : {t:?}")
+        bail!("vector expected: {t:?}")
     };
     let kind = match element.primitive() { Primitive::Float(_) => Kind::F, Primitive::Int(_, true) => Kind::I, _ => Kind::U };
     Ok((Num { kind, size: element.size(dl).bytes() as u8 }, *count as usize))
@@ -105,10 +105,10 @@ pub fn native<'db>(cx: &Cx<'db>, name: &str, tys: &[Ty<'db>], ret: Ty<'db>) -> R
     }))
 }
 
-/// Instructions SSE que `core::arch` ne sait pas décrire autrement : le binaire de la VM les a aussi.
+/// SSE instructions that `core::arch` cannot describe otherwise: the VM's binary has them too.
 pub fn sse(name: &str) -> Option<NativeFn> {
     use std::arch::x86_64::*;
-    // Lecture, opération et écriture d'un vecteur.
+    // Read, operation and write of a vector.
     macro_rules! ints { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_si128(d as *mut _, $f(_mm_loadu_si128(a[0] as *const _), _mm_loadu_si128(a[1] as *const _))); Ok(()) }) } }
     macro_rules! singles { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_ps(d as *mut _, $f(_mm_loadu_ps(a[0] as *const _), _mm_loadu_ps(a[1] as *const _))); Ok(()) }) } }
     macro_rules! doubles { ($f:ident) => { Rc::new(|a, d| unsafe { _mm_storeu_pd(d as *mut _, $f(_mm_loadu_pd(a[0] as *const _), _mm_loadu_pd(a[1] as *const _))); Ok(()) }) } }

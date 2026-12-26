@@ -1,4 +1,4 @@
-# Copie de `crates/hir-expand` de rust-analyzer 2026-12-21. Voir ../README.md.
+# Copy of `crates/hir-expand` from rust-analyzer 2026-12-21. See ../README.md.
 [package]
 name = "hir-expand"
 version = "0.0.0"

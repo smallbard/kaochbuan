@@ -1,10 +1,10 @@
-//! Compile en code machine les fonctions déjà optimisées et toujours chaudes, avec Cranelift.
+//! Compiles to machine code the functions that are already optimized and still hot, with Cranelift.
 //!
-//! Le code compilé travaille dans le même cadre que l'interpréteur. Il appelle directement les autres fonctions
-//! compilées. Pour tout le reste (panic, fonction pas encore compilée, changement de thread), il remet le cadre
-//! à jour, rend la main à l'interpréteur pour cette instruction, et reprend ensuite par une autre entrée. Si des
-//! appels directs sont en cours, chacun dépose une fiche (`sync::Rec`) en se retirant, et l'interpréteur retrouve
-//! la pile qu'il aurait eue. Panics et rechargement n'ont donc qu'une seule réalisation.
+//! The compiled code works in the same frame as the interpreter. It calls the other compiled functions
+//! directly. For everything else (panic, function not compiled yet, thread switch), it brings the frame up
+//! to date, hands over to the interpreter for that instruction, and then resumes through another entry. If
+//! direct calls are in progress, each leaves a record (`sync::Rec`) as it withdraws, and the interpreter finds
+//! the stack it would have had. Panics and reloading therefore have a single implementation.
 use std::{cell::RefCell, collections::BTreeMap, sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering::{Acquire, Release}}, mpsc::{Sender, channel}}};
 
 use cranelift_codegen::{Context, control::ControlPlane, ir::{self, AbiParam, InstBuilder, MemFlagsData, Type, Value, condcodes::{FloatCC, IntCC}, types::*}, isa::{CallConv, OwnedTargetIsa}, settings::{self, Configurable}};
@@ -12,17 +12,17 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 
 use crate::{sync::{Rec, Thread}, code::*, il::{Bin, Un}, interp::pure, intrinsics::Direct, opt::{A, Ir, accesses, at, base_reads, is_end, lp_of, targets}};
 
-/// Adresse du code une fois prêt ; 0 en attente, 1 si la compilation a échoué.
+/// Address of the code once ready; 0 while pending, 1 if the compilation failed.
 pub type Slot = Arc<AtomicUsize>;
 const FAILED: usize = 1;
-/// Rendu par le code machine quand la fonction est terminée, résultat au début de son cadre.
+/// Returned by the machine code when the function is finished, with the result at the start of its frame.
 pub const DONE: u32 = u32::MAX;
-/// Au-delà, compiler coûte plus que ce que l'on gagne.
+/// Beyond this, compiling costs more than it gains.
 const MAX_OPS: usize = 6000;
 
 pub struct Pending<'db> { slot: Slot, code: RefCell<Option<Code<'db>>> }
 impl<'db> Pending<'db> {
-    /// Le code compilé, une fois et une seule.
+    /// The compiled code, once and only once.
     pub fn take(&self, wait: bool) -> Option<Code<'db>> {
         let mut at = self.slot.load(Acquire);
         while wait && at == 0 { std::thread::yield_now(); at = self.slot.load(Acquire); }
@@ -38,11 +38,11 @@ fn isa() -> &'static OwnedTargetIsa {
     static ISA: OnceLock<OwnedTargetIsa> = OnceLock::new();
     ISA.get_or_init(|| {
         let mut f = settings::builder();
-        for (k, v) in [("opt_level", "speed"), ("enable_probestack", "false"), ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })] { f.set(k, v).expect("réglage de Cranelift"); }
-        cranelift_native::builder().expect("processeur pris en charge").finish(settings::Flags::new(f)).expect("cible")
+        for (k, v) in [("opt_level", "speed"), ("enable_probestack", "false"), ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })] { f.set(k, v).expect("Cranelift setting"); }
+        cranelift_native::builder().expect("supported processor").finish(settings::Flags::new(f)).expect("target")
     })
 }
-/// Place le code dans une zone exécutable, jamais libérée : un cadre peut toujours s'en servir.
+/// Puts the code in an executable area, never freed: a frame can always be using it.
 fn install(code: &[u8]) -> Option<usize> {
     unsafe {
         let n = code.len().next_multiple_of(4096);
@@ -54,14 +54,14 @@ fn install(code: &[u8]) -> Option<usize> {
 }
 fn compile(f: ir::Function) -> Option<usize> {
     let mut cx = Context::for_function(f);
-    let c = cx.compile(&**isa(), &mut ControlPlane::default()).map_err(|e| if std::env::var_os("KAO_JIT_LOG").is_some() { eprintln!("jit : {:?}", e.inner) }).ok()?;
+    let c = cx.compile(&**isa(), &mut ControlPlane::default()).map_err(|e| if std::env::var_os("KAO_JIT_LOG").is_some() { eprintln!("jit: {:?}", e.inner) }).ok()?;
     if !c.buffer.relocs().is_empty() { return None; }
     install(c.buffer.data())
 }
-/// Confie la compilation à un thread à part : le programme continue pendant ce temps.
+/// Hands the compilation to a separate thread: the program continues meanwhile.
 fn submit(f: ir::Function) -> Slot {
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    // Après un `fork`, le thread est resté dans l'autre processus.
+    // After a `fork`, the thread stayed in the other process.
     let me = std::process::id();
     if q.as_ref().is_some_and(|q| q.0 != me) { std::mem::forget(q.take()); }
     let (_, q) = q.get_or_insert_with(|| {
@@ -70,7 +70,7 @@ fn submit(f: ir::Function) -> Slot {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(f))).ok().flatten();
             s.store(r.unwrap_or(FAILED), Release);
             WAITING.fetch_sub(1, Release);
-        }).expect("thread de compilation");
+        }).expect("compilation thread");
         (me, tx)
     });
     let slot = Slot::default();
@@ -81,21 +81,21 @@ fn submit(f: ir::Function) -> Slot {
 type Queue = (u32, Sender<(ir::Function, Slot)>);
 static QUEUE: std::sync::Mutex<Option<Queue>> = std::sync::Mutex::new(None);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
-/// Attend les compilations demandées : un `fork` les perdrait. Ferme aussi leur thread.
+/// Waits for the requested compilations: a `fork` would lose them. Also closes their thread.
 pub fn settle() {
     while WAITING.load(Acquire) != 0 { std::thread::sleep(std::time::Duration::from_millis(1)); }
     *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 thread_local! { static ERROR: RefCell<Option<String>> = const { RefCell::new(None) }; }
-/// Erreur d'une fonction native appelée depuis du code compilé.
+/// Error of a native function called from compiled code.
 pub fn error() -> String { ERROR.take().unwrap_or_default() }
 extern "C" fn native_op(op: *const Op<'static>, base: *mut u8) -> u8 {
     let Op::Native { f, args, d, .. } = (unsafe { &*op }) else { unreachable!() };
     match unsafe { crate::interp::native(f, args, d, base) } { Ok(()) => 0, Err(e) => { ERROR.set(Some(e)); 1 } }
 }
 extern "C" fn pure_op(op: *const Op<'static>, base: *mut u8) { unsafe { pure(&*op, base) } }
-/// Une appelée directe rend la main avant sa fin : l'interpréteur reprendra son cadre.
+/// A direct callee hands over before its end: the interpreter will resume its frame.
 extern "C" fn suspend(t: *const Thread, code: *const (), pc: u32, base: *mut u8, sp: usize, out: *mut u8) { unsafe { (*t).recs.borrow_mut().push(Rec { code, pc, base, sp, out }) } }
 extern "C" fn copy(d: *mut u8, s: *const u8, n: usize) { unsafe { std::ptr::copy(s, d, n) } }
 extern "C" fn fill(d: *mut u8, v: u64, n: usize) { unsafe { std::ptr::write_bytes(d, v as u8, n) } }
@@ -104,18 +104,18 @@ extern "C" fn same(x: *const u8, nx: usize, y: *const u8, ny: usize) -> u8 { uns
 fn int(n: usize) -> Option<Type> { Some(match n { 1 => I8, 2 => I16, 4 => I32, 8 => I64, _ => return None }) }
 const MEM: MemFlagsData = MemFlagsData::new().with_notrap();
 
-/// Sortie vers l'interpréteur, puis suite éventuelle dans le même bloc.
+/// Exit to the interpreter, then possible continuation in the same block.
 struct Gen<'a, 'db> {
     b: FunctionBuilder<'a>, base: Value, ops: Vec<Op<'db>>,
-    /// Registres gardés dans des variables : position → taille, variable. Le reste est en mémoire.
+    /// Registers kept in variables: position → size, variable. The rest is in memory.
     vars: BTreeMap<u32, (u32, Variable)>,
-    /// Entrées du code compilé : bloc, et les variables à relire.
+    /// Entries of the compiled code: block, and the variables to read again.
     entries: Vec<(ir::Block, Vec<u32>)>,
     waiting: usize, epoch: usize,
-    /// État du thread (`sync::Thread`).
+    /// State of the thread (`sync::Thread`).
     ctx: Value,
 }
-/// Fonction à appeler : connue, ou lue à l'exécution et de forme à vérifier.
+/// Function to call: known, or read at run time and with a shape to check.
 enum Who<'db> { Known(&'db Entry<'db>), Read(Value) }
 
 impl<'db> Gen<'_, 'db> {
@@ -135,12 +135,12 @@ impl<'db> Gen<'_, 'db> {
     }
     fn set(&mut self, at: u32, n: u32, x: Value) {
         if let Some((m, v)) = self.vars.get(&at) && *m == n { let v = *v; self.b.def_var(v, x); return; }
-        // Écriture partielle d'une variable : la mémoire doit d'abord avoir le reste.
+        // Partial write of a variable: the memory must first have the rest.
         for (o, m, _) in self.overlaps(at, n) { if o < at || o + m > at + n { self.spill(o); } }
         self.b.ins().store(MEM, x, self.base, at as i32);
         self.reload(at, n);
     }
-    /// Adresse et métadonnées d'une place qui n'est pas un registre suivi.
+    /// Address and metadata of a place that is not a tracked register.
     fn addr(&mut self, p: &Lp) -> (Value, Value) {
         let mut m = None;
         let mut a = None;
@@ -210,7 +210,7 @@ impl<'db> Gen<'_, 'db> {
             if let Some(b) = to { self.reload(b, n as u32); }
             return;
         }
-        // Morceaux alignés sur les variables des deux côtés ; tout est lu avant d'écrire.
+        // Pieces aligned with the variables of both sides; everything is read before writing.
         let mut parts = vec![];
         let mut o = 0u32;
         while (o as usize) < n {
@@ -238,7 +238,7 @@ impl<'db> Gen<'_, 'db> {
     fn float(&mut self, x: Value) -> Value { let t = if self.b.func.dfg.value_type(x) == I32 { F32 } else { F64 }; self.b.ins().bitcast(t, MemFlagsData::new(), x) }
     fn bits(&mut self, x: Value) -> Value { let t = if self.b.func.dfg.value_type(x) == F32 { I32 } else { I64 }; self.b.ins().bitcast(t, MemFlagsData::new(), x) }
 
-    /// Résultat et débordement ; `None` : laissé à l'interpréteur.
+    /// Result and overflow; `None`: left to the interpreter.
     fn arith(&mut self, op: Bin, t: Num, u: Num, a: &Val, b: &Val, checked: bool) -> Option<(Value, Option<Value>)> {
         use Bin::*;
         let ty = int(t.size as usize)?;
@@ -256,7 +256,7 @@ impl<'db> Gen<'_, 'db> {
             (Lt, _) => IntCC::UnsignedLessThan, (Le, _) => IntCC::UnsignedLessThanOrEqual, (Gt, _) => IntCC::UnsignedGreaterThan, (Ge, _) => IntCC::UnsignedGreaterThanOrEqual,
             (Shl | Shr, _) => {
                 let bits = ty.bits() as i64;
-                // Un décalage négatif déborde aussi : comparé sans signe, il est immense.
+                // A negative shift overflows too: compared as unsigned, it is huge.
                 let n = self.wide(y, false);
                 let mask = self.c(bits - 1);
                 let by = self.b.ins().band(n, mask);
@@ -268,7 +268,7 @@ impl<'db> Gen<'_, 'db> {
             (Or, _) => return Some((self.b.ins().bor(x, y), checked.then(|| self.k(I8, 0)))),
             (Xor, _) => return Some((self.b.ins().bxor(x, y), checked.then(|| self.k(I8, 0)))),
             (Div | Rem, _) => {
-                // L'interpréteur rend 0 plutôt que de fauter ; le programme a déjà vérifié le diviseur.
+                // The interpreter returns 0 rather than faulting; the program has already checked the divisor.
                 let (x, y) = (self.wide(x, signed), self.wide(y, signed));
                 let r = match (op, signed) { (Div, true) => self.b.ins().sdiv(x, y), (Div, _) => self.b.ins().udiv(x, y), (_, true) => self.b.ins().srem(x, y), _ => self.b.ins().urem(x, y) };
                 return Some((self.fit(r, ty), None));
@@ -290,7 +290,7 @@ impl<'db> Gen<'_, 'db> {
     }
     fn convert(&mut self, from: Num, to: Num, a: &Val) -> Option<Value> {
         let t = int(to.size as usize)?;
-        // Seule l'adresse d'un pointeur large survit à la conversion.
+        // Only the address of a wide pointer survives the conversion.
         if from.size == 16 && from.kind != Kind::F && to.kind != Kind::F { return Some({ let x = self.val(a, 8); self.fit(x, t) }); }
         int(from.size as usize)?;
         let x = self.val(a, from.size as u32);
@@ -341,7 +341,7 @@ impl<'db> Gen<'_, 'db> {
             }
         }
     }
-    /// Traduit une instruction simple ; faux si elle doit passer par une fonction d'aide.
+    /// Translates a simple instruction; false if it must go through a helper function.
     fn simple(&mut self, op: &Op<'db>) -> bool {
         match op {
             Op::Copy { d, s, n } => self.copy(d, s, *n),
@@ -382,7 +382,7 @@ impl<'db> Gen<'_, 'db> {
         }
         true
     }
-    /// Écrit `n` fois l'octet `v` (0 à 255, sur 64 bits).
+    /// Writes the byte `v` (0 to 255, on 64 bits) `n` times.
     fn splat(&mut self, d: &Lp, v: Value, n: usize) {
         if n == 0 { return; }
         let slot = d.steps.is_empty().then_some(d.base);
@@ -396,13 +396,13 @@ impl<'db> Gen<'_, 'db> {
         }
         if let Some(b) = slot { self.reload(b, n as u32); }
     }
-    /// Copie de `count` éléments de `n` octets entre deux adresses, qui peuvent se recouvrir.
+    /// Copy of `count` elements of `n` bytes between two addresses, which may overlap.
     fn copy_many(&mut self, args: &[Val], n: usize) {
         if n == 0 { return; }
         let (s, d) = (self.val(&args[0], 8), self.val(&args[1], 8));
         if let Val::C(c) = &args[2] && let Some(n) = (*c as usize).checked_mul(n) && n <= 64 {
             let parts = self.pieces(None, n as u32);
-            // Tout est lu avant d'écrire.
+            // Everything is read before writing.
             let vals: Vec<Value> = parts.iter().map(|(o, k)| self.b.ins().load(int(*k as usize).unwrap(), MEM, s, *o as i32)).collect();
             for ((o, _), v) in parts.into_iter().zip(vals) { self.b.ins().store(MEM, v, d, o as i32); }
             return;
@@ -416,11 +416,11 @@ impl<'db> Gen<'_, 'db> {
         let c = self.val(&args[0], 1);
         let half = |v: &Val, o: usize| match v { Val::C(c) => Val::C(c >> (o * 8)), Val::M(p) => Val::M(p.wrapping_add(o)), Val::P(p) => Val::P(at(p, o)) };
         let vals: Vec<(usize, Value)> = (0..n).step_by(8).map(|o| { let (x, y) = (self.val(&half(&args[1], o), k), self.val(&half(&args[2], o), k)); (o, self.b.ins().select(c, x, y)) }).collect();
-        // L'adresse est calculée une seule fois : elle peut dépendre de ce qu'on écrit.
+        // The address is computed only once: it may depend on what is written.
         if d.steps.is_empty() { for (o, v) in vals { self.set(d.base + o as u32, k, v); } }
         else { let a = self.addr(d).0; for (o, v) in vals { self.b.ins().store(MEM, v, a, o as i32); } }
     }
-    /// Passe par une fonction d'aide, qui lit et écrit le cadre.
+    /// Goes through a helper function, which reads and writes the frame.
     fn helped(&mut self, op: &Op<'db>, f: usize, ret: Option<Type>) -> Option<Value> {
         let op: &mut Op<'db> = Box::leak(Box::new(op.clone()));
         let ptr = op as *mut Op<'db> as i64;
@@ -440,7 +440,7 @@ impl<'db> Gen<'_, 'db> {
         for (at, n) in writes { self.reload(at, n); }
         r
     }
-    /// Copie vers une adresse, ou depuis une adresse, hors du cadre courant.
+    /// Copy to an address, or from an address, outside the current frame.
     fn copy_out(&mut self, d: Value, off: u32, s: &Val, n: usize) {
         let n = if let Val::C(_) = s { n.min(16) } else { n };
         if n == 0 { return; }
@@ -471,7 +471,7 @@ impl<'db> Gen<'_, 'db> {
             match d { Ok(at) => self.set(at + o, k, v), Err(a) => { self.b.ins().store(MEM, v, a, o as i32); } }
         }
     }
-    /// Découpage de `n` octets aligné sur les variables du registre en `at`.
+    /// Split of `n` bytes aligned with the variables of the register at `at`.
     fn pieces(&self, at: Option<u32>, n: u32) -> Vec<(u32, u32)> {
         let (mut v, mut o) = (vec![], 0);
         while o < n {
@@ -485,13 +485,13 @@ impl<'db> Gen<'_, 'db> {
         }
         v
     }
-    /// Continue si `x` est nul, sinon va en `slow`.
+    /// Continues if `x` is zero, otherwise goes to `slow`.
     fn unless(&mut self, x: Value, slow: ir::Block) {
         let go = self.b.create_block();
         self.b.ins().brif(x, slow, &[], go, &[]);
         self.b.switch_to_block(go);
     }
-    /// Appel direct d'une fonction compilée. `slow` : tout laisser à l'interpréteur, `pc` étant l'appel.
+    /// Direct call of a compiled function. `slow`: leave everything to the interpreter, `pc` being the call.
     #[allow(clippy::too_many_arguments)]
     fn direct(&mut self, who: Who<'db>, args: &[(u32, usize)], ret: usize, fill: &dyn Fn(&mut Self, Value), d: Option<&Lp>, next: ir::Block, live: &[u32], pc: usize, slow: ir::Block) {
         use std::mem::offset_of;
@@ -508,7 +508,7 @@ impl<'db> Gen<'_, 'db> {
             let other = self.b.ins().icmp(IntCC::NotEqual, s, want);
             self.unless(other, slow);
         }
-        // Place du nouveau cadre, et tout ce qui demande l'interpréteur d'abord.
+        // Place of the new frame, and everything that needs the interpreter first.
         let t = self.ctx;
         let sp = self.b.ins().load(I64, MEM, t, offset_of!(Thread, sp) as i32);
         let up = self.addi(sp, 15);
@@ -526,7 +526,7 @@ impl<'db> Gen<'_, 'db> {
         let x = self.b.ins().bor(full, deep);
         let x = self.b.ins().bor(x, w);
         self.unless(x, slow);
-        // Le résultat va à une adresse calculée avant l'appel.
+        // The result goes to an address computed before the call.
         let out = d.filter(|d| !d.steps.is_empty()).map(|d| self.addr(d).0);
         fill(self, at);
         self.b.ins().store(MEM, end, t, offset_of!(Thread, sp) as i32);
@@ -550,12 +550,12 @@ impl<'db> Gen<'_, 'db> {
         if let Some(d) = d { self.copy_in(out.map_or(Ok(d.base), Err), at, ret); }
         self.b.ins().jump(next, &[]);
     }
-    /// Écrit les arguments d'un appel dans le nouveau cadre ; ceux qui manquent valent zéro.
+    /// Writes the arguments of a call in the new frame; the missing ones are zero.
     fn pass(&mut self, vals: &[Val], args: &[(u32, usize)], at: Value) {
         for (v, (o, n)) in vals.iter().zip(args) { self.copy_out(at, *o, v, *n); }
         for (o, _) in args.iter().skip(vals.len()) { let z = self.c(0); self.b.ins().store(MEM, z, at, *o as i32); }
     }
-    /// Fonction de la machine derrière un pointeur de code ; `slow` si c'est du code natif.
+    /// Function of the machine behind a code pointer; `slow` if it is native code.
     fn decode(&mut self, p: Value, slow: ir::Block) -> Value {
         let [base, size, half, entry] = crate::ffi::decoder();
         let b = self.c(base as i64);
@@ -566,11 +566,11 @@ impl<'db> Gen<'_, 'db> {
         let c = self.b.ins().load(I64, MEM, p, half as i32);
         self.b.ins().load(I64, MEM, c, entry as i32)
     }
-    /// Tente un appel direct ; le bloc courant est toujours terminé, au pire par un saut vers `slow`.
+    /// Tries a direct call; the current block is always terminated, at worst by a jump to `slow`.
     fn try_direct(&mut self, op: &Op<'db>, next: &dyn Fn(u32) -> ir::Block, live: &[u32], pc: usize, slow: ir::Block) {
         match op {
             Op::Call { e, args, d, ret, next: n, .. } if let Some(c) = e.code.get() && c.ret == *ret && e.shape.get().is_none_or(|s| s == c.shape()) => {
-                // Cette forme est désormais la seule que cette fonction puisse publier.
+                // This shape is from now on the only one this function can publish.
                 e.fix(c);
                 self.direct(Who::Known(e), &c.args, *ret, &|g, at| g.pass(args, &c.args, at), Some(d), next(*n), live, pc, slow);
             }
@@ -625,7 +625,7 @@ impl<'db> Gen<'_, 'db> {
             _ => { self.b.ins().jump(slow, &[]); }
         }
     }
-    /// Rend la main à l'interpréteur, qui exécutera l'instruction `pc`.
+    /// Hands over to the interpreter, which will run the instruction `pc`.
     fn leave(&mut self, live: &[u32], pc: usize) {
         for at in live { self.spill(*at); }
         let pc = self.b.ins().iconst(I32, pc as i64);
@@ -634,7 +634,7 @@ impl<'db> Gen<'_, 'db> {
 }
 
 impl<'db> Ir<'db> {
-    /// Registres dignes d'une variable : pour chacun, le découpage le plus utilisé.
+    /// Registers worth a variable: for each one, the most used split.
     fn slots(&mut self, tr: &crate::opt::Tracked) -> Vec<(u32, u32)> {
         let mut uses: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         for b in &mut self.blocks { for op in b {
@@ -658,7 +658,7 @@ impl<'db> Ir<'db> {
     }
 }
 
-/// Prépare la compilation de `old`, déjà optimisé. `waiting` : adresse de la demande de changement de thread.
+/// Prepares the compilation of `old`, already optimized. `waiting`: address of the request to switch threads.
 pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pending<'db>> {
     let mut ir: Ir<'db> = (**old.opt.as_ref()?).clone();
     if ir.blocks.iter().map(Vec::len).sum::<usize>() > MAX_OPS || old.align > 16 { return None; }
@@ -686,7 +686,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let blocks: Vec<ir::Block> = rank.iter().map(|_| b.create_block()).collect();
     let mut g = Gen { b, base, ops: vec![Op::Unreachable], vars, entries: vec![], waiting, epoch, ctx };
     let alive = |g: &Gen<'_, 'db>, ir: &Ir<'db>, l: &[u64]| -> Vec<u32> { g.vars.iter().filter(|(at, (n, _))| ir.any_live(&tr, l, **at, *n)).map(|(at, _)| *at).collect() };
-    // Blocs où l'interpréteur peut arriver : leur instruction d'entrée, créée à la demande.
+    // Blocks where the interpreter can arrive: their entry instruction, created on demand.
     let mut doors: BTreeMap<u32, usize> = BTreeMap::new();
     let enter = |g: &mut Gen<'_, 'db>, doors: &mut BTreeMap<u32, usize>, ir: &Ir<'db>, b: u32| -> u32 {
         *doors.entry(b).or_insert_with(|| {
@@ -703,7 +703,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let mut heads = vec![];
     for (i, &bi) in order.iter().enumerate() {
         let mut src = std::mem::take(&mut ir.blocks[bi as usize]);
-        // Vivant avant chaque instruction, et après la dernière.
+        // Alive before each instruction, and after the last one.
         let mut before = vec![vec![]; src.len() + 1];
         let mut l = vec![0u64; tr.words];
         for k in (0..src.len()).rev() { before[k + 1] = l.clone(); ir.back(&mut src[k], &mut l, &live, &tr, old.ret); }
@@ -713,7 +713,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
             targets(&mut op.clone(), |t, _| if rank[*t as usize] <= i && !heads.contains(t) { heads.push(*t); });
             match op {
                 Op::Jump(_) | Op::Switch { .. } => {
-                    // Un saut en arrière laisse d'abord passer un thread qui attend.
+                    // A backward jump first lets a waiting thread through.
                     let mut back = vec![];
                     targets(&mut op.clone(), |t, _| if rank[*t as usize] <= i { back.push(*t) });
                     if !back.is_empty() {
@@ -723,7 +723,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
                         g.b.ins().brif(w, stop, &[], go, &[]);
                         g.b.set_cold_block(stop);
                         g.b.switch_to_block(stop);
-                        // On rejoue le saut lui-même : ses opérandes sont encore vivants.
+                        // The jump itself is replayed: its operands are still alive.
                         let pc = g.ops.len();
                         let l = alive(&g, &ir, &before[k]);
                         g.leave(&l, pc);
@@ -811,14 +811,14 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let osr = ir.roots.clone().into_iter().map(|(pc, b)| (pc, enter(&mut g, &mut doors, &ir, b))).collect();
     let heads = heads.into_iter().map(|b| (b, enter(&mut g, &mut doors, &ir, b))).collect();
 
-    // Aiguillage d'entrée : relire les variables vivantes, puis rejoindre le bloc.
+    // Entry dispatch: read the live variables again, then join the block.
     let mut s = Switch::new();
     let entries = std::mem::take(&mut g.entries);
     let landing: Vec<ir::Block> = entries.iter().map(|_| g.b.create_block()).collect();
     for (i, l) in landing.iter().enumerate() { s.set_entry(i as u128, *l); }
     let never = g.b.create_block();
     g.b.switch_to_block(door);
-    // Un appel direct arrive toujours par la première.
+    // A direct call always arrives through the first one.
     let (start, others) = (landing[0], g.b.create_block());
     g.b.ins().brif(which, others, &[], start, &[]);
     g.b.switch_to_block(others);
@@ -830,7 +830,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         for at in l { g.fill(at); }
         g.b.ins().jump(to, &[]);
     }
-    // Blocs jamais atteints.
+    // Blocks never reached.
     for (i, r) in rank.iter().enumerate() { if *r == usize::MAX { g.b.switch_to_block(blocks[i]); g.b.ins().trap(ir::TrapCode::unwrap_user(1)); } }
     g.b.seal_all_blocks();
     let ops = std::mem::take(&mut g.ops);

@@ -455,7 +455,7 @@ impl DefMap {
         shadow: BuiltinShadowMode,
         original_module: ModuleId,
     ) -> ResolvePathResult {
-        // kaochbuan : voir `FROM_MACRO`.
+        // kaochbuan: see `FROM_MACRO`.
         let from_macro = path.segments().first().is_some_and(|it| it.as_str() == super::FROM_MACRO);
         while let Some((i, segment)) = segments.next() {
             if from_macro && i == 0 {

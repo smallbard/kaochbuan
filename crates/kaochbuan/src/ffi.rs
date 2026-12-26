@@ -1,7 +1,7 @@
-//! Appels entre la machine et le code compilé, dans les deux sens, selon l'ABI System V x86-64.
+//! Calls between the machine and compiled code, in both directions, following the System V x86-64 ABI.
 //!
-//! Un pointeur de fonction de la machine est une vraie adresse de code : une petite « trappe » qui rappelle
-//! l'interpréteur. Du code compilé peut donc l'appeler, et la machine y retrouve la fonction d'origine.
+//! A function pointer of the machine is a real code address: a small "trampoline" that calls the
+//! interpreter back. Compiled code can therefore call it, and the machine finds the original function from it.
 use std::{arch::global_asm, collections::HashMap, ffi::CString, sync::{Mutex, OnceLock}};
 
 use hir_ty::{layout::Layout, next_solver::{Ty, TyKind}};
@@ -11,18 +11,18 @@ use rustc_type_ir::inherent::IntoKind;
 use crate::{Res, bail, code::Entry, interp::{Fault, Handle}, ty::Cx};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-compile_error!("seul Linux x86-64 est pris en charge pour l'instant");
+compile_error!("only Linux x86-64 is supported for now");
 
-/// Registres d'un appel ; après l'appel, les deux premiers de chaque sorte portent le résultat.
+/// Registers of a call; after the call, the first two of each kind carry the result.
 #[repr(C, align(16))]
 pub struct Regs { int: [u64; 6], sse: [u128; 8], stack: *const u64, words: usize, target: usize }
 
 global_asm!(r#"
 .text
 .p2align 4
-.globl kao_sortie
-.hidden kao_sortie
-kao_sortie:
+.globl kao_exit
+.hidden kao_exit
+kao_exit:
     .cfi_startproc
     push rbp
     .cfi_def_cfa_offset 16
@@ -69,9 +69,9 @@ kao_sortie:
     ret
     .cfi_endproc
 .p2align 4
-.globl kao_entree
-.hidden kao_entree
-kao_entree:
+.globl kao_enter
+.hidden kao_enter
+kao_enter:
     .cfi_startproc
     push rbp
     .cfi_def_cfa_offset 16
@@ -97,7 +97,7 @@ kao_entree:
     mov [rsp + 176], rdx
     mov rdi, rax
     mov rsi, rsp
-    call {rappel}
+    call {called_back}
     mov rax, [rsp]
     mov rdx, [rsp + 8]
     movups xmm0, [rsp + 48]
@@ -106,15 +106,15 @@ kao_entree:
     .cfi_def_cfa rsp, 8
     ret
     .cfi_endproc
-"#, rappel = sym rappel);
-unsafe extern "C" { fn kao_sortie(r: *mut Regs); fn kao_entree(); }
+"#, called_back = sym called_back);
+unsafe extern "C" { fn kao_exit(r: *mut Regs); fn kao_enter(); }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Class { Int, /// Entier signé de moins de 32 bits, à étendre.
+enum Class { Int, /// Signed integer of less than 32 bits, to be extended.
     Signed, Sse }
 #[derive(Clone, Copy, Debug)]
 enum At { Int(u8), Sse(u8), Stack(u32) }
-/// Morceau d'un argument ou du résultat, et le registre qui le porte.
+/// Piece of an argument or of the result, and the register that carries it.
 #[derive(Clone, Copy, Debug)]
 struct Piece { arg: u32, off: u32, size: u32, class: Class, at: At, by_ref: bool }
 #[derive(Debug)]
@@ -124,7 +124,7 @@ fn scalar(s: &Scalar) -> Class {
     match s.primitive() { Primitive::Float(_) => Class::Sse, Primitive::Int(i, true) if i.size().bytes() < 4 => Class::Signed, _ => Class::Int }
 }
 
-/// Classe de chaque mot de huit octets d'un agrégat C.
+/// Class of each eight-byte word of a C aggregate.
 fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>; 2]) -> Res<()> {
     let l = cx.layout(t)?;
     if l.size.bytes() == 0 { return Ok(()); }
@@ -149,7 +149,7 @@ fn classify<'db>(cx: &Cx<'db>, t: Ty<'db>, off: usize, out: &mut [Option<Class>;
     Ok(())
 }
 
-/// Morceaux d'une valeur : `None` si elle passe par la mémoire.
+/// Pieces of a value: `None` if it goes through memory.
 fn pieces<'db>(cx: &Cx<'db>, t: Ty<'db>, rust: bool, ret: bool) -> Res<Option<Vec<(u32, u32, Class)>>> {
     let l: &Layout = cx.layout(t)?;
     let n = l.size.bytes() as u32;
@@ -162,9 +162,9 @@ fn pieces<'db>(cx: &Cx<'db>, t: Ty<'db>, rust: bool, ret: bool) -> Res<Option<Ve
         _ => {}
     }
     if rust {
-        // L'ABI Rust n'est sûre ici que pour les scalaires et les grands agrégats, passés par adresse.
+        // The Rust ABI is only safe here for scalars and large aggregates, passed by address.
         if n > if ret { 32 } else { 16 } { return Ok(None); }
-        bail!("passage de {t:?} par l'ABI Rust");
+        bail!("passing {t:?} through the Rust ABI");
     }
     if n > 16 { return Ok(None); }
     let mut w = [None; 2];
@@ -191,12 +191,12 @@ impl Sig {
             match pieces(cx, *t, rust, false)? {
                 None if rust => if int < 6 { int += 1; s.pieces.push(Piece { arg, off: 0, size: 8, class: Class::Int, at: At::Int(int - 1), by_ref: true }) } else { let p = stack(0, 8, Class::Int, true); s.pieces.push(p) },
                 None => {
-                    if cx.layout(*t)?.align.bytes() > 8 { bail!("argument {t:?} aligné sur la pile"); }
+                    if cx.layout(*t)?.align.bytes() > 8 { bail!("argument {t:?} aligned on the stack"); }
                     let p = stack(0, size as u32, Class::Int, false); s.pieces.push(p);
                 }
                 Some(p) => {
                     let (ni, nf) = (p.iter().filter(|p| p.2 != Class::Sse).count() as u8, p.iter().filter(|p| p.2 == Class::Sse).count() as u8);
-                    // En C, un agrégat va entièrement dans des registres ou entièrement sur la pile.
+                    // In C, an aggregate goes entirely in registers or entirely on the stack.
                     let fits = int + ni <= 6 && sse + nf <= 8;
                     for (off, size, class) in p {
                         let reg = if class == Class::Sse { if (fits || rust) && sse < 8 { sse += 1; Some(At::Sse(sse - 1)) } else { None } } else if (fits || rust) && int < 6 { int += 1; Some(At::Int(int - 1)) } else { None };
@@ -210,7 +210,7 @@ impl Sig {
         Ok(s)
     }
 
-    /// Appelle `target` ; `a` donne l'adresse de chaque argument.
+    /// Calls `target`; `a` gives the address of each argument.
     pub unsafe fn call(&self, m: Handle, target: usize, a: &[*mut u8], d: *mut u8) -> Res<()> {
         unsafe {
             let mut r = Regs { int: [0; 6], sse: [0; 8], stack: std::ptr::null(), words: self.words, target };
@@ -225,7 +225,7 @@ impl Sig {
             }
             if self.sret { r.int[0] = d as u64; }
             r.stack = stack.as_ptr();
-            m.get().outside(|| kao_sortie(&mut r));
+            m.get().outside(|| kao_exit(&mut r));
             if !self.sret {
                 for p in &self.ret {
                     let s = match p.at { At::Int(i) => (&raw const r.int[i as usize]) as *const u8, At::Sse(i) => (&raw const r.sse[i as usize]) as *const u8, At::Stack(_) => unreachable!() };
@@ -233,7 +233,7 @@ impl Sig {
                 }
             }
             let t = m.get().thread();
-            match t.failed.take() { Some(Fault::Error(e)) => Err(e), Some(Fault::Panic(p)) => Err(format!("panique à travers une fonction C : {p}")), Some(Fault::Exit(c)) => { t.exiting.set(Some(c)); Err("sortie".into()) } None => Ok(()) }
+            match t.failed.take() { Some(Fault::Error(e)) => Err(e), Some(Fault::Panic(p)) => Err(format!("panic through a C function: {p}")), Some(Fault::Exit(c)) => { t.exiting.set(Some(c)); Err("exit".into()) } None => Ok(()) }
         }
     }
 }
@@ -242,16 +242,16 @@ unsafe fn word(s: *const u8, p: &Piece) -> u64 {
     if p.class == Class::Signed { crate::interp::sext(v, p.size as u8) as i32 as u32 as u64 } else { v as u64 }
 }
 
-/// Fonction de la machine vue par le code compilé.
+/// Function of the machine as seen by compiled code.
 pub struct Callback { machine: Handle, pub entry: *const Entry<'static>, sig: Res<Sig> }
 
-unsafe extern "C" fn rappel(c: *const Callback, r: *mut Regs) {
+unsafe extern "C" fn called_back(c: *const Callback, r: *mut Regs) {
     unsafe {
         let (c, r) = (&*c, &mut *r);
         let m = c.machine.get();
         let sret = r.int[0] as *mut u8;
         let done = match &c.sig {
-            Err(e) => Err(Fault::Error(format!("rappel impossible depuis du code compilé : {e}"))),
+            Err(e) => Err(Fault::Error(format!("callback impossible from compiled code: {e}"))),
             Ok(s) => {
                 let mut store: Vec<u128> = vec![0; s.sizes.iter().map(|n| n.div_ceil(16)).sum::<usize>() + s.ret_size.div_ceil(16)];
                 let mut at = 0;
@@ -271,7 +271,7 @@ unsafe extern "C" fn rappel(c: *const Callback, r: *mut Regs) {
             }
         };
         if let Err(f) = done {
-            // On ne peut pas dérouler à travers du C : l'erreur ressort au retour de l'appel natif.
+            // Unwinding through C is not possible: the error comes out when the native call returns.
             r.int = [0; 6]; r.sse = [0; 8];
             m.fail(f);
         }
@@ -285,23 +285,23 @@ fn traps() -> &'static (usize, Mutex<Traps>) {
     static T: OnceLock<(usize, Mutex<Traps>)> = OnceLock::new();
     T.get_or_init(|| {
         let p = unsafe { libc::mmap(std::ptr::null_mut(), REGION, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
-        assert!(p != libc::MAP_FAILED, "réservation des trappes");
+        assert!(p != libc::MAP_FAILED, "reserving the trampolines");
         (p as usize, Mutex::new(Traps { base: p as usize, used: 0 }))
     })
 }
-/// Crée une trappe. Le code est identique pour toutes : il lit sa cible dans la page de données voisine,
-/// si bien qu'aucune page n'est à la fois modifiable et exécutable.
+/// Creates a trampoline. The code is identical for all: it reads its target in the neighboring data page,
+/// so that no page is both writable and executable.
 fn trap(c: &'static Callback) -> usize {
     let mut t = traps().1.lock().unwrap();
     let (chunk, slot) = (t.used / (HALF / 16), t.used % (HALF / 16));
     let code = t.base + chunk * 2 * HALF;
-    assert!((chunk + 1) * 2 * HALF <= REGION, "trop de pointeurs de fonction");
+    assert!((chunk + 1) * 2 * HALF <= REGION, "too many function pointers");
     unsafe {
         if slot == 0 {
             assert_eq!(libc::mprotect(code as *mut _, 2 * HALF, libc::PROT_READ | libc::PROT_WRITE), 0);
             for i in 0..HALF / 16 {
                 let p = (code + i * 16) as *mut u8;
-                // mov rax, [rip + données] ; jmp [rip + données + 8]
+                // mov rax, [rip + data] ; jmp [rip + data + 8]
                 std::ptr::copy([0x48u8, 0x8B, 0x05].as_ptr(), p, 3);
                 (p.add(3) as *mut u32).write_unaligned((HALF - 7) as u32);
                 std::ptr::copy([0xFFu8, 0x25].as_ptr(), p.add(7), 2);
@@ -312,15 +312,15 @@ fn trap(c: &'static Callback) -> usize {
         }
         let data = (code + slot * 16 + HALF) as *mut usize;
         *data = c as *const _ as usize;
-        *data.add(1) = kao_entree as *const () as usize;
+        *data.add(1) = kao_enter as *const () as usize;
     }
     t.used += 1;
     code + slot * 16
 }
-/// Pour que le code machine fasse lui-même le travail de `entry_of` : début et taille de la zone, distance
-/// jusqu'à la donnée, place de la fonction dans celle-ci.
+/// For the machine code to do the work of `entry_of` itself: start and size of the area, distance
+/// to the data, place of the function in it.
 pub fn decoder() -> [usize; 4] { [traps().0, REGION, HALF, std::mem::offset_of!(Callback, entry)] }
-/// Fonction de la machine derrière une adresse de code, s'il s'agit d'une trappe.
+/// Function of the machine behind a code address, if it is a trampoline.
 #[inline]
 pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
     let base = traps().0;
@@ -328,7 +328,7 @@ pub fn entry_of<'db>(p: usize) -> Option<&'db Entry<'db>> {
     unsafe { Some(&*((**((p + HALF) as *const *const Callback)).entry as *const Entry<'db>)) }
 }
 
-/// Trappes déjà créées par la machine.
+/// Trampolines already created by the machine.
 #[derive(Default)]
 pub struct Pointers(HashMap<usize, usize>);
 impl Pointers {
@@ -337,18 +337,18 @@ impl Pointers {
     }
 }
 
-/// Signature d'un type pointeur de fonction.
+/// Signature of a function pointer type.
 pub fn sig_of<'db>(cx: &Cx<'db>, t: Ty<'db>) -> Res<Sig> {
-    let TyKind::FnPtr(_, header) = t.kind() else { bail!("pointeur de fonction attendu") };
+    let TyKind::FnPtr(_, header) = t.kind() else { bail!("function pointer expected") };
     let abi = format!("{:?}", header.abi());
-    let sig = cx.open(t.callable_sig(cx.it()).ok_or("signature de pointeur")?);
+    let sig = cx.open(t.callable_sig(cx.it()).ok_or("pointer signature")?);
     let args: Vec<_> = sig.inputs().iter().map(|t| cx.norm(*t)).collect();
     Sig::new(cx, &args, cx.norm(sig.output()), abi.starts_with("Rust"))
 }
 
 pub fn symbol(name: &str) -> Option<usize> {
-    // La glibc met ces fonctions dans chaque binaire (`libc_nonshared.a`), pas dans l'objet partagé : `dlsym` ne les
-    // trouve pas. Les nôtres font la même chose.
+    // The glibc puts these functions in each binary (`libc_nonshared.a`), not in the shared object: `dlsym` does not
+    // find them. Ours do the same thing.
     unsafe extern "C" { fn at_quick_exit(f: extern "C" fn()) -> libc::c_int; }
     match name {
         "pthread_atfork" => return Some(libc::pthread_atfork as *const () as usize),

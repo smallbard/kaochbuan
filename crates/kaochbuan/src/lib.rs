@@ -1,8 +1,8 @@
-//! kaochbuan : un IL pour exécuter Rust sans le compiler (voir docs/adr/0001).
+//! kaochbuan: an IL to run Rust without compiling it (see docs/adr/0001).
 //!
-//! `lower` traduit un corps typé par rust-analyzer en IL générique, `elaborate` rend les
-//! destructions conditionnelles explicites, `code` instancie l'IL (types, offsets, appels)
-//! et `interp` l'exécute. `opt` et `fast` accélèrent les fonctions chaudes.
+//! `lower` translates a body typed by rust-analyzer to generic IL, `elaborate` makes the
+//! conditional drops explicit, `code` instantiates the IL (types, offsets, calls)
+//! and `interp` runs it. `opt` and `fast` speed up the hot functions.
 pub mod bridge;
 mod code;
 mod coroutine;
@@ -34,7 +34,7 @@ pub use interp::{Fault, Machine};
 pub use jit::settle;
 pub use libs::included;
 
-/// Message d'erreur : construction hors du périmètre actuel, ou incohérence interne.
+/// Error message: construct outside the current scope, or internal inconsistency.
 pub type Res<T> = Result<T, String>;
 
 macro_rules! bail { ($($t:tt)*) => { return Err(format!($($t)*)) }; }

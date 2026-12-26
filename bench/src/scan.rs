@@ -1,4 +1,4 @@
-//! Appels de macros que rust-analyzer ne résout pas, dans tout le projet et ses dépendances.
+//! Macro calls that rust-analyzer does not resolve, in the whole project and its dependencies.
 use std::path::Path;
 
 use hir::{Crate, DefWithBody};
