@@ -9,14 +9,14 @@ Usage visé : 2 ou 3 projets ouverts en même temps, avec 4 ou 5 worktrees pour 
 Aujourd'hui, chacun demande un processus kaochbuan complet, qui recharge et réanalyse `std` et les dépendances.
 Un « hello world » occupe environ 550 Mo, ripgrep 1 060 Mo.
 
-Ce que partagent vraiment les projets, relevé sur projet-backend et ses voisins :
+Ce que partagent vraiment les projets, relevé sur un projet backend important et ses voisins :
 
-- **Entre worktrees d'un projet :** quatre `Cargo.lock` différents pour cinq worktrees d'projet-backend, mais toutes les
+- **Entre worktrees d'un projet :** quatre `Cargo.lock` différents pour cinq worktrees du projet backend, mais toutes les
   dépendances externes des autres worktrees (833 à 847) figurent dans `main`.
 - **Écart des sources :** un worktree est identique à `main`, trois ont 400 à 560 commits de retard et environ mille
   fichiers différents.
 - **Entre projets :** 27 à 89 % des paquets du plus petit ont la même version dans l'autre. Les features réduisent
-  encore ce partage : après projet-backend, ripgrep ne retrouve que 29 crates sur 85, surtout celles de `std`.
+  encore ce partage : après le projet backend, ripgrep ne retrouve que 29 crates sur 85, surtout celles de `std`.
 
 ## Décision
 
@@ -35,8 +35,8 @@ Ce que partagent vraiment les projets, relevé sur projet-backend et ses voisins
 ```mermaid
 flowchart TB
     CLI[kaochbuan run / watch, éditeur, agent] -->|socket Unix| S[Service]
-    S --> B1[Base projet-backend]
-    S --> B2[Base autre projet]
+    S --> B1[Base projet 1]
+    S --> B2[Base projet 2]
     B1 -->|fork| W1[Session worktree 1]
     B1 -->|fork| W2[Session worktree 2]
     B2 -->|fork| W3[Session]
@@ -73,7 +73,7 @@ grandeur. « Privé » est la mémoire que la session ne partage pas.
   différentes. Avec un dossier de construction commun, toutes les dépendances externes de ripgrep sont gardées.
 - **Cinq worktrees de ripgrep** occuperaient environ 2,4 Go, contre 5,3 Go avant cette étape et 3,7 Go avec le seul
   ménage. C'est une estimation : une base de 710 Mo et cinq sessions de 330 Mo.
-- **projet-backend se charge** : 951 crates, 445 Mo avant toute exécution. La première fois, 43 s, dont 39 s pour compiler
+- **Un gros projet backend se charge** : 951 crates, 445 Mo avant toute exécution. La première fois, 43 s, dont 39 s pour compiler
   ses scripts de construction et ses macros ; ensuite 21 s, mais sur une machine saturée. Son exécution n'a pas été
   mesurée.
 
@@ -85,12 +85,12 @@ Mémoire privée d'une session après une exécution, mesurée le 2026-12-24. La
 |---|---|---|---|---|---|
 | ripgrep, mémoire | 730 Mo | 698 Mo | 159 à 184 Mo | 215 Mo | |
 | ripgrep, prêt puis exécuté | environ 3 s | | 0,45 s | 0,6 s | |
-| projet-backend (`projet-backend --help`), mémoire | 1 720 Mo | 1 712 Mo | 88 à 238 Mo | 235 Mo | 1 150 à 1 190 Mo |
-| projet-backend, prêt puis exécuté | 17 s | | moins de 1 s | 6 s | 8 à 10 s |
+| Projet backend, mémoire | 1 720 Mo | 1 712 Mo | 88 à 238 Mo | 235 Mo | 1 150 à 1 190 Mo |
+| Projet backend, prêt puis exécuté | 17 s | | moins de 1 s | 6 s | 8 à 10 s |
 
-Le binaire principal, `projet-backend --help`, s'exécute depuis que la VM accepte `async` (ADR 0003). Ses mesures sont plus bas.
+Le binaire principal du projet backend s'exécute depuis que la VM accepte `async` (ADR 0003). Ses mesures sont plus bas.
 
-Les cinq worktrees réels d'projet-backend, mesurés avec `projet-backend`, occupent 5,7 Go au lieu d'environ 8,6 Go. Cette seconde
+Les cinq worktrees réels du projet backend occupent 5,7 Go au lieu d'environ 8,6 Go. Cette seconde
 valeur est estimée à partir d'un seul processus mesuré. Avec cinq worktrees proches de `main`, ce serait environ 2,7 Go.
 
 Le point d'arrêt prévu est donc passé, nettement pour les worktrees proches, et d'un tiers seulement pour les anciens :
@@ -101,13 +101,13 @@ Ce que ces mesures ont appris :
 - **`malloc` détruit le partage.** Il remplit les trous de la mémoire de la base, et chaque petit bloc fait recopier une
   page. Une session a donc son propre allocateur (`crates/cli/src/memory.rs`), et ne rend jamais les blocs hérités.
 - **Ne préparer que l'utile.** Tout ce qui est atteignable depuis `main` représente 188 000 fonctions et 4,5 Go sur
-  projet-backend. Les sessions notent donc les fonctions utilisées, et la base ne traduit que celles-là.
+  le projet backend. Les sessions notent donc les fonctions utilisées, et la base ne traduit que celles-là.
 - **La base répète un rechargement** avant le premier `fork`, pour que ses tables soient déjà remplies.
 - **Une dépendance est déclarée stable** à rust-analyzer. Sinon, tout changement de graphe la fait revérifier.
 
 ## Premier lancement en parallèle
 
-Mesuré le 2026-12-25 avec `projet-backend --help`, 16 cœurs. « Avant » : `main` au commit `4acc132`.
+Mesuré le 2026-12-25 avec le projet backend, 16 cœurs. « Avant » : `main` au commit `4acc132`.
 
 | | Avant | Après |
 |---|---|---|
