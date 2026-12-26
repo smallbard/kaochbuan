@@ -1,5 +1,9 @@
 //! Native bridge: call, `dyn Trait` called back, panic in each direction (step 2 of ADR 0001).
-use std::{path::{Path, PathBuf}, process::{Command, Output}};
+mod common;
+
+use std::{path::Path, process::{Command, Output}};
+
+use common::{Sample, alone, kaochbuan, text};
 
 const LIB: &str = r#"
 pub trait Shape { fn area(&self) -> f64; fn name(&self, prefix: &str) -> String; fn grow(&mut self, k: f64); fn double(&self) -> f64 { self.area() * 2.0 } }
@@ -63,23 +67,18 @@ fn main() {
 "#;
 
 fn run(dir: &Path, secs: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--native", "fastlib"]).arg(dir).args(["--", secs]).env("KAO_BRIDGE_LOG", "1").env("MALLOC_PERTURB_", "170").output().unwrap()
+    kaochbuan().args(["run", "--native", "fastlib"]).arg(dir).args(["--", secs]).env("KAO_BRIDGE_LOG", "1").env("MALLOC_PERTURB_", "170").output().unwrap()
 }
 
 #[test]
 fn call_callback_and_panics() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bridge");
-    let _ = std::fs::remove_dir_all(&dir);
-    for d in ["app/src", "fastlib/src"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
-    let package = |n: &str, more: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{more}[workspace]\n");
-    std::fs::write(dir.join("app/Cargo.toml"), package("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")).unwrap();
-    std::fs::write(dir.join("fastlib/Cargo.toml"), package("fastlib", "")).unwrap();
-    std::fs::write(dir.join("app/src/main.rs"), MAIN).unwrap();
-    std::fs::write(dir.join("fastlib/src/lib.rs"), LIB).unwrap();
-    let app = dir.join("app");
+    let p = Sample::new("bridge", &[
+        ("app/Cargo.toml", &alone("app", "[dependencies]\nfastlib = { path = \"../fastlib\" }\n")), ("app/src/main.rs", MAIN),
+        ("fastlib/Cargo.toml", &alone("fastlib", "")), ("fastlib/src/lib.rs", LIB),
+    ]);
+    let app = p.dir.join("app");
     let native = Command::new("cargo").args(["run", "--offline", "-q", "--", "0"]).current_dir(&app).output().unwrap();
-    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
-    let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+    assert!(native.status.success(), "{}", text(&native.stderr));
     // First run: the bridges arrive along the way. Second: they are used from the first call.
     for (turn, secs) in ["6", "0"].into_iter().enumerate() {
         let vm = run(&app, secs);

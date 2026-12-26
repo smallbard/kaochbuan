@@ -1,5 +1,9 @@
 //! Reloading a running program, rule by rule (see the table of ADR 0001).
-use std::{io::{BufRead, BufReader}, path::PathBuf, process::{Child, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
+mod common;
+
+use std::{process::{Child, Stdio}, sync::mpsc::Receiver, time::{Duration, Instant}};
+
+use common::{Sample, follow};
 
 const MAIN: &str = r#"
 mod game;
@@ -21,22 +25,14 @@ pub fn turn(e: &mut State) -> String { e.n += STEP; suffix(e.n) }
 fn suffix(n: u32) -> String { format!("v1 {}", n * 0) }
 "#;
 
-struct Live { dir: PathBuf, child: Child, lines: Receiver<String> }
-impl Drop for Live { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); let _ = std::fs::remove_dir_all(&self.dir); } }
+struct Live { sample: Sample, child: Child, lines: Receiver<String> }
+impl Drop for Live { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 impl Live {
     fn start(name: &str, main: &str, game: &str) -> Live {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reload-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
-        std::fs::write(dir.join("src/main.rs"), main).unwrap();
-        std::fs::write(dir.join("src/game.rs"), game).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["watch", "--no-check"]).arg(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let (tx, lines) = channel();
-        let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        let t = tx.clone();
-        std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| { let _ = t.send(l); }));
-        std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| { let _ = tx.send(l); }));
-        Live { dir, child, lines }
+        let sample = Sample::program(&format!("reload-{name}"), main);
+        sample.write("src/game.rs", game);
+        let (child, lines) = follow(&mut sample.kaochbuan(&["watch", "--no-check"]));
+        Live { sample, child, lines }
     }
     fn expect(&self, what: &str) {
         let end = Instant::now() + Duration::from_secs(60);
@@ -50,7 +46,7 @@ impl Live {
         panic!("`{what}` never appeared; last lines: {:#?}", &seen[seen.len().saturating_sub(8)..]);
     }
     fn save(&self, text: &str) { self.write("game.rs", text); }
-    fn write(&self, file: &str, text: &str) { std::fs::write(self.dir.join("src").join(file), text).unwrap(); }
+    fn write(&self, file: &str, text: &str) { self.sample.write(&format!("src/{file}"), text); }
 }
 
 #[test]
@@ -87,7 +83,7 @@ fn every_rule_of_the_table() {
     // A modified type restarts the program, which then takes the new closure.
     p.save(&s.replace("pub n: u32", "pub n: u32, pub m: Option<u8>").replace("v4", "v6"));
     p.expect("restarting: type State changed");
-    std::fs::write(p.dir.join("src/main.rs"), MAIN.replace("n: 0", "n: 0, m: None")).unwrap();
+    std::fs::write(p.sample.dir.join("src/main.rs"), MAIN.replace("n: 0", "n: 0, m: None")).unwrap();
     p.expect("v6 9 f=7");
 }
 
@@ -159,19 +155,19 @@ fn files_come_and_go() {
     // `mod` first, file next, in a new folder.
     p.save("mod bonus; pub fn turn() -> String { format!(\"v3 {}\", bonus::n()) }");
     p.expect("panicked late");
-    std::fs::create_dir(p.dir.join("src/game")).unwrap();
+    std::fs::create_dir(p.sample.dir.join("src/game")).unwrap();
     p.write("game/bonus.rs", "pub fn n() -> u32 { 3 }");
     p.expect("v3 3 late");
     // Renaming the file, then the whole folder and back.
     p.save("mod prime; pub fn turn() -> String { format!(\"v4 {}\", prime::n()) }");
-    std::fs::rename(p.dir.join("src/game/bonus.rs"), p.dir.join("src/game/prime.rs")).unwrap();
+    std::fs::rename(p.sample.dir.join("src/game/bonus.rs"), p.sample.dir.join("src/game/prime.rs")).unwrap();
     p.expect("v4 3 late");
-    std::fs::rename(p.dir.join("src/game"), p.dir.join("src/elsewhere")).unwrap();
+    std::fs::rename(p.sample.dir.join("src/game"), p.sample.dir.join("src/elsewhere")).unwrap();
     p.expect("panicked late");
-    std::fs::rename(p.dir.join("src/elsewhere"), p.dir.join("src/game")).unwrap();
+    std::fs::rename(p.sample.dir.join("src/elsewhere"), p.sample.dir.join("src/game")).unwrap();
     p.expect("v4 3 late");
     // Removal.
-    std::fs::remove_file(p.dir.join("src/game/prime.rs")).unwrap();
+    std::fs::remove_file(p.sample.dir.join("src/game/prime.rs")).unwrap();
     p.expect("panicked late");
     p.save(&base.replace("v1", "v5"));
     p.expect("v5 late");
@@ -339,17 +335,13 @@ fn main() {
 /// An error of the machine in a thread of the program is printed and stops the program, which would otherwise wait for it.
 #[test]
 fn an_error_in_a_thread_is_reported() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("thread-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
-    std::fs::write(dir.join("src/main.rs"), "unsafe extern \"C\" { fn kao_missing(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let guard = t.clone(); std::thread::spawn(move || { unsafe { kao_missing() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(guard); }\n").unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--quiet", "--no-check"]).arg(&dir).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let p = Sample::program("thread", "unsafe extern \"C\" { fn kao_missing(); }\nfn main() { let (t, r) = std::sync::mpsc::channel::<u32>(); let guard = t.clone(); std::thread::spawn(move || { unsafe { kao_missing() }; t.send(1).unwrap(); }); println!(\"{:?}\", r.recv()); drop(guard); }\n");
+    let mut c = p.kaochbuan(&["run", "--quiet", "--no-check"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     let code = loop { if let Some(s) = c.try_wait().unwrap() { break s.code(); }
         if Instant::now() > end { let _ = c.kill(); break None; } std::thread::sleep(Duration::from_millis(20)); };
     let mut text = String::new();
     std::io::Read::read_to_string(&mut c.stderr.take().unwrap(), &mut text).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("a thread stopped") && text.contains("kao_missing"), "{text}");
 }

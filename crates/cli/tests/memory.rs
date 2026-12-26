@@ -1,5 +1,9 @@
 //! Memory cleanup while the program is running.
-use std::{path::PathBuf, process::Command};
+mod common;
+
+use std::process::Stdio;
+
+use common::{Sample, text};
 
 /// Endless `fork`s, so during the cleanups too, with code of the machine in the child.
 const MAIN: &str = r#"
@@ -24,12 +28,8 @@ fn main() {
 
 #[test]
 fn a_fork_survives_tidying() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("memory-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"tidying\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
-    std::fs::write(dir.join("src/main.rs"), MAIN).unwrap();
-    let runs: Vec<_> = [&["run"][..], &["run", "--eco"]].into_iter().map(|a| Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(a).arg(&dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()).collect();
+    let p = Sample::program("memory", MAIN);
+    let runs: Vec<_> = [&["run"][..], &["run", "--eco"]].into_iter().map(|a| p.kaochbuan(a).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
     let outs: Vec<_> = runs.into_iter().map(|r| r.wait_with_output().unwrap()).collect();
-    let _ = std::fs::remove_dir_all(&dir);
-    for o in outs { assert_eq!((String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()), ("done true\n", Some(0)), "{}", String::from_utf8_lossy(&o.stderr)); }
+    for o in outs { assert_eq!((text(&o.stdout).as_ref(), o.status.code()), ("done true\n", Some(0)), "{}", text(&o.stderr)); }
 }

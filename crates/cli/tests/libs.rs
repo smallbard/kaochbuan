@@ -1,5 +1,9 @@
 //! C code of the project: compiled by its `build.rs`, or library named by `#[link]`.
-use std::{io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::channel, time::Duration};
+mod common;
+
+use std::{process::Command, time::Duration};
+
+use common::{Sample, alone, append, follow, text};
 
 const BUILD: &str = r#"
 use std::process::Command;
@@ -89,55 +93,49 @@ fn main() {
 }
 "#;
 
-fn project(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    for d in ["src", "c"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
-    for (f, t) in [("Cargo.toml", "[package]\nname = \"with-c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n"), ("build.rs", BUILD), ("src/main.rs", MAIN), ("src/suffix.txt", ""), ("c/one.c", ONE), ("c/two.c", TWO), ("c/shared.c", SHARED)] { std::fs::write(dir.join(f), t).unwrap(); }
-    dir
+fn project(name: &str) -> Sample {
+    Sample::new(name, &[("Cargo.toml", &alone("with-c", "")), ("build.rs", BUILD), ("src/main.rs", MAIN), ("src/suffix.txt", ""), ("c/one.c", ONE), ("c/two.c", TWO), ("c/shared.c", SHARED)])
 }
-fn vm(dir: &Path) -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_kaochbuan")); c.args(["run", "--quiet"]).arg(dir).env("KAO_CACHE", dir.join("cache")); c }
+/// Its own cache: the test looks at what is put there.
+fn vm(p: &Sample, args: &[&str]) -> Command { let mut c = p.kaochbuan(args); c.env("KAO_CACHE", p.dir.join("cache")); c }
 
 #[test]
 fn c_code_of_the_project() {
-    let dir = project("libs");
-    let native = Command::new("cargo").args(["run", "--offline", "-q"]).current_dir(&dir).output().unwrap();
-    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
+    let p = project("libs");
+    let native = Command::new("cargo").args(["run", "--offline", "-q"]).current_dir(&p.dir).output().unwrap();
+    assert!(native.status.success(), "{}", text(&native.stderr));
     // The second run reuses the objects already gathered.
     for turn in 0..2 {
-        let r = vm(&dir).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&native.stdout), "run {turn}: {}", String::from_utf8_lossy(&r.stderr));
-        assert_eq!(std::fs::read_dir(dir.join("cache/c")).unwrap().count(), 2);
+        let r = vm(&p, &["run", "--quiet"]).output().unwrap();
+        assert_eq!(text(&r.stdout), text(&native.stdout), "run {turn}: {}", text(&r.stderr));
+        assert_eq!(std::fs::read_dir(p.dir.join("cache/c")).unwrap().count(), 2);
     }
     // Uncaught payload whose type only contains a `String`.
-    std::fs::write(dir.join("src/main.rs"), "extern \"C\" fn f(_: *mut std::ffi::c_void, _: std::ffi::c_long) -> std::ffi::c_long { std::panic::panic_any(vec![Some(String::from(\"in\"))]) }\nunsafe extern \"C\" { fn apply_all(f: extern \"C\" fn(*mut std::ffi::c_void, std::ffi::c_long) -> std::ffi::c_long, d: *mut std::ffi::c_void, n: std::ffi::c_long) -> std::ffi::c_long; }\nfn main() { unsafe { apply_all(f, std::ptr::null_mut(), 1); } }").unwrap();
-    let r = vm(&dir).output().unwrap();
-    assert!(r.status.code() == Some(1) && String::from_utf8_lossy(&r.stderr).contains("payload of type"), "{} {}", r.status, String::from_utf8_lossy(&r.stderr));
+    p.write("src/main.rs", "extern \"C\" fn f(_: *mut std::ffi::c_void, _: std::ffi::c_long) -> std::ffi::c_long { std::panic::panic_any(vec![Some(String::from(\"in\"))]) }\nunsafe extern \"C\" { fn apply_all(f: extern \"C\" fn(*mut std::ffi::c_void, std::ffi::c_long) -> std::ffi::c_long, d: *mut std::ffi::c_void, n: std::ffi::c_long) -> std::ffi::c_long; }\nfn main() { unsafe { apply_all(f, std::ptr::null_mut(), 1); } }");
+    let r = vm(&p, &["run", "--quiet"]).output().unwrap();
+    assert!(r.status.code() == Some(1) && text(&r.stderr).contains("payload of type"), "{} {}", r.status, text(&r.stderr));
     // Missing library: the reason is given.
-    std::fs::write(dir.join("src/main.rs"), "#[link(name = \"nowhere\")] unsafe extern \"C\" { fn nothing(); }\nfn main() { unsafe { nothing() } }").unwrap();
-    let r = vm(&dir).output().unwrap();
-    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("nowhere"), "{}", String::from_utf8_lossy(&r.stderr));
+    p.write("src/main.rs", "#[link(name = \"nowhere\")] unsafe extern \"C\" { fn nothing(); }\nfn main() { unsafe { nothing() } }");
+    let r = vm(&p, &["run", "--quiet"]).output().unwrap();
+    assert!(!r.status.success() && text(&r.stderr).contains("nowhere"), "{}", text(&r.stderr));
 }
 
 #[test]
 fn changed_c_code_restarts() {
-    let dir = project("libs-watch");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["watch", "--no-check"]).arg(&dir).args(["--", "stay"]).env("KAO_CACHE", dir.join("cache")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-    let out = child.stdout.take().unwrap();
-    let (tx, rx) = channel();
-    std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).for_each(|l| { let _ = tx.send(l); }));
+    let p = project("libs-watch");
+    let (mut child, rx) = follow(vm(&p, &["watch", "--no-check"]).args(["--", "stay"]));
     let wait = |what: &str| loop { match rx.recv_timeout(Duration::from_secs(40)) { Ok(l) if l == what => return true, Ok(_) => {} Err(_) => return false } };
     let first = wait("version 1");
-    std::fs::write(dir.join("c/two.c"), TWO.replace("return 1;", "return 25;")).unwrap();
+    p.write("c/two.c", &TWO.replace("return 1;", "return 25;"));
     let second = first && wait("version 25");
     // The root is watched too.
-    std::fs::write(dir.join("build.rs"), format!("{BUILD}\n// end")).unwrap();
+    p.write("build.rs", &format!("{BUILD}\n// end"));
     let third = second && wait("version 25");
-    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), toml + "# end\n").unwrap();
+    append(&p.dir.join("Cargo.toml"), "# end
+");
     let fourth = third && wait("version 25");
     // An included file too.
-    std::fs::write(dir.join("src/suffix.txt"), " bis").unwrap();
+    p.write("src/suffix.txt", " bis");
     let fifth = fourth && wait("version 25 bis");
     let _ = child.kill();
     let _ = child.wait();

@@ -1,5 +1,9 @@
 //! `std::process::Command`: the two ways to start a program (`posix_spawn` and `fork`), and `exec`.
-use std::{path::PathBuf, process::Command};
+mod common;
+
+use std::process::Command;
+
+use common::{Sample, text};
 
 const MAIN: &str = r#"
 use std::{io::{Read, Write}, process::{Command, Stdio}, os::unix::process::{CommandExt, ExitStatusExt}};
@@ -95,13 +99,9 @@ fn commands_behave_as_in_native_code() { same_as_native("cases", MAIN); }
 fn commands_from_many_threads() { same_as_native("threads", THREADS); }
 
 fn same_as_native(name: &str, main: &str) {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("command-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"commands\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
-    std::fs::write(dir.join("src/main.rs"), main).unwrap();
-    let native = Command::new("cargo").args(["run", "--quiet", "--offline", "--target-dir"]).arg(dir.join("target")).current_dir(&dir).output().unwrap();
-    let vm = Command::new(env!("CARGO_BIN_EXE_kaochbuan")).args(["run", "--quiet", "--no-check"]).arg(&dir).output().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(native.status.success(), "{}", String::from_utf8_lossy(&native.stderr));
-    assert_eq!(String::from_utf8_lossy(&vm.stdout), String::from_utf8_lossy(&native.stdout), "{}", String::from_utf8_lossy(&vm.stderr));
+    let p = Sample::program(&format!("command-{name}"), main);
+    let native = Command::new("cargo").args(["run", "--quiet", "--offline", "--target-dir"]).arg(p.dir.join("target")).current_dir(&p.dir).output().unwrap();
+    let vm = p.kaochbuan(&["run", "--quiet", "--no-check"]).output().unwrap();
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    assert_eq!(text(&vm.stdout), text(&native.stdout), "{}", text(&vm.stderr));
 }
