@@ -125,6 +125,7 @@ impl<'db> Seen<'db> {
     pub fn clear(&self) { self.0.set(None); }
 }
 
+#[derive(Default)]
 pub struct Code<'db> { /// The frame must outlive the call.
     pub keep: bool,
     pub ops: Vec<Op<'db>>, pub frame: usize, pub align: usize, pub args: Vec<(u32, usize)>, pub ret: usize, pub name: String,
@@ -144,21 +145,23 @@ pub struct Code<'db> { /// The frame must outlive the call.
     /// Machine code that other compiled functions can call directly, or 0.
     pub addr: Shared<usize>,
     pub jit: RefCell<Jit<'db>>,
+    /// Nothing more to expect from the compilation: the result is in `machine`, or there will never be one.
+    pub settled: Shared<bool>,
+    pub machine: Shared<Option<&'db Code<'db>>>,
     /// Inlined functions: this code is outdated if one of them changes.
     pub inlined: Vec<&'db Entry<'db>>,
 }
 
 /// Progress of the compilation to machine code.
 #[derive(Default)]
-pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>), /// Done, or given up.
-    Done }
+pub enum Jit<'db> { #[default] No, Pending(Box<crate::jit::Pending<'db>>) }
 
 impl Code<'_> {
     /// Summary of the place of the arguments and the result in the frame.
     pub fn shape(&self) -> u64 { shape(&self.args, self.ret) }
     /// Code of a function that cannot be translated: the error, if it is called.
     pub fn trap(name: String, m: String) -> Self {
-        Code { keep: false, ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, args: vec![], ret: 0, name, starts: vec![0, 1], locals: vec![], hits: Shared::new(0), stale: Shared::new(true), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![] }
+        Code { ops: vec![Op::Trap(m), Op::Unreachable], frame: 16, align: 16, name, starts: vec![0, 1], stale: Shared::new(true), ..Default::default() }
     }
     /// Forgets the methods found through virtual tables.
     pub fn forget_targets(&self) { for op in &self.ops { if let Op::CallDyn(d) = op { d.seen.clear(); } } }
@@ -366,8 +369,7 @@ pub fn generate<'db>(m: &Machine<'db>, inst: Inst<'db>, body: &Body<'db>, ga: Ge
     // The result of a constant can contain the address of one of its temporaries, which rustc then extends forever:
     // `&[NAME.as_str()]` in a static.
     let keep = body.keep || matches!(inst, Inst::Const(..) | Inst::Static(_) | Inst::Inline(..)) && body.blocks.iter().flat_map(|b| &b.stmts).any(|s| matches!(&s.rv, Rvalue::Addr(p) if !p.proj.iter().any(|p| matches!(p, Proj::Deref))));
-    Ok(Code { keep, starts, locals, hits: Shared::new(0), stale: Shared::new(false), addr: Default::default(), heads: vec![], jit: Default::default(), entry: Shared::new(None), opt: None, osr: vec![], inlined: vec![],
-         ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name })
+    Ok(Code { keep, starts, locals, ops: g.ops, frame: at.next_multiple_of(16).max(16), align, args, ret, name, ..Default::default() })
 }
 
 impl<'db> Gen<'_, 'db> {

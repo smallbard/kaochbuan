@@ -719,9 +719,9 @@ impl<'db> Ir<'db> {
         }
         for op in &mut ops { targets(op, |t, _| *t = starts[*t as usize]); }
         let osr = self.roots.iter().map(|(pc, b)| (*pc, starts[*b as usize])).collect();
-        Code { keep: false,
+        Code {
             ops, frame: self.frame.next_multiple_of(16), align: old.align, args: old.args.clone(), ret: old.ret, name: old.name.clone(),
-            starts: vec![], locals: vec![], hits: Default::default(), stale: Default::default(), heads: vec![], addr: Default::default(), jit: Default::default(), entry: Default::default(), osr, inlined: self.inlined, opt: Some(Box::new(kept)),
+            osr, inlined: self.inlined, opt: Some(Box::new(kept)), ..Default::default()
         }
     }
 }

@@ -22,6 +22,8 @@ const MAX_OPS: usize = 6000;
 
 pub struct Pending<'db> { slot: Slot, code: RefCell<Option<Code<'db>>> }
 impl<'db> Pending<'db> {
+    /// The compiler has answered, with or without a result.
+    pub fn finished(&self) -> bool { self.slot.load(Acquire) != 0 }
     /// The compiled code, once and only once.
     pub fn take(&self, wait: bool) -> Option<Code<'db>> {
         let mut at = self.slot.load(Acquire);
@@ -835,6 +837,6 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     g.b.seal_all_blocks();
     let ops = std::mem::take(&mut g.ops);
     g.b.finalize(isa().frontend_config());
-    let code = Code { keep: false, ops, frame: old.frame, align: old.align, args: old.args.clone(), ret: old.ret, name: old.name.clone(), starts: vec![], locals: vec![], hits: Default::default(), stale: Default::default(), entry: Default::default(), opt: old.opt.clone(), osr, addr: Default::default(), heads, jit: Jit::Done.into(), inlined: old.inlined.clone() };
+    let code = Code { ops, frame: old.frame, align: old.align, args: old.args.clone(), ret: old.ret, name: old.name.clone(), opt: old.opt.clone(), osr, heads, settled: crate::sync::Shared::new(true), inlined: old.inlined.clone(), ..Default::default() };
     Some(Pending { slot: submit(func), code: RefCell::new(Some(code)) })
 }

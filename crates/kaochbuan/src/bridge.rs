@@ -440,7 +440,7 @@ impl<'db> Bridge<'db> {
             Op::Raise { a: Val::P(slot(state + 16)), unwind: crate::code::NONE },
             Op::Unreachable,
         ];
-        let n: &'db Code<'db> = Box::leak(Box::new(Code { keep: false, ops, frame: state as usize + 32, align: c.align, args: c.args.clone(), ret, name: c.name.clone(), starts: vec![], locals: vec![], hits: Default::default(), stale: crate::sync::Shared::new(true), entry: crate::sync::Shared::new(Some(e)), opt: None, osr: vec![], addr: Default::default(), heads: vec![], jit: Default::default(), inlined: vec![] }));
+        let n: &'db Code<'db> = Box::leak(Box::new(Code { ops, frame: state as usize + 32, align: c.align, args: c.args.clone(), ret, name: c.name.clone(), stale: crate::sync::Shared::new(true), entry: crate::sync::Shared::new(Some(e)), ..Default::default() }));
         c.stale.set(true);
         e.code.set(Some(n));
         self.installed.set(self.installed.get() + 1);

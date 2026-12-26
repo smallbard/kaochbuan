@@ -246,23 +246,33 @@ impl<'db> Machine<'db> {
     }
     /// Asks for the machine code of an optimized function, or takes it if it is ready.
     #[cold]
-    fn compile(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> { self.locked(|| self.compile_alone(c)) }
-    fn compile_alone(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> {
-        // Next look soon, or never.
+    fn compile(&self, c: &'db Code<'db>) -> Option<&'db Code<'db>> {
+        // Next look soon.
         c.hits.set(self.jit_after.saturating_sub(100));
+        // Another frame may already have taken the machine code. Without the lock: this keeps happening as long as the
+        // interpreter calls this code.
+        if !c.settled.get() { self.locked(|| self.compile_alone(c)); }
+        if c.stale.get() { None } else { c.machine.get() }
+    }
+    fn compile_alone(&self, c: &'db Code<'db>) {
+        if c.stale.get() || c.settled.get() { return; }
         let mut j = c.jit.borrow_mut();
-        if c.stale.get() { return None; }
-        if let Jit::No = *j { *j = crate::jit::build(c, self.world.asked(), self.epoch.as_ptr() as usize).map_or(Jit::Done, |p| Jit::Pending(Box::new(p))); }
-        let n = match &*j { Jit::Pending(p) => p.take(self.jit_wait), _ => None }?;
-        *j = Jit::Done;
-        let e = c.entry.get()?;
+        if let Jit::No = *j { match crate::jit::build(c, self.world.asked(), self.epoch.as_ptr() as usize) { Some(p) => *j = Jit::Pending(Box::new(p)), None => return c.settled.set(true) } }
+        let Jit::Pending(p) = &*j else { return };
+        // Before `take`: an answer that arrives in between is for the next time.
+        let finished = p.finished();
+        let Some(n) = p.take(self.jit_wait) else { return if finished { c.settled.set(true) } };
+        *j = Jit::No;
+        let Some(e) = c.entry.get() else { return c.settled.set(true) };
         n.entry.set(Some(e));
         // Can be called directly, if the arguments are where its callers have always put them.
         if e.shape.get().is_none_or(|s| s == n.shape()) { e.fix(&n); if let Some(Op::Jit { f, .. }) = n.ops.first() { n.addr.set(*f); } }
         let n: &'db Code<'db> = Box::leak(Box::new(n));
         self.compiled.set(self.compiled.get() + 1);
         e.code.set(Some(n));
-        Some(n)
+        // In this order: whoever sees `settled` also sees the code.
+        c.machine.set(Some(n));
+        c.settled.set(true);
     }
     /// Optimizes a function, after those it calls and that have already been used.
     #[cold]
