@@ -2,6 +2,11 @@
 //!
 //! rust-analyzer updates its database, then the IL of the workspace bodies already translated is compared. Only those
 //! that differ change: their slot of the table is emptied, and the next call takes the new code.
+pub mod check;
+pub mod depend;
+pub mod prepare;
+pub mod source;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
@@ -35,9 +40,12 @@ use syntax::{
 };
 
 use crate::{
-    code::{Code, Entry, Op},
+    codegen::bytecode::{Code, Entry, Op},
     il::{Body, Callee, Inst, Term},
-    interp::{Key, Machine},
+    runtime::{
+        machine::{Key, Machine},
+        sync::Table,
+    },
 };
 
 /// Modification of a source file.
@@ -206,13 +214,33 @@ pub(crate) struct Place {
 /// Bodies and types of the workspace that the machine mentions, and what was already traversed to find them: from one
 /// reload to the next, only what is new is examined.
 #[derive(Default)]
-pub struct Known<'db> {
+struct Known<'db> {
     bodies: HashMap<InferBodyId<'db>, Place>,
     types: HashMap<AdtId, Place>,
     seen: HashSet<InferBodyId<'db>>,
     seen_adts: HashSet<AdtId>,
     seen_types: HashSet<Ty<'db>>,
     seen_insts: HashSet<Inst<'db>>,
+}
+/// What the reloads leave for the next ones, and for the running code.
+#[derive(Default)]
+pub struct Changes<'db> {
+    /// Number of reloads and cleanups: each thread then clears its solver cache.
+    version: Cell<u32>,
+    /// Changes when a virtual method may have a new target.
+    epoch: Cell<u64>,
+    known: Table<Known<'db>>,
+    /// Bodies kept from another version of the project: rust-analyzer has not looked at them again yet.
+    unseen: Cell<bool>,
+}
+impl Changes<'_> {
+    pub fn version(&self) -> u32 {
+        self.version.get()
+    }
+    /// Address of the number that changes with the virtual methods, read directly by the machine code.
+    pub fn epoch(&self) -> usize {
+        self.epoch.as_ptr() as usize
+    }
 }
 /// Traverses the types only once each.
 struct Note<'a, 'db> {
@@ -542,14 +570,12 @@ impl<'db> Machine<'db> {
     }
     /// Collects what the machine mentions since the last time.
     fn survey(&self) {
-        let mut k = self.known.borrow_mut();
+        let mut k = self.changes.known.borrow_mut();
         let mut n = Note { m: self, k: &mut k };
         for i in self.entries.borrow().keys() {
             n.inst(i);
         }
-        for i in self.constants.borrow().keys() {
-            n.inst(i);
-        }
+        self.constants.each(|i| n.inst(i));
         for t in self.vtables.borrow().keys() {
             let _ = n.visit_ty(*t);
         }
@@ -565,12 +591,8 @@ impl<'db> Machine<'db> {
         for c in self.cx.coroutines.borrow().keys() {
             n.note(Def::Item(c.0.loc(self.cx.db).owner));
         }
-        for f in self.tracked.borrow().keys() {
-            n.note(Def::Fn(*f));
-        }
-        for (o, _) in self.locations.borrow().keys() {
-            n.note(Def::Item(*o));
-        }
+        self.locations.each_function(|f| n.note(Def::Fn(f)));
+        self.locations.each_owner(|o| n.note(Def::Item(o)));
     }
     fn file_exists(&self, f: HirFileId) -> bool {
         let Some(m) = f.macro_file() else { return true };
@@ -645,7 +667,7 @@ impl<'db> Machine<'db> {
                 future.extend(more);
             }
             let hit = |d: Def<'db>| matches!(d, Def::Future(_, t) if future.contains(&t));
-            let polls: HashSet<_> = future.iter().filter_map(|t| crate::coroutine::of(*t)).collect();
+            let polls: HashSet<_> = future.iter().filter_map(|t| crate::il::coroutine::of(*t)).collect();
             let waiting: Vec<_> = self
                 .entries
                 .borrow()
@@ -694,12 +716,12 @@ impl<'db> Machine<'db> {
         let done = self
             .alone(|| unsafe {
                 salsa::Database::synthetic_write(&mut *db, salsa::Durability::LOW);
-                self.version.set(self.version.get() + 1);
+                self.changes.version.set(self.changes.version.get() + 1);
                 self.cx.refresh();
             })
             .is_some();
         if done {
-            crate::memory::trim();
+            crate::runtime::memory::trim();
         }
         done
     }
@@ -718,18 +740,18 @@ impl<'db> Machine<'db> {
             }
             change.change_file(
                 *f,
-                text.as_ref().map(|t| crate::project::fix(self.cx.db, *f, t).unwrap_or_else(|| t.clone())),
+                text.as_ref().map(|t| crate::front::project::fix(self.cx.db, *f, t).unwrap_or_else(|| t.clone())),
             );
         }
         unsafe {
             (*db).apply_change(change);
         }
-        self.version.set(self.version.get() + 1);
+        self.changes.version.set(self.changes.version.get() + 1);
         self.cx.refresh();
     }
     /// Has rust-analyzer look at the bodies kept by `switch`: the comparison starts from its results.
     fn look_again(&self, db: *mut RootDatabase) {
-        if !self.unseen.replace(false) {
+        if !self.changes.unseen.replace(false) {
             return;
         }
         let local = |o: &InferBodyId<'db>| self.is_local(owner_crate(self, *o));
@@ -778,7 +800,7 @@ impl<'db> Machine<'db> {
             return r;
         }
         self.look_at_modules(moved, files, &mut r);
-        self.version.set(self.version.get() + 1);
+        self.changes.version.set(self.changes.version.get() + 1);
         self.cx.refresh();
         let Some(gone) = self.gone(files, &mut r) else { return r };
 
@@ -793,7 +815,7 @@ impl<'db> Machine<'db> {
         self.spread_to_futures(&mut diff, r.wide);
         self.report(&diff, &mut r);
         if r.wide {
-            self.epoch.set(self.epoch.get() + 1);
+            self.changes.epoch.set(self.changes.epoch.get() + 1);
             if !self.same_layouts(&diff, &mut r) {
                 return r;
             }
@@ -832,7 +854,8 @@ impl<'db> Machine<'db> {
                 if new.is_some() || !used {
                     change.change_file(
                         *f,
-                        text.as_ref().map(|t| crate::project::fix(self.cx.db, *f, t).unwrap_or_else(|| t.clone())),
+                        text.as_ref()
+                            .map(|t| crate::front::project::fix(self.cx.db, *f, t).unwrap_or_else(|| t.clone())),
                     );
                     continue;
                 }
@@ -852,7 +875,10 @@ impl<'db> Machine<'db> {
             {
                 r.restart = Some("a dependency that runs natively changed".into());
             }
-            change.change_file(*f, Some(crate::project::fix(self.cx.db, *f, text).unwrap_or_else(|| text.to_owned())));
+            change.change_file(
+                *f,
+                Some(crate::front::project::fix(self.cx.db, *f, text).unwrap_or_else(|| text.to_owned())),
+            );
         }
         // The other threads wait for the lock, outside any query: the database is ours.
         unsafe {
@@ -901,7 +927,7 @@ impl<'db> Machine<'db> {
                     .contains(&p.module)
                     || !p.nodes.iter().rev().all(|n| *nodes.entry(*n).or_insert_with(|| self.node_exists(n.0, n.1))))
         };
-        let mut known = self.known.borrow_mut();
+        let mut known = self.changes.known.borrow_mut();
         if known.types.values().any(&mut lost) {
             r.restart = Some("a type in use is gone".into());
             return None;
@@ -924,8 +950,8 @@ impl<'db> Machine<'db> {
             .collect();
         self.bodies.borrow_mut().retain(|k, _| !gone.contains(&self.owner(k)));
         self.cx.coroutines.borrow_mut().retain(|k, _| !gone.contains(&self.body_of(&k.0)));
-        self.tracked.borrow_mut().retain(|f, _| !gone.contains(&InferBodyId::from(*f)));
-        self.tracked.borrow_mut().retain(|f, _| !self.is_local(f.krate(self.cx.db)));
+        self.locations.retain_functions(|f| !gone.contains(&InferBodyId::from(f)));
+        self.locations.retain_functions(|f| !self.is_local(f.krate(self.cx.db)));
         Some(gone)
     }
     fn body_of(&self, c: &InternedCoroutineId<'db>) -> InferBodyId<'db> {
@@ -1032,7 +1058,7 @@ impl<'db> Machine<'db> {
                 }
                 InferBodyId::DefWithBodyId(DefWithBodyId::StaticId(s)) => {
                     let name = StaticSignature::of(self.cx.db, s).name.as_str().to_owned();
-                    if self.constants.borrow().contains_key(&Inst::Static(s)) {
+                    if self.constants.get(&Inst::Static(s)).is_some() {
                         r.statics = true;
                         r.warnings.push(format!("the new initial value of {name} needs a restart"));
                     }
@@ -1085,7 +1111,7 @@ impl<'db> Machine<'db> {
     }
     /// Withdraws the code that is no longer right. Returns the functions to translate again.
     fn replace_code(&self, diff: &Diff<'db>, r: &mut Report) -> Vec<&'db Entry<'db>> {
-        let polls: HashSet<_> = diff.dead.iter().filter_map(|t| crate::coroutine::of(*t)).collect();
+        let polls: HashSet<_> = diff.dead.iter().filter_map(|t| crate::il::coroutine::of(*t)).collect();
         let polled = |i: &Inst<'db>| matches!(*i, Inst::Poll(c, m, a) if polls.contains(&(c, m, a)));
         // The existing closure values keep the old code: the new one takes new slots.
         let retire = |d: Def<'db>| diff.replaced(&d) || matches!(d, Def::Future(_, t) if diff.dead.contains(&t));
@@ -1173,13 +1199,12 @@ impl<'db> Machine<'db> {
         }
         drop(entries);
         again.extend(renewed.into_iter().map(|i| self.entry(i)));
-        self.constants.borrow_mut().retain(|i, _| {
+        self.constants.retain(|i| {
             !(self.inst_mentions(i, &retire)
                 || r.wide && !matches!(i, Inst::Static(_)) && self.inst_mentions(i, &workspace))
         });
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
-        self.virtuals
-            .borrow_mut()
+        self.preparation
             .retain(&mut |t| !self.mentions(t, &retire), &mut |f, a| !retire(Def::Fn(f)) && !self.mentions(a, &retire));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &retire));
         let moved: HashSet<_> = diff.touched.union(&diff.gone).copied().collect();
@@ -1195,7 +1220,7 @@ impl<'db> Machine<'db> {
         krate: base_db::Crate,
         files: &[vfs::FileId],
         kept: &HashSet<base_db::Crate>,
-        delta: &crate::depend::Delta,
+        delta: &depend::Delta,
     ) -> (usize, usize) {
         self.set_libs(Some(project));
         let (layouts, coroutines, futures, rec) = (
@@ -1204,10 +1229,10 @@ impl<'db> Machine<'db> {
             std::mem::take(&mut self.cx.futures),
             std::mem::take(&mut self.cx.rec),
         );
-        self.cx = crate::ty::Cx::new(self.cx.db, crate::ty::Cx::env_empty(krate), false);
+        self.cx = crate::il::ty::Cx::new(self.cx.db, crate::il::ty::Cx::env_empty(krate), false);
         (self.cx.layouts, self.cx.coroutines, self.cx.futures, self.cx.rec) = (layouts, coroutines, futures, rec);
-        self.version.set(self.version.get() + 1);
-        self.epoch.set(self.epoch.get() + 1);
+        self.changes.version.set(self.changes.version.get() + 1);
+        self.changes.epoch.set(self.changes.epoch.get() + 1);
         self.locked(|| self.keep_only(files, kept, delta))
     }
     /// Forgets what the new sources make wrong.
@@ -1215,10 +1240,10 @@ impl<'db> Machine<'db> {
         &self,
         files: &[vfs::FileId],
         kept: &HashSet<base_db::Crate>,
-        delta: &crate::depend::Delta,
+        delta: &depend::Delta,
     ) -> (usize, usize) {
-        *self.known.borrow_mut() = Default::default();
-        self.tracked.borrow_mut().clear();
+        *self.changes.known.borrow_mut() = Default::default();
+        self.locations.retain_functions(|_| false);
         let Some(v) = self.judge(files, kept, delta) else {
             // Without notes, a dependency with other options changes everything above it.
             let mut lost: HashSet<base_db::Crate> = delta.options.iter().map(|o| o.0).collect();
@@ -1231,7 +1256,7 @@ impl<'db> Machine<'db> {
         };
         let had = self.entries.borrow().values().filter(|e| e.code.get().is_some()).count();
         self.bodies.borrow_mut().retain(|k, _| v.body(self, self.owner(k)));
-        self.locations.borrow_mut().retain(|(o, _), _| v.owner(self, *o));
+        self.locations.retain(|o| v.owner(self, o));
         self.unlocate();
         self.entries.borrow_mut().retain(|i, e| {
             if !v.entry(self, i) {
@@ -1248,16 +1273,16 @@ impl<'db> Machine<'db> {
             }
             true
         });
-        self.constants.borrow_mut().retain(|i, _| v.value(self, i));
+        self.constants.retain(|i| v.value(self, i));
         self.vtables.borrow_mut().retain(|t, _| v.ty(self, *t));
-        self.virtuals.borrow_mut().retain(&mut |t| v.ty(self, t), &mut |f, a| {
+        self.preparation.retain(&mut |t| v.ty(self, t), &mut |f, a| {
             v.owner(self, f.into()) && a.iter().filter_map(|a| a.ty()).all(|t| v.ty(self, t))
         });
         self.type_ids.borrow_mut().retain(|t, _| v.ty(self, *t));
         self.cx.layouts.borrow_mut().retain(|t, _| v.ty(self, *t));
         self.cx.coroutines.borrow_mut().retain(|k, _| v.body(self, k.0.loc(self.cx.db).owner));
         self.cx.futures.borrow_mut().retain(|t, _| v.ty(self, *t));
-        self.unseen.set(true);
+        self.changes.unseen.set(true);
         (self.entries.borrow().values().filter(|e| e.code.get().is_some()).count(), had)
     }
     /// Without notes, only the crates decide.
@@ -1287,13 +1312,12 @@ impl<'db> Machine<'db> {
         };
         let lost = |d: Def<'db>| !keeps(self.source(&d));
         self.bodies.borrow_mut().retain(|k, _| keeps(self.source(&Def::Item(self.owner(k)))));
-        self.locations.borrow_mut().retain(|(o, _), _| keeps(self.source(&Def::Item(*o))));
+        self.locations.retain(|o| keeps(self.source(&Def::Item(o))));
         self.entries.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
-        self.constants.borrow_mut().retain(|i, _| !self.inst_mentions(i, &lost));
+        self.constants.retain(|i| !self.inst_mentions(i, &lost));
         self.vtables.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.type_ids.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
-        self.virtuals
-            .borrow_mut()
+        self.preparation
             .retain(&mut |t| !self.mentions(t, &lost), &mut |f, a| !lost(Def::Fn(f)) && !self.mentions(a, &lost));
         self.cx.layouts.borrow_mut().retain(|t, _| !self.mentions(*t, &lost));
         self.cx.coroutines.borrow_mut().retain(|k, _| keeps(self.source(&Def::Item(k.0.loc(self.cx.db).owner))));
@@ -1306,7 +1330,7 @@ impl<'db> Machine<'db> {
     }
     /// Changes project for the C libraries.
     pub fn set_libs(&mut self, project: Option<&std::path::Path>) {
-        self.libs = project.map_or_default(crate::libs::Libs::of);
+        self.foreign.set_libs(project);
     }
     /// Adds or removes a file from the root of its package, without touching the other roots.
     unsafe fn set_root(&self, db: *mut RootDatabase, f: vfs::FileId, new: Option<&(vfs::VfsPath, vfs::FileId)>) {

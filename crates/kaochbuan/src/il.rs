@@ -1,4 +1,13 @@
 //! The IL: typed registers, basic blocks, explicit drops and unwind paths.
+pub mod coroutine;
+pub mod elaborate;
+pub mod layout;
+pub mod lower;
+#[cfg(test)]
+pub mod passes;
+pub mod shims;
+pub mod ty;
+
 use std::fmt;
 
 use hir_def::hir::ExprId;

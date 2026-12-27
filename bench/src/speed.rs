@@ -91,8 +91,8 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
                 best / 1e3,
                 d / 1e3,
                 r / 1e3,
-                vm.compiled.get(),
-                vm.optimized.get().1.as_secs_f64() * 1e3,
+                vm.tiers.compiled(),
+                vm.tiers.optimized().1.as_secs_f64() * 1e3,
                 best / d,
                 best / r
             );

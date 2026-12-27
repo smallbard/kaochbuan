@@ -109,7 +109,7 @@ pub fn run(project: &Path, rest: &[String]) -> anyhow::Result<()> {
             if show_il {
                 println!("{}", vm.dump(fid));
             }
-            compiled += vm.compiled.get() + eager.compiled.get();
+            compiled += vm.tiers.compiled() + eager.tiers.compiled();
             if show_mir {
                 println!("{}", DefWithBody::from(f).debug_mir(&db));
             }

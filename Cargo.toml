@@ -58,3 +58,7 @@ needless_range_loop = "allow"
 
 [profile.release]
 debug = 0
+
+# In a single unit, the speed of the machine does not depend on how its code is divided into modules.
+[profile.release.package.kaochbuan]
+codegen-units = 1

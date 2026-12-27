@@ -541,7 +541,7 @@ impl Drop for Quiet {
 }
 /// The same, on a new thread: a constant that panicked while it was prepared leaves this one panicking.
 fn fresh(vm: &'static Machine<'static>, main: FunctionId, args: Vec<CString>) -> i32 {
-    vm.strict.set(true);
+    vm.program.be_strict();
     struct Vm(&'static Machine<'static>);
     unsafe impl Send for Vm {}
     let vm = Vm(vm);
