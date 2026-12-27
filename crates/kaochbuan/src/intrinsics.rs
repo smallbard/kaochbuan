@@ -685,7 +685,7 @@ pub fn simple<'db>(
             b: args[1].clone(),
         }]))
     };
-    let konst = |c: u128, n: usize| Ok(Some(vec![Op::Copy { d: d.clone(), s: Val::C(c), n }]));
+    let konst = |c: u128, n: usize| Ok(Some(vec![Op::Copy { d: d.clone(), s: Val::c(c), n }]));
     let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type expected")?);
     match name {
         // The two halves of a wide pointer: `len`, `from_raw_parts`, slicing.
@@ -694,7 +694,7 @@ pub fn simple<'db>(
             8 => Some(vec![Op::Copy {
                 d: d.clone(),
                 s: match &args[0] {
-                    Val::C(c) => Val::C(c >> 64),
+                    Val::C(c) => Val::c(c.get() >> 64),
                     Val::M(p) => Val::M(p.wrapping_add(8)),
                     Val::P(p) => Val::P(crate::opt::at(p, 8)),
                 },

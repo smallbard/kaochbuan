@@ -327,7 +327,7 @@ impl<'db> Gen<'_, 'db> {
     fn addr(&mut self, p: &Lp) -> (Value, Value) {
         let mut m = None;
         let mut a = None;
-        for s in &p.steps {
+        for s in p.steps.iter() {
             let here = a;
             let plain = |g: &mut Self| {
                 here.unwrap_or_else(|| {
@@ -411,7 +411,7 @@ impl<'db> Gen<'_, 'db> {
     fn val(&mut self, v: &Val, n: u32) -> Value {
         let t = int(n as usize).unwrap();
         match v {
-            Val::C(c) => self.k(t, *c),
+            Val::C(c) => self.k(t, c.get()),
             Val::P(p) => self.read(p, 0, n),
             Val::M(p) => {
                 let a = self.c(*p as i64);
@@ -491,7 +491,7 @@ impl<'db> Gen<'_, 'db> {
             .map(|(o, k)| {
                 let t = int(*k as usize).unwrap();
                 match (s, src) {
-                    (Val::C(c), _) => self.k(t, c >> (o * 8)),
+                    (Val::C(c), _) => self.k(t, c.get() >> (o * 8)),
                     (_, Some(a)) => self.b.ins().load(t, MEM, a, *o as i32),
                     _ => self.get(from.unwrap() + o, *k),
                 }
@@ -798,7 +798,7 @@ impl<'db> Gen<'_, 'db> {
                     let x = g.val(v, 8);
                     let n = match (len, v) {
                         (Some(l), _) => g.c(*l as i64),
-                        (_, Val::C(c)) => g.c((c >> 64) as i64),
+                        (_, Val::C(c)) => g.c((c.get() >> 64) as i64),
                         (_, Val::P(p)) => g.read(&at(p, 8), 0, 8),
                         (_, Val::M(p)) => g.val(&Val::M(p.wrapping_add(8)), 8),
                     };
@@ -820,9 +820,9 @@ impl<'db> Gen<'_, 'db> {
                 self.splat(d, v, *count);
             }
             Op::Repeat { d, s: Val::C(c), n: n @ (2 | 4 | 8 | 16), count }
-                if c.to_le_bytes()[..*n].iter().all(|b| *b == *c as u8) =>
+                if c.get().to_le_bytes()[..*n].iter().all(|b| *b == c.get() as u8) =>
             {
-                let v = self.c(*c as u8 as i64);
+                let v = self.c(c.get() as u8 as i64);
                 self.splat(d, v, n * count);
             }
             Op::Variant { d, p, tag, discr, size } => {
@@ -882,7 +882,7 @@ impl<'db> Gen<'_, 'db> {
         }
         let (s, d) = (self.val(&args[0], 8), self.val(&args[1], 8));
         if let Val::C(c) = &args[2]
-            && let Some(n) = (*c as usize).checked_mul(n)
+            && let Some(n) = (c.get() as usize).checked_mul(n)
             && n <= 64
         {
             let parts = self.pieces(None, n as u32);
@@ -902,7 +902,7 @@ impl<'db> Gen<'_, 'db> {
         let k = n.min(8) as u32;
         let c = self.val(&args[0], 1);
         let half = |v: &Val, o: usize| match v {
-            Val::C(c) => Val::C(c >> (o * 8)),
+            Val::C(c) => Val::c(c.get() >> (o * 8)),
             Val::M(p) => Val::M(p.wrapping_add(o)),
             Val::P(p) => Val::P(at(p, o)),
         };
@@ -984,7 +984,7 @@ impl<'db> Gen<'_, 'db> {
         for (o, k) in self.pieces(slot, n as u32) {
             let t = int(k as usize).unwrap();
             let v = match (s, src) {
-                (Val::C(c), _) => self.k(t, c >> (o * 8)),
+                (Val::C(c), _) => self.k(t, c.get() >> (o * 8)),
                 (_, Some(a)) => self.b.ins().load(t, MEM, a, o as i32),
                 _ => self.get(slot.unwrap() + o, k),
             };
@@ -1213,7 +1213,7 @@ impl<'db> Gen<'_, 'db> {
                 let vt = match (&y.args[0], y.by_value) {
                     (Val::P(p), true) => self.addr(p).1,
                     (Val::P(p), false) => self.read(p, 8, 8),
-                    (Val::C(c), _) => self.c((*c >> 64) as i64),
+                    (Val::C(c), _) => self.c((c.get() >> 64) as i64),
                     (Val::M(p), _) => self.val(&Val::M(p.wrapping_add(8)), 8),
                 };
                 for (v, e, c) in known {

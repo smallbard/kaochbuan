@@ -191,12 +191,12 @@ the first run of the new code.
 
 | ripgrep | kaochbuan | Subsecond |
 |---|---|---|
-| Modification in `main.rs` | **24 ms** | 438 ms |
-| Modification in the `searcher` crate | **18 ms** | 805 ms |
-| Very first reload | **53 ms** | 425 ms |
+| Modification in `main.rs` | **22 ms** | 428 ms |
+| Modification in the `searcher` crate | **17 ms** | 798 ms |
+| Very first reload | **51 ms** | 426 ms |
 | One search, once the code is hot (native release: 2.3 ms) | 77 ms | **12 ms** |
-| Very first search | 1,539 ms | **15 ms** |
-| Memory, tool and program | 1,032 MB | **225 MB** |
+| Very first search | 1,794 ms | **14 ms** |
+| Memory, tool and program | 656 MB | **225 MB** |
 
 kaochbuan trades memory, the first launch and some execution speed for fast reloads.
 

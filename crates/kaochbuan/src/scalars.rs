@@ -210,13 +210,13 @@ fn binary(op: Bin, t: Num, u: Num, checked: bool) {
     }
     // The shape with a constant is chosen at translation: one function per constant, hence fewer of them.
     for c in values(u).into_iter().step_by(4) {
-        let w = make(reg(A), Val::C(c));
+        let w = make(reg(A), Val::c(c));
         for x in values(t) {
             one(&w, x, c, "constant on the right");
         }
     }
     for c in values(t).into_iter().step_by(6) {
-        let w = make(Val::C(c), reg(B));
+        let w = make(Val::c(c), reg(B));
         for y in values(u) {
             one(&w, c, y, "constant on the left");
         }

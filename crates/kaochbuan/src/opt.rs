@@ -183,13 +183,13 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
                             .then(|| trunc(start.wrapping_add((variant - first) as u128), tag.size)),
                     };
                     if let Some(c) = bits {
-                        b.push(Op::Copy { d: at(&d, tag.off), s: Val::C(c), n: tag.size as usize });
+                        b.push(Op::Copy { d: at(&d, tag.off), s: Val::c(c), n: tag.size as usize });
                     }
                 }
                 Op::Fatten { d, s, meta } => {
                     // The source can be the destination: the address first, it keeps its place.
                     b.push(Op::Copy { d: d.clone(), s, n: 8 });
-                    b.push(Op::Copy { d: at(&d, 8), s: Val::C(meta as u128), n: 8 });
+                    b.push(Op::Copy { d: at(&d, 8), s: Val::c(meta as u128), n: 8 });
                 }
                 mut op => {
                     targets(&mut op, |t, _| *t = block(*t));
@@ -211,7 +211,7 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
 fn shift(op: &mut Op<'_>, off: u32, blocks: u32) {
     let lp = |p: &mut Lp| {
         p.base += off;
-        for s in &mut p.steps {
+        for s in p.steps.iter_mut() {
             if let Step::Index { local, .. } = s {
                 *local += off;
             }
@@ -620,7 +620,7 @@ impl<'db> Ir<'db> {
             if let Val::M(p) = val
                 && matches!(n, 1 | 2 | 4 | 8 | 16)
             {
-                *val = Val::C(unsafe { load(*p, n as u8) });
+                *val = Val::c(unsafe { load(*p, n as u8) });
                 changed = true;
                 continue;
             }
@@ -632,7 +632,7 @@ impl<'db> Ir<'db> {
                 Some(Src::Slot(s)) if guard.is_none_or(|(d, m)| s + n as u32 <= d || d + m <= s) => {
                     Val::P(Lp { base: s, steps: [].into() })
                 }
-                Some(Src::C(c)) if n <= 16 => Val::C(trunc(c, n as u8)),
+                Some(Src::C(c)) if n <= 16 => Val::c(trunc(c, n as u8)),
                 Some(Src::M(m)) => Val::M(m),
                 _ => continue,
             };
@@ -712,14 +712,14 @@ impl<'db> Ir<'db> {
 
     /// Computes what is constant. `None`: the instruction is useless.
     fn fold(&self, op: Op<'db>, st: &Facts) -> Option<Op<'db>> {
-        let bits = |d: Lp, c: u128, n: usize| Op::Copy { d, s: Val::C(trunc(c, n as u8)), n };
+        let bits = |d: Lp, c: u128, n: usize| Op::Copy { d, s: Val::c(trunc(c, n as u8)), n };
         Some(match op {
             Op::Copy { n: 0, .. } => return None,
             Op::Copy { ref d, s: Val::P(ref s), .. } if d == s => return None,
             Op::Bin { op, t, u, d, a: Val::C(x), b: Val::C(y) } if t.kind != Kind::Fat => {
-                bits(d, arith(op, t, x, y, u).0, if op.is_cmp() { 1 } else { t.size as usize })
+                bits(d, arith(op, t, x.get(), y.get(), u).0, if op.is_cmp() { 1 } else { t.size as usize })
             }
-            Op::Conv { from, to, d, a: Val::C(x) } => bits(d, convert(from, to, x), to.size as usize),
+            Op::Conv { from, to, d, a: Val::C(x) } => bits(d, convert(from, to, x.get()), to.size as usize),
             Op::Conv { from, to, d, a } if from.kind != Kind::F && to.kind != Kind::F && from.size >= to.size => {
                 Op::Copy { d, s: a, n: to.size as usize }
             }
@@ -768,7 +768,7 @@ impl<'db> Ir<'db> {
                 }
             }
             Op::Switch { a: Val::C(x), t, cases, other } => {
-                Op::Jump(cases.iter().find(|c| trunc(c.0, t.size) == trunc(x, t.size)).map_or(other, |c| c.1))
+                Op::Jump(cases.iter().find(|c| trunc(c.0, t.size) == trunc(x.get(), t.size)).map_or(other, |c| c.1))
             }
             Op::Switch { a: Val::P(p), t, cases, other } => {
                 if cases.iter().all(|c| c.1 == other) {
@@ -787,7 +787,7 @@ impl<'db> Ir<'db> {
                 }
                 Op::Switch { a: Val::P(p), t, cases, other }
             }
-            Op::Assert { a: Val::C(x), expected, .. } if (x & 0xff != 0) == expected => return None,
+            Op::Assert { a: Val::C(x), expected, .. } if (x.get() & 0xff != 0) == expected => return None,
             op => op,
         })
     }
@@ -829,7 +829,7 @@ impl<'db> Ir<'db> {
                     Val::P(s) if s.steps.is_empty() && self.is_tracked(tr, s.base) && clear(s.base, n, d.base, n) => {
                         st.add(d.base, n, Src::Slot(s.base));
                     }
-                    Val::C(c) if n <= 16 => st.add(d.base, n, Src::C(*c)),
+                    Val::C(c) if n <= 16 => st.add(d.base, n, Src::C(c.get())),
                     Val::M(p) => st.add(d.base, n, Src::M(*p)),
                     _ => {}
                 }

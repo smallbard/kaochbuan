@@ -347,6 +347,17 @@ impl<'db> Body<'db> {
             });
         }
     }
+    /// Gives back the spare room of the lists: a body is kept for long, and no longer grows.
+    pub fn shrink(&mut self) {
+        self.locals.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        for b in &mut self.blocks {
+            b.stmts.shrink_to_fit();
+            for s in &mut b.stmts {
+                s.dest.proj.shrink_to_fit();
+            }
+        }
+    }
     /// Checks, in debug builds, that the body only names registers and blocks that exist. `split`: it no longer suspends.
     pub fn verify(&self, after: &str, split: bool) {
         if !cfg!(debug_assertions) {

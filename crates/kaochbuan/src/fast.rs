@@ -299,7 +299,7 @@ fn copy<'db>(d: Lp, s: Val, n: usize, scratch: u32, out: &mut Vec<Op<'db>>) {
     let x = n as u32;
     match (shape(&d), &s) {
         (Some((p, k)), Val::C(c)) if n <= 8 && sized => {
-            return push_f(by_size!(n, p, cst, unreachable!()), K { c: *c as u64, ..k }, out);
+            return push_f(by_size!(n, p, cst, unreachable!()), K { c: c.get() as u64, ..k }, out);
         }
         (Some((0, dk)), Val::P(s)) => {
             if let Some((p, k)) = shape(s) {
@@ -346,7 +346,7 @@ fn operands<'db>(op: Bin, t: Num, u: Num, a: &Val, b: &Val, scratch: u32, out: &
     };
     let ka = slot(a, t.size, scratch, out);
     match b {
-        Val::C(c) => (op, true, K { a: ka, c: *c as u64, ..K::default() }),
+        Val::C(c) => (op, true, K { a: ka, c: c.get() as u64, ..K::default() }),
         _ => (op, false, K { a: ka, b: slot(b, u.size, scratch + 16, out), ..K::default() }),
     }
 }
@@ -398,7 +398,7 @@ pub fn select<'db>(op: Op<'db>, scratch: u32, out: &mut Vec<Op<'db>>) {
             store(d, 1, scratch, out);
         }
         Op::Switch { a, t, cases, other } if cases.len() == 1 && scalar(t) => {
-            let (_, r, k) = operands(Bin::Eq, t, t, &a, &Val::C(trunc(cases[0].0, t.size)), scratch, out);
+            let (_, r, k) = operands(Bin::Eq, t, t, &a, &Val::c(trunc(cases[0].0, t.size)), scratch, out);
             out.push(Op::FastBr {
                 f: compare(Bin::Eq, Num { kind: Kind::U, ..t }, r).unwrap().0,
                 k,
