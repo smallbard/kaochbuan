@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hir_def::{CallableDefId, FunctionId, Lookup};
+use hir_def::{CallableDefId, FunctionId, HasModule, Lookup};
 use hir_expand::HirFileId;
 use hir_ty::{
     InferBodyId,
@@ -346,6 +346,13 @@ impl<'db> Machine<'db> {
                 );
                 self.entry(Inst::Fn(main, GenericArgs::empty()));
                 self.entry(Inst::Fn(f, GenericArgs::new_from_slice(&[ret.into()])));
+            }
+            // Without their list, the functions that run before `main` would seem to come from nowhere.
+            for s in self.before_main(main.krate(self.cx.db)) {
+                if Instant::now() > end {
+                    return false;
+                }
+                let _ = self.startup_functions(s);
             }
             let mut prints = Prints { m: self, memo: std::mem::take(&mut self.virtuals.borrow_mut().1) };
             let done = 'all: loop {

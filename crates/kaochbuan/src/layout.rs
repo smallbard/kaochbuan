@@ -27,7 +27,17 @@ impl<'db> Cx<'db> {
     pub fn owner_name(&self, o: hir_ty::InferBodyId<'db>) -> String {
         match o.as_function() {
             Some(f) => hir_def::signatures::FunctionSignature::of(self.db, f).name.as_str().to_owned(),
-            None => "{constant}".into(),
+            None => match o {
+                hir_ty::InferBodyId::DefWithBodyId(hir_def::DefWithBodyId::ConstId(c)) => {
+                    let sig = hir_def::signatures::ConstSignature::of(self.db, c);
+                    format!("constant {}", sig.name.as_ref().map_or("_", |n| n.as_str()))
+                }
+                hir_ty::InferBodyId::DefWithBodyId(hir_def::DefWithBodyId::StaticId(s)) => {
+                    format!("static {}", hir_def::signatures::StaticSignature::of(self.db, s).name.as_str())
+                }
+                hir_ty::InferBodyId::AnonConstId(c) => format!("{{constant}} of {:?}", c.loc(self.db).owner),
+                _ => "{constant}".into(),
+            },
         }
     }
     pub(crate) fn compute_layout(&self, t: Ty<'db>) -> Res<Layout> {

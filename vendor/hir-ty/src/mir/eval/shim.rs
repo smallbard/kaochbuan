@@ -779,6 +779,26 @@ impl<'a, 'db> Evaluator<'a, 'db> {
                     destination.write_from_bytes(self, &align.to_le_bytes())
                 }
             }
+            // Only good for a comparison during this evaluation, or for the length of `&[TypeId::of::<T>()]`.
+            "type_id" => {
+                let Some(ty) = generic_args.as_slice().first().and_then(|it| it.ty()) else {
+                    return Err(MirEvalError::InternalError(
+                        "type_id generic arg is not provided".into(),
+                    ));
+                };
+                let hash = std::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, ty);
+                let bytes = (hash as u128).to_le_bytes();
+                destination.write_from_bytes(self, &bytes[..destination.size.min(16)])
+            }
+            "type_id_eq" => {
+                let [a, b] = args else {
+                    return Err(MirEvalError::InternalError(
+                        "type_id_eq args are not provided".into(),
+                    ));
+                };
+                let equal = a.get(self)? == b.get(self)?;
+                destination.write_from_bytes(self, &[equal as u8])
+            }
             "type_name" => {
                 let Some(ty) = generic_args.as_slice().first().and_then(|it| it.ty()) else {
                     return Err(MirEvalError::InternalError(

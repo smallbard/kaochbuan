@@ -820,15 +820,17 @@ impl<'db> DefCollector<'db> {
         // correctly
         let mut indeterminate_imports = std::mem::take(&mut self.indeterminate_imports);
         indeterminate_imports.retain_mut(|(directive, partially_resolved)| {
-            let partially_resolved = partially_resolved.availability();
+            // An item that a macro gave meanwhile can also have taken the place of the one that a glob had brought.
+            let defs = |r: &PerNs| (r.types.map(|d| d.def), r.values.map(|d| d.def), r.macros.map(|d| d.def));
             directive.status = self.resolve_import(directive.module_id, &directive.import);
             match directive.status {
                 PartialResolvedImport::Indeterminate(import)
-                    if partially_resolved != import.availability() =>
+                    if defs(partially_resolved) != defs(&import) =>
                 {
                     self.record_resolved_import(directive);
+                    *partially_resolved = import;
                     res = ReachedFixedPoint::No;
-                    false
+                    true
                 }
                 PartialResolvedImport::Resolved(_) => {
                     self.record_resolved_import(directive);
@@ -1174,6 +1176,22 @@ impl<'db> DefCollector<'db> {
         if !changed {
             return;
         }
+        // A name that this module defines itself hides the one that it just received: this one goes no further.
+        let resolutions: Vec<_> = resolutions
+            .iter()
+            .map(|(name, res)| {
+                let mut res = *res;
+                if let Some(name) = name {
+                    let here = self.def_map.modules[module_id].scope.get(name);
+                    res.types = res.types.filter(|d| here.types.is_some_and(|h| h.def == d.def));
+                    res.values = res.values.filter(|d| here.values.is_some_and(|h| h.def == d.def));
+                    res.macros = res.macros.filter(|d| here.macros.is_some_and(|h| h.def == d.def));
+                }
+                (name.clone(), res)
+            })
+            .filter(|(name, res)| name.is_none() || !res.is_none())
+            .collect();
+        let resolutions = &resolutions[..];
         let glob_imports = self
             .glob_imports
             .get(&module_id)

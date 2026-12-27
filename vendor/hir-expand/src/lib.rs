@@ -1048,7 +1048,22 @@ pub(crate) fn token_tree_to_syntax_node(
         ExpandTo::Type => syntax_bridge::TopEntryPoint::Type,
         ExpandTo::Expr => syntax_bridge::TopEntryPoint::Expr,
     };
+    // As in rustc, a macro in the place of an expression can end with `;`: `_ => fail!()`, for `return Err(…);`.
+    let shorter = matches!(expand_to, ExpandTo::Expr).then(|| without_last_semicolon(tt)).flatten();
+    let tt = shorter.as_ref().unwrap_or(tt);
     syntax_bridge::token_tree_to_syntax_node(tt, entry_point, &mut |ctx| ctx.edition(db))
+}
+
+fn without_last_semicolon(tt: &tt::TopSubtree) -> Option<tt::TopSubtree> {
+    let inside = tt.view().strip_invisible();
+    let Some(tt::TtElement::Leaf(tt::Leaf::Punct(p))) = inside.iter().last() else { return None };
+    if p.char != ';' {
+        return None;
+    }
+    let len = inside.len() - 1;
+    let top = tt::Subtree { delimiter: tt::Delimiter::invisible_spanned(p.span), len: len as u32 };
+    let tokens = inside.iter_flat_tokens().take(len);
+    Some(tt::TopSubtree::from_serialized(std::iter::chain([tt::TokenTree::Subtree(top)], tokens).collect()))
 }
 
 fn check_tt_count(tt: &tt::TopSubtree) -> Result<(), ExpandResult<()>> {

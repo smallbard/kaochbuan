@@ -44,7 +44,7 @@ use crate::{
     InferBodyId, Span,
     db::{HirDatabase, InternedClosure, InternedCoroutineId},
     lower::GenericPredicates,
-    method_resolution::TraitImpls,
+    method_resolution::{TraitImpls, argument_block},
     next_solver::{
         AdtIdWrapper, AliasTermKind, AliasTyKind, AnyImplId, BoundConst, CallableIdWrapper,
         CanonicalVarKind, ClosureIdWrapper, Consts, CoroutineClosureIdWrapper, CoroutineIdWrapper,
@@ -1493,7 +1493,7 @@ impl<'db> Interner for DbInterner<'db> {
             });
             // kaochbuan: `const _: () = { .. }` blocks are already collected with their crate. Visiting them again
             // as the block of the type gives the same impl twice, which is ambiguous for builtin derives.
-            let in_block = type_block.is_some() || trait_block.is_some();
+            let in_block = type_block.is_some() || trait_block.is_some() || argument_block::get().is_some();
             let mut seen: Vec<Self::ImplId> = Vec::new();
             TraitImpls::for_each_crate_and_block_trait_and_type(
                 self.db,
@@ -1516,7 +1516,21 @@ impl<'db> Interner for DbInterner<'db> {
                     }
                     R::output()
                 },
-            )
+            );
+            // See `find_matching_impl`.
+            let blocks = std::iter::successors(argument_block::get(), |b| b.module(self.db).block(self.db));
+            for impls in blocks.filter_map(|b| TraitImpls::for_block(self.db, b)) {
+                let (regular_impls, builtin_derive_impls) = impls.for_trait_and_self_ty(trait_def_id.0, &simp);
+                let regular_impls = regular_impls.iter().map(|&impl_| impl_.into());
+                for impl_ in regular_impls.chain(builtin_derive_impls.iter().map(|&impl_| impl_.into())) {
+                    // The block that contains another one gives its impls too.
+                    if !seen.contains(&impl_) {
+                        seen.push(impl_);
+                        try_visit!(f(impl_));
+                    }
+                }
+            }
+            R::output()
         };
 
         match self_ty.kind() {
@@ -2386,9 +2400,10 @@ mod tls_db {
 }
 
 mod tls_cache {
-    use crate::db::HirDatabase;
+    use crate::{db::HirDatabase, method_resolution::argument_block};
 
     use super::DbInterner;
+    use hir_def::BlockId;
     use base_db::{Crate, Nonce};
     use rustc_hash::{FxBuildHasher, FxHashMap};
     use rustc_type_ir::search_graph::GlobalCache;
@@ -2398,8 +2413,8 @@ mod tls_cache {
     struct Cache {
         // kaochbuan: one per crate. The solver only sees the impls of the crate that asks and of its dependencies: seen
         // from `core`, `i16: PartialEq<_>` has a single answer, which is wrong in a crate that compares `i16` to its
-        // own type.
-        cache: FxHashMap<Option<Crate>, GlobalCache<DbInterner<'static>>>,
+        // own type. And one per block that `find_matching_impl` adds.
+        cache: FxHashMap<(Option<Crate>, Option<BlockId>), GlobalCache<DbInterner<'static>>>,
         revision: Revision,
         db_nonce: Nonce,
     }
@@ -2448,7 +2463,7 @@ mod tls_cache {
                 std::mem::transmute::<
                     &mut GlobalCache<DbInterner<'static>>,
                     &mut GlobalCache<DbInterner<'db>>,
-                >(handle.cache.entry(krate).or_default())
+                >(handle.cache.entry((krate, argument_block::get())).or_default())
             })
         })
     }

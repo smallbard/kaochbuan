@@ -1032,17 +1032,27 @@ impl<'db> Gen<'_, 'db> {
                         Const::Promoted(o, e) => Val::c(self.m.constant(Inst::Inline(*o, *e, true, self.ga))? as u128),
                         Const::Offset(t, names) => {
                             let (mut t, mut off) = (self.cx.subst(*t, self.ga), 0);
-                            for n in names {
+                            let mut names = names.iter();
+                            while let Some(n) = names.next() {
+                                let mut variant = None;
                                 let (i, next) = match t.kind() {
                                     TyKind::Tuple(ts) => {
                                         let i = n.parse::<usize>().map_err(|e| e.to_string())?;
                                         (i as u32, ts.as_slice()[i])
                                     }
                                     TyKind::Adt(a, args) => {
-                                        let v: VariantId = match a.def_id() {
-                                            hir_def::AdtId::StructId(s) => s.into(),
-                                            hir_def::AdtId::UnionId(u) => u.into(),
-                                            _ => bail!("offset_of! in an enum"),
+                                        let (v, n): (VariantId, _) = match a.def_id() {
+                                            hir_def::AdtId::StructId(s) => (s.into(), n),
+                                            hir_def::AdtId::UnionId(u) => (u.into(), n),
+                                            // `Some.0`: the variant, then its field.
+                                            hir_def::AdtId::EnumId(e) => {
+                                                let v = e
+                                                    .enum_variants(self.cx.db)
+                                                    .variant(&crate::ty::name(n))
+                                                    .ok_or("unknown offset_of! variant")?;
+                                                variant = Some(v.index(self.cx.db) as u32);
+                                                (v.into(), names.next().ok_or("offset_of! of a variant")?)
+                                            }
                                         };
                                         let i = v
                                             .fields(self.cx.db)
@@ -1054,7 +1064,7 @@ impl<'db> Gen<'_, 'db> {
                                     }
                                     k => bail!("offset_of! on {k:?}"),
                                 };
-                                off += self.field_off(t, None, i)?;
+                                off += self.field_off(t, variant, i)?;
                                 t = next;
                             }
                             Val::c(off as u128)

@@ -613,6 +613,14 @@ impl ItemScope {
                 }
                 Entry::Occupied(mut entry) => {
                     match import {
+                        // The module that this glob reads now gives something else under this name.
+                        Some(ImportOrExternCrate::Glob(..))
+                            if entry.get().is_reresolved_by(&fld.def, import) =>
+                        {
+                            fld.import = import;
+                            entry.insert(fld);
+                            changed = true;
+                        }
                         Some(ImportOrExternCrate::Glob(..)) => {
                             // Multiple globs may import the same item and they may
                             // override visibility from previously resolved globs. This is
@@ -663,6 +671,17 @@ impl ItemScope {
                     changed = true;
                 }
                 Entry::Occupied(mut entry)
+                    if matches!(import, Some(ImportOrExternCrate::Glob(..)))
+                        && entry.get().is_reresolved_by(
+                            &fld.def,
+                            import.and_then(ImportOrExternCrate::import_or_glob),
+                        ) =>
+                {
+                    fld.import = import.and_then(ImportOrExternCrate::import_or_glob);
+                    entry.insert(fld);
+                    changed = true;
+                }
+                Entry::Occupied(mut entry)
                     if !matches!(import, Some(ImportOrExternCrate::Glob(..))) =>
                 {
                     let import = import.and_then(ImportOrExternCrate::import_or_glob);
@@ -701,6 +720,14 @@ impl ItemScope {
                             prev.map_or_else(|| ImportOrDef::Def(fld.def.into()), Into::into),
                         );
                     }
+                    entry.insert(fld);
+                    changed = true;
+                }
+                Entry::Occupied(mut entry)
+                    if matches!(import, Some(ImportOrExternCrate::Glob(..)))
+                        && entry.get().is_reresolved_by(&fld.def, import) =>
+                {
+                    fld.import = import;
                     entry.insert(fld);
                     changed = true;
                 }

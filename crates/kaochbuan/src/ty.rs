@@ -105,6 +105,17 @@ impl<'db> TypeFolder<DbInterner<'db>> for Subst<'_, 'db> {
             _ => c.super_fold_with(self),
         }
     }
+    /// Left in place, a lifetime parameter would make the type look generic.
+    fn fold_region(&mut self, r: Region<'db>) -> Region<'db> {
+        match (r.kind(), self.args) {
+            (rustc_type_ir::RegionKind::ReEarlyParam(p), Some(a)) => a
+                .as_slice()
+                .get(p.index as usize)
+                .and_then(|a| a.region())
+                .unwrap_or_else(|| Region::new_erased(self.cx.infcx.interner)),
+            _ => r,
+        }
+    }
 }
 
 impl<'db> Cx<'db> {

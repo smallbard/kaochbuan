@@ -203,6 +203,8 @@ struct Follower<'a> {
     /// The target has its own `main`.
     own: bool,
     main: Option<FunctionId>,
+    /// What runs before `main`.
+    before: Vec<hir_def::StaticId>,
     /// The machine has all that the last run used.
     whole: bool,
 }
@@ -283,6 +285,12 @@ impl Follower<'_> {
             listed = true;
         }
         self.main = hir::attach_db(db, || entry(db, self.k, self.t, !self.own));
+        // An inscription that comes or goes changes no function that the tests use, but it can change their result.
+        let before = hir::attach_db(db, || self.vm().before_main(self.k.into()));
+        if before != self.before {
+            self.before = before;
+            listed = true;
+        }
         if report.idle && !listed {
             for w in &report.warnings {
                 eprintln!("[kaochbuan] {w}");
@@ -332,7 +340,8 @@ fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> any
     let db: *mut RootDatabase = unsafe { &raw mut (*front).db };
     let shared: &'static RootDatabase = unsafe { &*db };
     let main = hir::attach_db(shared, || entry(shared, k, t, !own));
-    let mut f = Follower { o, t, k, front, vm, root, tests, own, main, whole: false };
+    let before = hir::attach_db(shared, || unsafe { &*vm }.before_main(k.into()));
+    let mut f = Follower { o, t, k, front, vm, root, tests, own, main, before, whole: false };
     let both = Shared(vm, db);
     let workspace = std::fs::canonicalize(&f.front().workspace)?;
     let first = main.context("the tests cannot be found again")?;

@@ -770,6 +770,30 @@ cases! {
             }
         }
         constructor_visibility => |t| { t.p(super::outer::inner::direct(3)); t.p(super::outer::inner::mapped(4)); }
+        names_from_globs => |t| { t.p(super::names::seen()); t.p(super::names::by_name()); }
+        impl_in_a_block => |t| { t.p(super::block_impls::found()); }
+        opaque_of_a_supertrait => |t| {
+            use super::opaque::*;
+            t.p(Bag { v: vec![4, 5, 6], s: "ab" }.total());
+        }
+        macro_with_a_last_semicolon => |t| {
+            macro_rules! fail { ($e:expr) => { return Err($e); } }
+            #[allow(semicolon_in_expressions_from_macros)]
+            fn f(n: u64) -> Result<u64, u64> { match n { 0 | 1 => Ok(n), _ => fail!(n * 2) } }
+            t.p(f(1).unwrap()); t.p(f(4).unwrap_err());
+        }
+        slices_of_options => |t| {
+            t.p(Some(5u16).as_slice()[0] as u64);
+            t.p(None::<Box<u8>>.as_slice().len() as u64);
+            t.p(*Some(Box::new(4u64)).as_mut_slice()[0]);
+        }
+        length_from_type_ids => |t| {
+            use std::any::TypeId;
+            const A: &[TypeId] = &[TypeId::of::<u8>(), TypeId::of::<D<'static>>()];
+            const N: usize = A.len() + 1;
+            const ALL: [TypeId; N] = [TypeId::of::<()>(); N];
+            t.p(ALL.len() as u64); t.p((ALL[0] == A[0]) as u64);
+        }
         included_files => |t| {
             static B: &[u8] = include_bytes!("data.bin");
             const N: usize = include_bytes!("data.bin").len();
@@ -1012,4 +1036,99 @@ mod outer {
             [n, n].map(Count).iter().map(Count::get).sum()
         }
     }
+}
+
+/// A name that a module declares itself hides the one that a `*` brings, also for those who import it from there. A
+/// `derive` makes it appear after the others.
+mod names {
+    mod low {
+        pub struct Name;
+        impl Name {
+            pub fn get(&self) -> u64 {
+                1
+            }
+        }
+        pub fn value() -> u64 {
+            10
+        }
+    }
+    mod middle {
+        pub use super::low::*;
+        #[derive(Clone, Default)]
+        pub struct Name;
+        impl Name {
+            pub fn get(&self) -> u64 {
+                2
+            }
+        }
+        #[inline]
+        pub fn value() -> u64 {
+            20
+        }
+    }
+    mod top {
+        pub use super::middle::*;
+    }
+    pub fn seen() -> u64 {
+        top::Name::default().get() + top::value()
+    }
+    pub fn by_name() -> u64 {
+        use top::{Name, value};
+        Name::default().get() + value()
+    }
+}
+
+/// An implementation that only an argument of the trait ties to its block.
+mod block_impls {
+    trait Same<T> {
+        fn same(&self, o: &T) -> bool;
+    }
+    trait Go {
+        fn go(&self) -> u64;
+    }
+    fn check<A: Same<B>, B>(a: &A, b: &B) -> bool {
+        a.same(b)
+    }
+    pub fn found() -> u64 {
+        struct S;
+        const _: () = {
+            struct Key<'a>(u8, &'a str);
+            impl<'a> Same<Key<'a>> for (u8, String) {
+                fn same(&self, o: &Key<'a>) -> bool {
+                    self.0 == o.0 && self.1 == o.1
+                }
+            }
+            impl Go for S {
+                fn go(&self) -> u64 {
+                    let a = (1u8, "x".to_string());
+                    check(&a, &Key(1, "x")) as u64 * 2 + check(&a, &Key(1, "y")) as u64
+                }
+            }
+        };
+        S.go()
+    }
+}
+
+/// `impl Trait` of a method, called from the default method of a trait with a lifetime.
+mod opaque {
+    pub trait Items<'a> {
+        type Item: Copy + Into<u64>;
+        fn items(&self) -> impl ExactSizeIterator<Item = Self::Item> + '_;
+    }
+    pub trait Total<'a>: Items<'a> {
+        fn total(&self) -> u64 {
+            self.items().len() as u64 * 100 + self.items().map(Into::into).sum::<u64>()
+        }
+    }
+    pub struct Bag<'s> {
+        pub v: Vec<u32>,
+        pub s: &'s str,
+    }
+    impl<'s> Items<'s> for Bag<'s> {
+        type Item = u32;
+        fn items(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+            self.v.iter().copied()
+        }
+    }
+    impl<'s> Total<'s> for Bag<'s> {}
 }

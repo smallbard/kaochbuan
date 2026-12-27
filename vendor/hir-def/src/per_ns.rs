@@ -58,6 +58,7 @@ pub struct PerNs {
 }
 
 impl PerNs {
+    #[allow(dead_code)]
     pub(crate) fn availability(&self) -> NsAvailability {
         let mut result = NsAvailability::empty();
         result.set(NsAvailability::TYPES, self.types.is_some());

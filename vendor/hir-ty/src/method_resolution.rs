@@ -486,6 +486,52 @@ pub(crate) fn find_matching_impl<'db>(
     env: ParamEnv<'db>,
     trait_ref: TraitRef<'db>,
 ) -> Option<(AnyImplId, GenericArgs<'db>)> {
+    find_impl_seen_from_items(infcx, env, trait_ref).or_else(|| {
+        // kaochbuan: `impl Same<Key> for (u8, u8)` written in the body of a function that declares `Key`. The search
+        // only looks at the blocks of the trait and of `Self`: name the one of the other arguments.
+        let db = infcx.interner.db;
+        let block = trait_ref.args.iter().skip(1).find_map(|a| {
+            let mut ty = a.ty()?;
+            while let TyKind::Ref(_, inner, _) = ty.kind() {
+                ty = inner;
+            }
+            ty.as_adt()?.0.module(db).block(db)
+        })?;
+        argument_block::within(block, || find_impl_seen_from_items(infcx, env, trait_ref))
+    })
+}
+
+/// Block of an argument of the trait whose implementation is being looked for.
+pub(crate) mod argument_block {
+    use hir_def::{BlockId, BlockIdLt};
+    use std::cell::Cell;
+
+    thread_local! {
+        static BLOCK: Cell<Option<BlockId>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn get() -> Option<BlockId> {
+        BLOCK.get()
+    }
+
+    pub(super) fn within<R>(block: BlockIdLt<'_>, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<BlockId>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BLOCK.set(self.0);
+            }
+        }
+        // SAFETY: only used during this call, which keeps the database.
+        let _reset = Reset(BLOCK.replace(Some(unsafe { block.to_static() })));
+        f()
+    }
+}
+
+fn find_impl_seen_from_items<'db>(
+    infcx: &InferCtxt<'db>,
+    env: ParamEnv<'db>,
+    trait_ref: TraitRef<'db>,
+) -> Option<(AnyImplId, GenericArgs<'db>)> {
     let trait_ref = infcx.at(&ObligationCause::dummy(), env).deeply_normalize(trait_ref).ok()?;
 
     let obligation = Obligation::new(infcx.interner, ObligationCause::dummy(), env, trait_ref);

@@ -67,7 +67,7 @@ pub fn inherent(db: &dyn HirDatabase, adt: AdtId, method: &str) -> Option<Functi
 }
 
 /// Active attributes, `cfg_attr` included.
-fn attrs(db: &dyn HirDatabase, k: Crate, n: &impl HasAttrs) -> Vec<String> {
+pub(crate) fn attrs(db: &dyn HirDatabase, k: Crate, n: &impl HasAttrs) -> Vec<String> {
     let mut v = vec![];
     hir_expand::attrs::expand_cfg_attr(
         n.attrs(),

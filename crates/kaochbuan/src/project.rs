@@ -419,6 +419,7 @@ impl Front {
             let db = &mut self.db;
             let library = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).is_library;
             if library {
+                crate::startup::mark(file, &text);
                 // `set_file_text` would copy the text elsewhere.
                 db.set_file_text_with_durability(file, "", Durability::HIGH);
                 db.file_text(file).set_text(db).with_durability(Durability::HIGH).to(texts.text(&text));

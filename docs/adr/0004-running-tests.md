@@ -22,6 +22,9 @@
    that wait for their turn translate their code meanwhile, in at most 8 processes, fewer if memory is short.
 9. **What all targets use is translated once**, before the first `fork`: `libtest` and the start of a program. Each target
    also notes in the cache what its run needed, so that the next one prepares it.
+10. **What a program registers before `main` runs**, as the crates `inventory` and `ctor` do with statics of the section
+   `.init_array`. Nothing lists them: kaochbuan starts from the crates whose text names this section, and searches those that
+   depend on them, in modules, unnamed constants, and the functions whose text can hide one.
 
 Left to cargo: documentation tests, targets that need a compiled binary (`CARGO_BIN_EXE_…`, `cargo_bin`), crates that replace `test`.
 
@@ -58,11 +61,13 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
 |---|---|---|
 | ripgrep, single run: 13 targets, 980 tests | 3 s once built | 18 s, 45 s before points 8 and 9 |
 | ripgrep, change in `globset`, median of 3 | 2.2 s | 0.92 s with `--watch` |
-| ruff, single run: 67 targets | 32 s once built | 3 min |
+| ruff, single run: 67 targets, 10,153 tests | 32 s once built | 11 min 30 s, while other tests ran |
 
 - On ripgrep, the 980 tests give the same verdict. With `--watch`, five errors put in turn in four crates make the same
   tests fail as with cargo, up to 140 of them, and each time only 1 to 5 targets run again.
-- On ruff, about 2,800 tests fail wrongly, nearly all because `salsa` registers its tables before `main` (see below).
+- On ruff, 8,436 tests pass, and 14 fail wrongly. The others are not reached, because two targets exhaust the stack (see
+  below). Before point 10, more than 2,700 failed, as `salsa` could not register its tables. The run then took 3 min,
+  because these tests stopped at once: two targets of `ty` now take most of the time.
 - `--watch` keeps a process for each target: 5.7 GB for ripgrep. It refuses to start if memory would be short.
 
 ## Known limits
@@ -70,8 +75,8 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
 - `line!()`, `file!()`, `module_path!()`, `stringify!()` and `type_name` give the same text as rustc, on which `insta` and
   `expect-test` rely, but not in a pattern, nor `module_path!()` outside a body. A log line that contains `line!()` makes its
   function change when the code above it grows.
-- Code registered before `main` (`inventory`, `ctor`) is not run: most tests of rust-analyzer, and
-  those of ruff that use `salsa`, fail for this reason.
+- What runs before `main` is only looked for on Linux's `.init_array`, and not in a function whose text gives no hint of it.
+- `stringify!` and `assert!` put too many spaces between the tokens that a procedural macro gives (`v < = Self : : MAX`).
 - A C library with a lot of thread-local memory, such as jemalloc, can be refused by the libc. ruff_linter was measured with
   `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
 - A library or a binary with `harness = false` is not run.

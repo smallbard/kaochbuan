@@ -36,6 +36,7 @@ mod shims;
 pub mod signal;
 mod simd;
 mod source;
+mod startup;
 mod steps;
 mod sync;
 pub mod texts;

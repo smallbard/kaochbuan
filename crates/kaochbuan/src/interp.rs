@@ -103,6 +103,8 @@ pub struct Machine<'db> {
     pub(crate) virtuals: Table<crate::prepare::Virtuals<'db>>,
     /// Number of reloads and cleanups: each thread then clears its solver cache.
     pub version: Cell<u32>,
+    /// What runs before `main`, for this version and this crate (see `startup`).
+    pub(crate) startup: Table<Option<((u32, Crate), Vec<hir_def::StaticId>)>>,
     /// Initial state of the statics, to run `main` again.
     initial: Table<Vec<(*mut u8, Box<[u8]>)>>,
     /// C libraries of the project.
@@ -186,6 +188,7 @@ impl<'db> Machine<'db> {
             noting: Default::default(),
             virtuals: Default::default(),
             version: Default::default(),
+            startup: Default::default(),
             initial: Default::default(),
             known: Default::default(),
             epoch: Default::default(),
@@ -294,7 +297,10 @@ impl<'db> Machine<'db> {
                 &raw const sigpipe,
             ];
             *self.main_thread.lock().unwrap() = Some(std::thread::current().id());
-            match self.exec(start, &a, &raw mut code as *mut u8) {
+            let ran = self
+                .start_up(HasModule::krate(&f, self.cx.db), (args.len() as i32, argv))
+                .and_then(|()| self.exec(start, &a, &raw mut code as *mut u8));
+            match ran {
                 Err(Fault::Exit(c)) => code = c as isize,
                 r => r?,
             }
@@ -593,7 +599,8 @@ impl<'db> Machine<'db> {
             Inst::Fn(f, _) => FunctionSignature::of(self.cx.db, *f).name.as_str().to_owned(),
             Inst::Closure(..) => "{closure}".into(),
             Inst::Poll(c, ..) => format!("{}::{{async}}", self.owner_name(c.loc(self.cx.db).owner)),
-            Inst::Const(..) | Inst::Inline(..) => "{constant}".into(),
+            Inst::Const(c, _) => self.owner_name(DefWithBodyId::ConstId(*c).into()),
+            Inst::Inline(o, ..) => format!("constant of {}", self.owner_name(*o)),
             Inst::Static(_) => "{static}".into(),
             Inst::StartPanic => "__rust_start_panic".into(),
             Inst::Drop(t) => format!("drop<{t:?}>"),
@@ -1270,11 +1277,7 @@ impl<'db> Machine<'db> {
         if !self.live {
             return None;
         }
-        let mut traps = TRAPS.lock().unwrap_or_else(|e| e.into_inner());
-        if !traps.iter().any(|t| t == m) {
-            traps.push(m.to_owned());
-        }
-        drop(traps);
+        note_trap(m);
         self.locked(|| {
             let f = crate::find::function(self.cx.db, base_db::LangCrateOrigin::Core, &["panicking", "panic"])?;
             let text = format!("code that cannot run: {m}");
@@ -1291,6 +1294,12 @@ impl<'db> Machine<'db> {
 }
 
 static TRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+pub(crate) fn note_trap(m: &str) {
+    let mut traps = TRAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if !traps.iter().any(|t| t == m) {
+        traps.push(m.to_owned());
+    }
+}
 /// Code that could not run, and made a reloadable program panic.
 pub fn traps() -> Vec<String> {
     TRAPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
