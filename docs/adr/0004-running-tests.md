@@ -1,6 +1,6 @@
 # ADR 0004: `kaochbuan test` hands the tests to `libtest`
 
-- **Status:** on trial. Single runs and `--watch` are done.
+- **Status:** on trial. Single runs and `--watch` are done, for a package or a workspace.
 - **Date:** 2026-12-26
 
 ## Decision
@@ -18,8 +18,12 @@
    Without the machine code, each run would interpret again the initialization that all the tests wait for.
 6. **A change of type does not restart anything**: no value of the old type is alive, so only the code that uses it goes away.
 7. **Tests that do not use what changed are not run again**, only if the process has all that the last run used.
+8. **The tests of two targets never run at the same time**, as with cargo: they can share a port or a file. But the targets
+   that wait for their turn translate their code meanwhile, in at most 8 processes, fewer if memory is short.
+9. **What all targets use is translated once**, before the first `fork`: `libtest` and the start of a program. Each target
+   also notes in the cache what its run needed, so that the next one prepares it.
 
-Left to cargo: documentation tests, targets that need a compiled binary (`CARGO_BIN_EXE_…`), crates that replace `test`.
+Left to cargo: documentation tests, targets that need a compiled binary (`CARGO_BIN_EXE_…`, `cargo_bin`), crates that replace `test`.
 
 ## Results of single runs
 
@@ -46,14 +50,32 @@ to find that the test does not use the change. The start takes 15 s, and the pro
 - **It does not pay on small ones**, where cargo needs less than half a second.
 - **Tests that compute a lot lose part of the gain**: the code runs more slowly than that of rustc.
 
+## Results on workspaces
+
+On 2026-12-27, all targets, single measurements unless stated otherwise:
+
+| | `cargo test --tests` | kaochbuan |
+|---|---|---|
+| ripgrep, single run: 13 targets, 980 tests | 3 s once built | 18 s, 45 s before points 8 and 9 |
+| ripgrep, change in `globset`, median of 3 | 2.2 s | 0.92 s with `--watch` |
+| ruff, single run: 67 targets | 32 s once built | 3 min |
+
+- On ripgrep, the 980 tests give the same verdict. With `--watch`, five errors put in turn in four crates make the same
+  tests fail as with cargo, up to 140 of them, and each time only 1 to 5 targets run again.
+- On ruff, about 2,800 tests fail wrongly, nearly all because `salsa` registers its tables before `main` (see below).
+- `--watch` keeps a process for each target: 5.7 GB for ripgrep. It refuses to start if memory would be short.
+
 ## Known limits
 
 - `line!()`, `file!()`, `module_path!()`, `stringify!()` and `type_name` give the same text as rustc, on which `insta` and
   `expect-test` rely, but not in a pattern, nor `module_path!()` outside a body. A log line that contains `line!()` makes its
   function change when the code above it grows.
-- Code registered before `main` (`inventory`, `ctor`) is not run: most tests of rust-analyzer fail for this reason.
+- Code registered before `main` (`inventory`, `ctor`) is not run: most tests of rust-analyzer, and
+  those of ruff that use `salsa`, fail for this reason.
 - A C library with a lot of thread-local memory, such as jemalloc, can be refused by the libc. ruff_linter was measured with
   `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
 - A library or a binary with `harness = false` is not run.
 - A development dependency that itself uses the tested library is not seen: rust-analyzer refuses the cycle.
+- A program that changes stack by itself, as with `stacker`, can exhaust that of the interpreter. Its target then stops, and
+  counts as failed.
 - The snapshots and the other files that tests read are not watched.

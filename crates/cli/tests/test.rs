@@ -116,6 +116,104 @@ fn a_choice_of_tests() {
     assert!(text(&o.stderr).contains("not run: tests/api.rs: after a failure"), "{}", text(&o.stderr));
 }
 
+fn workspace(name: &str) -> Sample {
+    // Fails if the tests of another target run at the same time.
+    let alone_here = "#[test] fn turn() { let f = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../turn\"); assert!(std::fs::create_dir(f).is_ok()); std::thread::sleep(std::time::Duration::from_millis(300)); std::fs::remove_dir(f).unwrap() }\n";
+    let uses = "[dependencies]\nbase = { path = \"../base\" }\n";
+    Sample::new(
+        name,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"base\", \"left\", \"right\"]\ndefault-members = [\"base\", \"left\"]\n",
+            ),
+            ("base/Cargo.toml", &package("base", "")),
+            (
+                "base/src/lib.rs",
+                &format!(
+                    "pub fn seen_as_test() -> bool {{ cfg!(test) }}\n{alone_here}#[test] fn base() {{ assert!(seen_as_test()) }}\n"
+                ),
+            ),
+            ("left/Cargo.toml", &package("left", uses)),
+            (
+                "left/src/lib.rs",
+                &format!(
+                    "{alone_here}#[test] fn left() {{ assert!(!base::seen_as_test() && std::path::Path::new(\"../left/src\").exists()) }}\n"
+                ),
+            ),
+            ("left/tests/outside.rs", alone_here),
+            // A constant that panics must not prevent the other tests from running.
+            ("right/Cargo.toml", &package("right", uses)),
+            (
+                "right/src/lib.rs",
+                &format!(
+                    "{alone_here}struct N<const N: usize>;\nimpl<const M: usize> N<M> {{ const OK: () = assert!(M < 3, \"too big\"); }}\n#[test] fn right() {{ if std::hint::black_box(false) {{ N::<4>::OK }} assert!(std::panic::catch_unwind(|| panic!(\"caught\")).is_err()) }}\n#[test] fn fails() {{ assert!(base::seen_as_test()) }}\n"
+                ),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn the_packages_of_a_workspace() {
+    let p = workspace("test-workspace");
+    let names = |o: &Output| -> Vec<String> {
+        let mut v: Vec<String> = verdicts(o)
+            .iter()
+            .filter_map(|l| l.split(' ').nth(1))
+            .filter(|n| *n != "turn")
+            .map(str::to_owned)
+            .collect();
+        v.sort();
+        v
+    };
+    // The second time, each process knows in advance what it needs.
+    for _ in 0..2 {
+        let o = vm(&p, &["--workspace", "--no-fail-fast"]);
+        let log = text(&o.stderr);
+        let all = verdicts(&o);
+        assert_eq!(all.iter().filter(|l| *l == "test turn ... ok").count(), 4, "{all:?}\n{log}");
+        assert!(all.iter().any(|l| l == "test fails ... FAILED"), "{all:?}\n{log}");
+        assert_eq!(names(&o), ["base", "fails", "left", "right"], "{log}");
+        assert_eq!(o.status.code(), Some(101));
+        assert!(!log.contains("too big"), "{log}");
+        for l in ["left: tests/outside.rs", "failed: right: unit tests of src/lib.rs", "cargo check: ok"] {
+            assert!(log.contains(l), "`{l}` not in {log}");
+        }
+    }
+    // `--list` runs nothing: these can go at the same time.
+    let listed = |args: &[&str], dir: &str, wanted: &[&str]| {
+        let mut c = kaochbuan();
+        let o = c.args(["test", "--no-check"]).args(args).args(["--", "--list"]).current_dir(p.dir.join(dir)).output();
+        let o = o.unwrap();
+        let out = text(&o.stdout);
+        let mut all: Vec<&str> =
+            out.lines().filter_map(|l| l.strip_suffix(": test")).filter(|n| *n != "turn").collect();
+        all.sort();
+        assert_eq!(all, wanted, "{args:?} in `{dir}`: {}", text(&o.stderr));
+    };
+    // Two at a time: the other tests also need the processors.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            listed(&[], ".", &["base", "left"]);
+            listed(&["--workspace", "--exclude", "right"], ".", &["base", "left"]);
+        });
+        listed(&["-p", "base", "-p", "right"], ".", &["base", "fails", "right"]);
+        listed(&[], "left/src", &["left"]);
+    });
+    for (args, wanted) in
+        [(["-p", "missing"], "no package `missing`"), (["--exclude", "left"], "only goes with `--workspace`")]
+    {
+        let o = vm(&p, &args);
+        assert!(!o.status.success() && text(&o.stderr).contains(wanted), "{}", text(&o.stderr));
+    }
+    // `cargo check` covers the same packages.
+    p.write("right/src/lib.rs", "pub fn wrong() -> u8 { \"\" }\n");
+    assert!(vm(&p, &[]).status.success());
+    let o = vm(&p, &["--workspace"]);
+    assert!(!o.status.success() && text(&o.stderr).contains("error[E0308]"), "{}", text(&o.stderr));
+}
+
 /// Three ways to believe that all is well.
 #[test]
 fn no_false_success() {
@@ -281,4 +379,53 @@ fn watched_tests_unused_change() {
     p.write("src/lib.rs", &lib(1).replace("{ 1 }\npub fn unused", "{ 2 }\npub fn unused"));
     let all = w.until(": failed, in");
     assert!(all.contains("test one ... FAILED"), "{all}");
+}
+
+/// Tests that end their process cannot say what they used: no change is taken for useless.
+#[test]
+fn watched_tests_that_exit() {
+    let lib = |n: i32| format!("pub fn code() -> i32 {{ {n} }}\n#[test] fn one() {{ std::process::exit(code()) }}\n");
+    let p = Sample::new("test-watch-exit", &[("Cargo.toml", &alone("sample", "")), ("src/lib.rs", &lib(3))]);
+    let w = Watch::new(&p, &[]);
+    w.until(": failed, in");
+    for (n, end) in [(0, ": ok, in"), (4, ": failed, in")] {
+        std::thread::sleep(Duration::from_millis(500));
+        p.write("src/lib.rs", &lib(n));
+        let all = w.until("unit tests of src/lib.rs: ");
+        assert!(all.contains(end), "{all}");
+    }
+}
+
+/// Each target of the workspace follows the changes, and only those that use the new code run again.
+#[test]
+fn a_watched_workspace() {
+    let p = workspace("test-watch-workspace");
+    let base = |n: u32| {
+        format!(
+            "pub fn seen_as_test() -> bool {{ {n} == 0 }}\npub fn other() {{}}\n#[test] fn base() {{ assert!(!seen_as_test()) }}\n"
+        )
+    };
+    p.write("base/src/lib.rs", &base(1));
+    let w = Watch::new(&p, &["--workspace", "--exclude", "right"]);
+    let ends = |n: usize| -> Vec<String> {
+        let all: String = (0..n).map(|_| w.until(", in ")).collect();
+        let mut v: Vec<String> = all
+            .lines()
+            .filter(|l| l.contains(", in ") && l.contains(": "))
+            .filter_map(|l| l.strip_prefix("[kaochbuan] ")?.split(", in ").next().map(str::to_owned))
+            .filter(|l| l.ends_with(": ok") || l.ends_with(": failed"))
+            .collect();
+        v.sort();
+        v
+    };
+    let (lib, out) = (|k: &str, r: &str| format!("{k}: unit tests of src/lib.rs: {r}"), "left: tests/outside.rs: ok");
+    assert_eq!(ends(3), [lib("base", "ok"), out.to_owned(), lib("left", "ok")]);
+    std::thread::sleep(Duration::from_secs(2));
+    p.write("base/src/lib.rs", &base(0));
+    // Those of `left/tests` do not use this function: they can run again, but not fail.
+    let mut all = String::new();
+    while !(all.contains(&lib("base", "failed")) && all.contains(&lib("left", "failed"))) {
+        all += &w.until(": failed, in");
+    }
+    assert!(!all.contains("outside.rs: failed"), "{all}");
 }

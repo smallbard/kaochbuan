@@ -12,17 +12,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use hir::Crate;
 use hir_def::FunctionId;
 use ide_db::RootDatabase;
 use kaochbuan::{Machine, depend::Delta, harness, project::Front, reload::Edit};
 
-use super::{FAILED, Target, collect, entry, execute, settle_in};
+use super::{FAILED, Loaded, Needs, Target, collect, entry, fresh, room, settle_in};
 use crate::{Options, Reloader, Shared};
 
 /// Exit code of the process of a target that cannot go on.
 const AGAIN: i32 = 113;
+/// Memory that the process of a target ends up having for itself, in bytes.
+const EACH: u64 = 400 << 20;
 /// Between two looks at the sources while tests run.
 const TICK: Duration = Duration::from_millis(3);
 
@@ -50,15 +52,19 @@ fn scratch() -> anyhow::Result<File> {
 }
 
 /// Starts a process for each target, and waits for them. They run their tests one after the other.
-pub fn all(o: &Options, mut front: Front, targets: Vec<(Target, Crate)>) -> anyhow::Result<i32> {
+pub(super) fn all(o: &Options, loaded: Loaded, targets: Vec<(Target, Crate)>) -> anyhow::Result<i32> {
+    if targets.len() > 1 && !room(targets.len() as u64 * EACH) {
+        bail!("not enough memory to follow {} targets: choose packages with `-p`", targets.len());
+    }
     let turn = scratch()?;
     let mut pids = vec![];
     for (t, k) in &targets {
         match unsafe { libc::fork() } {
             0 => {
                 die_with_parent();
+                crate::memory::separate();
                 FOLLOWS.store(true, Relaxed);
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow(o, front, *k, t, &turn)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow(o, loaded, *k, t, &turn)));
                 if let Ok(Err(e)) = r {
                     eprintln!("Error: {}: {e:?}", t.title());
                 }
@@ -69,8 +75,11 @@ pub fn all(o: &Options, mut front: Front, targets: Vec<(Target, Crate)>) -> anyh
         }
     }
     // Their copy is enough.
-    front = Front::default();
-    drop(front);
+    unsafe {
+        // The machine refers to the project: it goes first.
+        drop(Box::from_raw(loaded.vm));
+        drop(Box::from_raw(loaded.front));
+    }
     while !pids.is_empty() {
         let mut st = 0;
         let pid = unsafe { libc::waitpid(-1, &mut st, 0) };
@@ -115,15 +124,10 @@ struct Run {
     /// What it had to translate or compile.
     used: File,
 }
-/// Functions that a run used, and those that became machine code. A run leaves nothing of its own work: with this, the
-/// process of the target does it again once and for all.
-struct Needs {
-    used: HashSet<u64>,
-    hot: HashSet<u64>,
-}
 enum End {
     Running,
-    /// Its exit code, and what this process does not have yet.
+    /// Its exit code, and what this process does not have yet: empty if it has all, `None` if the tests ended the process
+    /// before it could say it.
     Code(i32, Option<Needs>),
     Signal(i32),
 }
@@ -135,25 +139,11 @@ impl Run {
             0 => {
                 die_with_parent();
                 FOLLOWS.store(false, Relaxed);
-                struct Vm(&'static Machine<'static>);
-                unsafe impl Send for Vm {}
-                let (vm, args, before) = (Vm(vm), args.to_vec(), vm.work());
-                // A fresh stack.
-                let r = kaochbuan::deep_thread("main").spawn(move || {
-                    let vm = vm;
-                    let code = execute(vm.0, main, &args).unwrap_or_else(|e| {
-                        eprintln!("Error: {e:?}");
-                        FAILED
-                    });
-                    if vm.0.work() != before {
-                        let (all, hot) = (vm.0.used(), vm.0.hot());
-                        let n = [all.len() as u64];
-                        let all: Vec<u8> = n.iter().chain(&all).chain(&hot).flat_map(|n| n.to_ne_bytes()).collect();
-                        let _ = used.write_all(&all);
-                    }
-                    code
-                });
-                std::process::exit(r.ok().and_then(|t| t.join().ok()).unwrap_or(FAILED))
+                let (args, before) = (args.to_vec(), vm.work());
+                let code = fresh(vm, main, args);
+                let needs = if vm.work() == before { Needs::default() } else { Needs::of(vm) };
+                let _ = used.write_all(&needs.bytes());
+                std::process::exit(code)
             }
             -1 => Err(error()),
             pid => match unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 } {
@@ -175,12 +165,7 @@ impl Run {
         let mut b = vec![];
         let _ = self.used.rewind();
         let _ = self.used.read_to_end(&mut b);
-        let all: Vec<u64> = b.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect();
-        let needs = all
-            .split_first()
-            .and_then(|(n, all)| all.split_at_checked(*n as usize))
-            .map(|(used, hot)| Needs { used: used.iter().copied().collect(), hot: hot.iter().copied().collect() });
-        End::Code(libc::WEXITSTATUS(st), needs)
+        End::Code(libc::WEXITSTATUS(st), Needs::read(&b))
     }
     fn reap(&self) -> i32 {
         let mut st = 0;
@@ -330,20 +315,20 @@ impl Follower<'_> {
 }
 
 /// In the process of this target: runs its tests, again after each modification that they can see. Only returns an error.
-fn follow(o: &Options, front: Front, k: Crate, t: &Target, turn: &File) -> anyhow::Result<()> {
-    settle_in(&front.db, k, t)?;
-    let front = Box::into_raw(Box::new(front));
-    // Nothing else refers to the database yet.
-    let db = unsafe { &mut (*front).db };
-    harness::enable(db, k.into());
-    let tests = hir::attach_db(&*db, || collect(db, k));
-    let own = tests.is_empty() && hir::attach_db(&*db, || entry(db, k, t, false)).is_some();
-    let text = if own { String::new() } else { super::harness(&tests) };
-    let root = harness::append(db, k.into(), &text);
-    // From now on, it changes only through the machine, which never runs anything here.
-    let db: *mut RootDatabase = db;
+fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> anyhow::Result<()> {
+    let Loaded { front, vm } = loaded;
+    settle_in(unsafe { &(*front).db }, k, t)?;
+    let (mut tests, mut own) = (vec![], false);
+    let root = unsafe {
+        loaded.become_tests(o, k, |db| {
+            tests = collect(db, k);
+            own = tests.is_empty() && entry(db, k, t, false).is_some();
+            if own { String::new() } else { super::harness(&tests) }
+        })
+    };
+    // From now on, the database changes only through the machine, which never runs anything here.
+    let db: *mut RootDatabase = unsafe { &raw mut (*front).db };
     let shared: &'static RootDatabase = unsafe { &*db };
-    let vm = Box::into_raw(Machine::new(shared, k.into()).with_libs(&o.project).live());
     let main = hir::attach_db(shared, || entry(shared, k, t, !own));
     let mut f = Follower { o, t, k, front, vm, root, tests, own, main, whole: false };
     let both = Shared(vm, db);
@@ -374,8 +359,8 @@ fn follow(o: &Options, front: Front, k: Crate, t: &Target, turn: &File) -> anyho
             let since = due.take().map_or_default(|d| d.elapsed());
             let said = match end {
                 End::Code(c, needs) => {
-                    f.whole = needs.is_none();
-                    if needs.is_some() {
+                    f.whole = needs.as_ref().is_some_and(|n| n.used.is_empty());
+                    if needs.is_some() && !f.whole {
                         (missing, tried) = (needs, HashSet::new());
                     }
                     if c == 0 { "ok".to_owned() } else { "failed".to_owned() }
@@ -414,10 +399,7 @@ fn follow(o: &Options, front: Front, k: Crate, t: &Target, turn: &File) -> anyho
         } else if running.is_none()
             && due.is_none()
             && let (Some(needs), Some(main)) = (&missing, f.main)
-            && f.vm().prepare(main, STEP, &needs.used, &mut tried)
-            && f.vm().heat(&needs.hot, STEP)
-            // The compilation can reach functions that the first pass did not see.
-            && f.vm().prepare(main, STEP, &needs.used, &mut tried)
+            && needs.meet(f.vm(), main, &mut tried, STEP)
         {
             let have: HashSet<u64> = f.vm().used().into_iter().collect();
             f.whole = needs.used.is_subset(&have);

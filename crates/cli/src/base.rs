@@ -358,12 +358,12 @@ impl World {
         Some(std::fs::read(self.profile_path()).ok()?.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect())
     }
     fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool {
-        unsafe { (*self.vm).prepare(self.main, budget, &self.profile().unwrap_or_default(), tried) }
+        unsafe { (*self.vm).prepare(self.main, budget, Some(&self.profile().unwrap_or_default()), tried) }
     }
 }
 
 /// Functions noted at most for a program.
-const PROFILE_MAX: usize = 1 << 20;
+pub const PROFILE_MAX: usize = 1 << 20;
 /// Notes what the program of this session used.
 struct Profile {
     vm: *const Machine<'static>,

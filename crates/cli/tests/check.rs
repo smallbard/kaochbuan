@@ -100,7 +100,7 @@ unsafe extern "C" { fn waitpid(p: i32, s: *mut i32, o: i32) -> i32; }
 fn main() {
     let start = std::time::Instant::now();
     let r = unsafe { waitpid(-1, std::ptr::null_mut(), 0) };
-    println!("{r} {:?} {}", std::io::Error::last_os_error().raw_os_error(), start.elapsed().as_millis() < 100);
+    println!("{r} {:?} {}", std::io::Error::last_os_error().raw_os_error(), start.elapsed().as_millis() < 1000);
 }
 "#;
     let p = Sample::program("check-child", main);

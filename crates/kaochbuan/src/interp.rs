@@ -92,6 +92,8 @@ pub struct Machine<'db> {
     /// The program can be reloaded: its code is not inlined in the callers, and a translation
     /// error becomes a panic instead of stopping the machine.
     pub live: bool,
+    /// An error of the machine in a thread stops the program, even if it can be reloaded: tests would wait for the thread.
+    pub strict: Cell<bool>,
     /// Translated ahead of time, without the C libraries: a failure must not be recorded.
     pub(crate) preparing: Cell<bool>,
     /// C symbols looked up in vain during that time.
@@ -178,6 +180,7 @@ impl<'db> Machine<'db> {
             optimize: std::env::var_os("KAO_NO_OPT").is_none() && std::env::var_os("KAO_TRACE").is_none(),
             hot: (HOT_CALL, HOT_LOOP),
             live: false,
+            strict: Default::default(),
             preparing: Default::default(),
             lacking: Default::default(),
             noting: Default::default(),

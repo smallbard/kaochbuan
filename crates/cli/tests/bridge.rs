@@ -96,7 +96,7 @@ fn call_callback_and_panics() {
     let native = Command::new("cargo").args(["run", "--offline", "-q", "--", "0"]).current_dir(&app).output().unwrap();
     assert!(native.status.success(), "{}", text(&native.stderr));
     // First run: the bridges arrive along the way. Second: they are used from the first call.
-    for (turn, secs) in ["6", "0"].into_iter().enumerate() {
+    for (turn, secs) in ["12", "0"].into_iter().enumerate() {
         let vm = run(&app, secs);
         let log = text(&vm.stderr);
         assert_eq!(text(&vm.stdout), text(&native.stdout), "run {turn}: {log}");

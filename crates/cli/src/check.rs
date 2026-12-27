@@ -60,11 +60,12 @@ fn open(o: &Options) -> std::io::Result<UnixStream> {
     let (link, theirs) = UnixStream::pair()?;
     let mut c = Command::new("/proc/self/exe");
     c.arg0("kaochbuan").arg("checker").arg(&o.project);
-    for (on, option) in [(!o.watch, "once"), (o.quiet, "quiet"), (o.full_errors, "full"), (o.tests, "tests")] {
+    for (on, option) in [(!o.watch, "once"), (o.quiet, "quiet"), (o.full_errors, "full")] {
         if on {
             c.arg(option);
         }
     }
+    c.arg("--").args(&o.checked);
     // This child only starts the checker, and ends at once.
     c.stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).status()?;
     Ok(link)
@@ -124,6 +125,7 @@ enum Event {
 /// The checker.
 pub fn main(args: &[String]) -> anyhow::Result<()> {
     let Some((project, options)) = args.split_first() else { bail!("no project") };
+    let (options, checked) = options.split_at(options.iter().position(|o| o == "--").unwrap_or(options.len()));
     let has = |o: &str| options.iter().any(|x| x == o);
     // The program is no longer our parent. No other thread is running yet.
     match unsafe { libc::fork() } {
@@ -172,7 +174,7 @@ pub fn main(args: &[String]) -> anyhow::Result<()> {
             None => {
                 due = None;
                 number += 1;
-                match cargo(project.as_ref(), has("full"), has("tests"), number, &tx) {
+                match cargo(project.as_ref(), has("full"), checked.get(1..).unwrap_or_default(), number, &tx) {
                     Ok(c) => running = Some(c),
                     Err(e) => {
                         eprintln!("[kaochbuan] cargo check: cannot start: {e}");
@@ -198,7 +200,7 @@ fn stop(running: &mut Option<Child>) {
         let _ = c.wait();
     }
 }
-fn cargo(project: &Path, full: bool, tests: bool, number: u64, tx: &Sender<Event>) -> std::io::Result<Child> {
+fn cargo(project: &Path, full: bool, checked: &[String], number: u64, tx: &Sender<Event>) -> std::io::Result<Child> {
     let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let format = match (full, color) {
         (true, false) => "json",
@@ -208,7 +210,7 @@ fn cargo(project: &Path, full: bool, tests: bool, number: u64, tx: &Sender<Event
     };
     let mut c = Command::new("cargo")
         .args(["check", "--quiet", "--message-format", format])
-        .args(tests.then_some("--tests"))
+        .args(checked)
         .current_dir(project)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

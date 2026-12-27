@@ -41,8 +41,8 @@ pub struct Options {
     eco: bool,
     service: bool,
     natives: Vec<String>,
-    /// Also checks the code of the tests.
-    tests: bool,
+    /// Options of `cargo check`: what is checked.
+    checked: Vec<String>,
 }
 impl Options {
     fn new(watch: bool) -> Options {
@@ -57,13 +57,13 @@ impl Options {
             eco: false,
             service: false,
             natives: vec![],
-            tests: false,
+            checked: vec![],
         }
     }
 }
 
 fn options(a: &[String]) -> anyhow::Result<Options> {
-    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan test [<filter>] [-- <options of libtest>]\n       kaochbuan list|stop|clean";
+    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan test [--workspace | -p <package>] [<filter>] [-- <options of libtest>]\n       kaochbuan list|stop|clean";
     let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() {
         Some("run") => false,

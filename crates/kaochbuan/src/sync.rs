@@ -302,7 +302,7 @@ extern "C" fn start(s: *mut Start) -> *mut u8 {
     let s = unsafe { Box::from_raw(s) };
     let m = s.machine.get();
     let r = (s.f)(s.arg);
-    report(!m.live);
+    report(!m.live || m.strict.get());
     m.finish_thread();
     m.threads.fetch_sub(1, SeqCst);
     r

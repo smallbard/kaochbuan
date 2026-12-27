@@ -317,13 +317,14 @@ impl<'db> Machine<'db> {
         self.locked(|| asked.iter().for_each(|c| self.compile_alone(c)));
         done
     }
-    /// Translates ahead of time the functions of `wanted`, for about `budget`. True when nothing remains.
+    /// Translates ahead of time the functions of `wanted`, or all those that `main` can reach, for about `budget`. True
+    /// when nothing remains.
     /// Only runs constants. `tried`: what has already been seen, failures included: those will be tried again at the call.
     pub fn prepare(
         &self,
         main: FunctionId,
         budget: Duration,
-        wanted: &HashSet<u64>,
+        wanted: Option<&HashSet<u64>>,
         tried: &mut HashSet<usize>,
     ) -> bool {
         let end = Instant::now() + budget;
@@ -369,7 +370,7 @@ impl<'db> Machine<'db> {
                         break 'all false;
                     }
                     tried.insert(e as *const _ as usize);
-                    if !wanted.contains(&prints.inst(&e.inst)) {
+                    if wanted.is_some_and(|w| !w.contains(&prints.inst(&e.inst))) {
                         continue;
                     }
                     let _ = self.code(e);

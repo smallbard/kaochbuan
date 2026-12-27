@@ -11,7 +11,7 @@ pub mod depend;
 mod elaborate;
 mod fast;
 mod ffi;
-mod find;
+pub mod find;
 pub mod harness;
 pub mod il;
 mod interp;
