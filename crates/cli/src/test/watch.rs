@@ -25,6 +25,8 @@ use crate::{Options, Reloader, Shared};
 const AGAIN: i32 = 113;
 /// Memory that the process of a target ends up having for itself, in bytes.
 const EACH: u64 = 400 << 20;
+/// Memory that must remain besides. Less than what a run of a workspace leaves: `--watch` can start while there is one.
+const SPARE: u64 = 1 << 30;
 /// Between two looks at the sources while tests run.
 const TICK: Duration = Duration::from_millis(3);
 
@@ -53,7 +55,7 @@ fn scratch() -> anyhow::Result<File> {
 
 /// Starts a process for each target, and waits for them. They run their tests one after the other.
 pub(super) fn all(o: &Options, loaded: Loaded, targets: Vec<(Target, Crate)>) -> anyhow::Result<i32> {
-    if targets.len() > 1 && !room(targets.len() as u64 * EACH) {
+    if targets.len() > 1 && !room(targets.len() as u64 * EACH + SPARE) {
         bail!("not enough memory to follow {} targets: choose packages with `-p`", targets.len());
     }
     let turn = scratch()?;

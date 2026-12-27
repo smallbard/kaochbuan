@@ -616,7 +616,7 @@ fn each(o: &Options, loaded: Loaded, all: &[(Target, Crate)], fail_fast: bool) -
     let ahead = std::thread::available_parallelism().map_or(1, |n| n.get()).min(AHEAD);
     let (mut ready, mut failed) = (VecDeque::<Apart>::new(), vec![]);
     for (i, (t, _)) in all.iter().enumerate() {
-        while i + ready.len() < all.len() && (ready.is_empty() || ready.len() < ahead && room(0)) {
+        while i + ready.len() < all.len() && (ready.is_empty() || ready.len() < ahead && room(SPARE)) {
             let (t, k) = &all[i + ready.len()];
             let (turn, theirs) = UnixStream::pair()?;
             match unsafe { libc::fork() } {
@@ -660,12 +660,12 @@ const AHEAD: usize = 8;
 /// Memory that must remain, in bytes, to get another one ready.
 const SPARE: u64 = 4 << 30;
 
-/// Is there room for `bytes` more?
+/// Are there at least `bytes` of memory left?
 fn room(bytes: u64) -> bool {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let free =
         info.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-    free.is_none_or(|kb| kb * 1024 > SPARE + bytes)
+    free.is_none_or(|kb| kb * 1024 > bytes)
 }
 
 /// The targets to run with their crate, and what is left out, with the reason.
