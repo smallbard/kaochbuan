@@ -350,9 +350,19 @@ impl<'db> Machine<'db> {
             Key::Closure(c) => Root::Closure(c),
             Key::Inline(o, e, r) => Root::Inline(o, e, r),
         };
-        let b = Rc::new(lower::lower(self.cx.db, &root));
+        let mut b = lower::lower(self.cx.db, &root);
+        if let Ok(b) = &mut b {
+            b.shrink();
+        }
+        let b = Rc::new(b);
         self.bodies.borrow_mut().insert(k, b.clone());
         b
+    }
+    /// Function of a library. Its IL is of no use once translated, if it is not generic: a reload compares only the bodies of
+    /// the workspace, and `body` can compute it again.
+    fn is_foreign(&self, k: Key<'db>) -> bool {
+        let Key::Item(InferBodyId::DefWithBodyId(DefWithBodyId::FunctionId(f))) = k else { return false };
+        !f.krate(self.cx.db).data(self.cx.db).origin.is_local()
     }
     pub fn code(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         if let Some(c) = e.code.get() {
@@ -395,6 +405,11 @@ impl<'db> Machine<'db> {
                         Ok(b) => generate(self, e.inst, b, ga, name.clone()),
                         Err(m) => Err(m.clone()),
                     }
+                    .inspect(|_| {
+                        if ga.is_empty() && self.is_foreign(k) {
+                            self.bodies.borrow_mut().remove(&k);
+                        }
+                    })
                 }
             }
         }
@@ -403,6 +418,8 @@ impl<'db> Machine<'db> {
         if self.lacking.get() != lacking {
             return Err(format!("{name}: C libraries not loaded yet"));
         }
+        let mut c = c;
+        c.shrink();
         let c: &'db Code<'db> = Box::leak(Box::new(c));
         c.entry.set(Some(e));
         e.code.set(Some(c));
@@ -543,7 +560,11 @@ impl<'db> Machine<'db> {
         }
         ir.inline(&|e| self.editable(&e.inst));
         ir.optimize(c.ret);
-        let n: &'db Code<'db> = Box::leak(Box::new(ir.emit(c)));
+        let n: &'db Code<'db> = {
+            let mut n = ir.emit(c);
+            n.shrink();
+            Box::leak(Box::new(n))
+        };
         // `KAO_CODE=name`: code before and after optimization.
         if std::env::var("KAO_CODE").is_ok_and(|v| v == c.name) {
             for (title, c) in [("base", c), ("optimized", n)] {
@@ -1268,7 +1289,7 @@ pub unsafe fn pure(op: &Op<'_>, base: *mut u8) {
                 let d = lp(d, base).0;
                 match s {
                     Val::P(s) => std::ptr::copy(lp(s, base).0, d, *n),
-                    Val::C(c) => std::ptr::copy(c as *const u128 as *const u8, d, (*n).min(16)),
+                    Val::C(c) => std::ptr::copy(c as *const Bits as *const u8, d, (*n).min(16)),
                     Val::M(p) => std::ptr::copy(*p, d, *n),
                 }
             }
@@ -1380,7 +1401,7 @@ pub unsafe fn native(f: &crate::intrinsics::NativeFn, args: &[Val], d: &Lp, base
 unsafe fn lp(p: &Lp, base: *mut u8) -> (*mut u8, usize) {
     unsafe {
         let (mut a, mut m) = (base.add(p.base as usize), 0usize);
-        for s in &p.steps {
+        for s in p.steps.iter() {
             match *s {
                 Step::Off(o) => a = a.wrapping_add(o),
                 Step::Deref => a = (a as *const *mut u8).read_unaligned(),
@@ -1408,7 +1429,7 @@ unsafe fn src(v: &Val, base: *mut u8, c: &mut u128) -> *const u8 {
     match v {
         Val::P(p) => unsafe { lp(p, base).0 },
         Val::C(x) => {
-            *c = *x;
+            *c = x.get();
             c as *const u128 as *const u8
         }
         Val::M(p) => *p,
@@ -1417,7 +1438,7 @@ unsafe fn src(v: &Val, base: *mut u8, c: &mut u128) -> *const u8 {
 #[inline(always)]
 unsafe fn rd(v: &Val, base: *mut u8, n: u8) -> u128 {
     match v {
-        Val::C(c) => *c,
+        Val::C(c) => c.get(),
         Val::P(p) => unsafe { load(lp(p, base).0, n) },
         Val::M(p) => unsafe { load(*p, n) },
     }

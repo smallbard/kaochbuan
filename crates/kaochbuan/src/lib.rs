@@ -35,7 +35,9 @@ mod shims;
 pub mod signal;
 mod simd;
 mod source;
+mod steps;
 mod sync;
+pub mod texts;
 mod ty;
 
 pub use interp::{Fault, Machine, trapped};

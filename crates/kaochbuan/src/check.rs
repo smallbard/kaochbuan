@@ -55,7 +55,7 @@ impl<'db> Names<'_, 'db> {
     fn val(&mut self, v: &Val, h: &mut DefaultHasher) {
         match v {
             Val::P(p) => self.lp(p, h),
-            Val::C(c) => self.number(*c, h),
+            Val::C(c) => self.number(c.get(), h),
             Val::M(p) => {
                 'm'.hash(h);
                 self.number(*p as usize as u128, h);

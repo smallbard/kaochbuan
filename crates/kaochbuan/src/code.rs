@@ -30,13 +30,31 @@ use crate::{
     ty::Cx,
 };
 
+pub use crate::steps::Steps;
+
 pub const NONE: u32 = u32::MAX;
 
 /// Memory access: base in the frame, then steps.
 #[derive(Clone, PartialEq)]
 pub struct Lp {
     pub base: u32,
-    pub steps: Box<[Step]>,
+    pub steps: Steps,
+}
+/// Constant of 16 bytes. Aligned on 8 bytes, unlike `u128`, so as not to make every instruction bigger.
+#[derive(Clone, Copy, PartialEq, Hash)]
+#[repr(transparent)]
+pub struct Bits([u64; 2]);
+impl Bits {
+    #[inline(always)]
+    pub fn get(&self) -> u128 {
+        self.0[0] as u128 | (self.0[1] as u128) << 64
+    }
+}
+impl Val {
+    #[inline(always)]
+    pub fn c(v: u128) -> Val {
+        Val::C(Bits([v as u64, (v >> 64) as u64]))
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
@@ -62,7 +80,7 @@ pub enum Step {
 #[derive(Clone)]
 pub enum Val {
     P(Lp),
-    C(u128),
+    C(Bits),
     M(*const u8),
 }
 
@@ -247,7 +265,7 @@ pub enum Op<'db> {
         unwind: u32,
     },
     CallPtr {
-        f: Val,
+        f: Box<Val>,
         args: Box<[Val]>,
         sizes: Box<[u32]>,
         d: Lp,
@@ -453,6 +471,9 @@ impl<'db> Seen<'db> {
     }
 }
 
+/// There are hundreds of thousands of instructions, kept as long as the process.
+const _: () = assert!(size_of::<Op<'_>>() <= 96);
+
 #[derive(Default)]
 pub struct Code<'db> {
     /// The frame must outlive the call.
@@ -496,6 +517,15 @@ pub enum Jit<'db> {
 }
 
 impl Code<'_> {
+    /// Gives back the spare room of the lists: a code is never freed, and no longer grows.
+    pub fn shrink(&mut self) {
+        self.ops.shrink_to_fit();
+        self.args.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.locals.shrink_to_fit();
+        self.osr.shrink_to_fit();
+        self.inlined.shrink_to_fit();
+    }
     /// Summary of the place of the arguments and the result in the frame.
     pub fn shape(&self) -> u64 {
         shape(&self.args, self.ret)
@@ -965,11 +995,11 @@ impl<'db> Gen<'_, 'db> {
                 let t = self.cx.subst(*t, self.ga);
                 (
                     match c {
-                        Const::Bits(b) => Val::C(trunc(*b, self.cx.size(t)?.min(16) as u8)),
-                        Const::Zst => Val::C(0),
+                        Const::Bits(b) => Val::c(trunc(*b, self.cx.size(t)?.min(16) as u8)),
+                        Const::Zst => Val::c(0),
                         Const::Str(s) => {
                             let (p, n) = (self.m.leak(s) as u128, s.len() as u128);
-                            if self.cx.size(t)? == 16 { Val::C(p | n << 64) } else { Val::C(p) }
+                            if self.cx.size(t)? == 16 { Val::c(p | n << 64) } else { Val::c(p) }
                         }
                         Const::Item(c, a) => {
                             let (c, a) = lookup_impl_const(
@@ -981,11 +1011,11 @@ impl<'db> Gen<'_, 'db> {
                             Val::M(self.m.constant(Inst::Const(c, self.cx.norm(a)))?)
                         }
                         Const::Static(s) if StaticSignature::of(self.cx.db, *s).flags.contains(StaticFlags::EXTERN) => {
-                            Val::C(self.m.extern_static(*s)? as u128)
+                            Val::c(self.m.extern_static(*s)? as u128)
                         }
-                        Const::Static(s) => Val::C(self.m.constant(Inst::Static(*s))? as u128),
+                        Const::Static(s) => Val::c(self.m.constant(Inst::Static(*s))? as u128),
                         Const::Inline(o, e) => Val::M(self.m.constant(Inst::Inline(*o, *e, false, self.ga))?),
-                        Const::Promoted(o, e) => Val::C(self.m.constant(Inst::Inline(*o, *e, true, self.ga))? as u128),
+                        Const::Promoted(o, e) => Val::c(self.m.constant(Inst::Inline(*o, *e, true, self.ga))? as u128),
                         Const::Offset(t, names) => {
                             let (mut t, mut off) = (self.cx.subst(*t, self.ga), 0);
                             for n in names {
@@ -1013,13 +1043,13 @@ impl<'db> Gen<'_, 'db> {
                                 off += self.field_off(t, None, i)?;
                                 t = next;
                             }
-                            Val::C(off as u128)
+                            Val::c(off as u128)
                         }
                         Const::Param(c) => {
                             let c = self.cx.subst(*c, self.ga);
                             match c.kind() {
-                                ConstKind::Value(v) => Val::C(v.value.inner().to_leaf().to_bits_unchecked()),
-                                _ => Val::C(self.cx.len(c)? as u128),
+                                ConstKind::Value(v) => Val::c(v.value.inner().to_leaf().to_bits_unchecked()),
+                                _ => Val::c(self.cx.len(c)? as u128),
                             }
                         }
                     },
@@ -1110,7 +1140,7 @@ impl<'db> Gen<'_, 'db> {
                         self.ops.push(Op::Copy { d: Self::at(&d, at + self.field_off(up, None, i as u32)?), s, n });
                     }
                 }
-                Op::Copy { d: Self::at(&d, self.field_off(dt, None, STATE)?), s: Val::C(0), n: 4 }
+                Op::Copy { d: Self::at(&d, self.field_off(dt, None, STATE)?), s: Val::c(0), n: 4 }
             }
             Rvalue::Aggregate(v, os) => {
                 let variant = match v {
@@ -1176,7 +1206,7 @@ impl<'db> Gen<'_, 'db> {
                             To::Inst(i) => i,
                             To::Native(f, _) => {
                                 let p = self.symbol(f)?;
-                                self.ops.push(Op::Copy { d, s: Val::C(p as u128), n: 8 });
+                                self.ops.push(Op::Copy { d, s: Val::c(p as u128), n: 8 });
                                 return Ok(());
                             }
                             _ => bail!("pointer to a virtual function"),
@@ -1189,7 +1219,7 @@ impl<'db> Gen<'_, 'db> {
                 };
                 {
                     let p = self.m.pointer(self.m.entry(e), || crate::ffi::sig_of(self.cx, to));
-                    Op::Copy { d, s: Val::C(p as u128), n: 8 }
+                    Op::Copy { d, s: Val::c(p as u128), n: 8 }
                 }
             }
             Cast::Unsize => return self.unsize(d, to, a, from),
@@ -1311,7 +1341,7 @@ impl<'db> Gen<'_, 'db> {
                         let (f, t) = self.val(f)?;
                         let sig = std::rc::Rc::new(crate::ffi::sig_of(self.cx, t));
                         self.ops.push(Op::CallPtr {
-                            f,
+                            f: Box::new(f),
                             seen: Default::default(),
                             args,
                             sizes,
@@ -1352,7 +1382,7 @@ impl<'db> Gen<'_, 'db> {
                     To::Dyn => unreachable!(),
                     To::Panic(text) => {
                         let f = self.cx.it().lang_items().Panic.ok_or("core::panicking::panic not found")?;
-                        let s = Val::C(self.m.leak(text.as_bytes()) as u128 | (text.len() as u128) << 64);
+                        let s = Val::c(self.m.leak(text.as_bytes()) as u128 | (text.len() as u128) << 64);
                         self.call_fn(f, vec![(s, 16)], next, unwind, *at);
                         return Ok(());
                     }
@@ -1482,8 +1512,8 @@ impl<'db> Gen<'_, 'db> {
     fn location(&self, at: At) -> Val {
         match (self.caller, self.owner, at) {
             (Some(c), ..) => Val::P(Lp { base: c, steps: [].into() }),
-            (_, Some(o), Some(e)) => Val::C(self.m.location(o, e) as u128),
-            _ => Val::C(0),
+            (_, Some(o), Some(e)) => Val::c(self.m.location(o, e) as u128),
+            _ => Val::c(0),
         }
     }
     fn call_fn(&mut self, f: FunctionId, args: Vec<(Val, u32)>, next: u32, unwind: u32, at: At) {
@@ -1611,7 +1641,7 @@ impl std::fmt::Debug for Op<'_> {
 impl std::fmt::Debug for Lp {
     fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(o, "@{}", self.base)?;
-        for s in &self.steps {
+        for s in self.steps.iter() {
             write!(o, ".{s:?}")?;
         }
         Ok(())
@@ -1621,7 +1651,7 @@ impl std::fmt::Debug for Val {
     fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Val::P(p) => write!(o, "{p:?}"),
-            Val::C(c) => write!(o, "#{c:#x}"),
+            Val::C(c) => write!(o, "#{:#x}", c.get()),
             Val::M(p) => write!(o, "*{p:p}"),
         }
     }

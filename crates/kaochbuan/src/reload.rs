@@ -697,9 +697,7 @@ impl<'db> Machine<'db> {
             })
             .is_some();
         if done {
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            crate::memory::trim();
         }
         done
     }

@@ -41,9 +41,14 @@ pub fn resolve(db: &mut RootDatabase, bin: Option<&str>) {
 }
 fn forget(db: &mut RootDatabase) {
     salsa::Database::synthetic_write(db, salsa::Durability::LOW);
+    trim();
+}
+/// Gives back to the system what it can take.
+pub(crate) fn trim() {
     unsafe {
         libc::malloc_trim(0);
     }
+    crate::texts::release();
 }
 
 /// Cleanup during translation, with `--eco`.

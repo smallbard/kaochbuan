@@ -3,6 +3,8 @@
 //! A session shares the memory of its base as long as it does not write to it. But `malloc` would fill the holes there,
 //! a bit everywhere, and each small block would copy a 4 KB page. The small blocks of a session therefore go to an area
 //! of its own, and those of the base are never freed: they cost nothing as long as they are not touched.
+//!
+//! The texts of the libraries also have their area: see `kaochbuan::texts`.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, UnsafeCell},
@@ -12,6 +14,8 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
+
+use kaochbuan::texts;
 
 /// Reserved address space, with no memory behind it as long as it is not used.
 const ZONE: usize = 256 << 30;
@@ -165,6 +169,7 @@ pub fn trim() {
         libc::munmap(free, bytes);
         libc::malloc_trim(0);
     }
+    texts::release();
 }
 /// Size of the blocks of a class.
 fn size_of(c: usize) -> usize {
@@ -231,6 +236,9 @@ fn refill(l: &mut Local, c: usize, size: usize) -> *mut u8 {
 unsafe impl GlobalAlloc for Memory {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if let Some(p) = texts::alloc(&l) {
+            return p;
+        }
         if START.load(Relaxed) == 0 || !small(&l) {
             return unsafe { System.alloc(l) };
         }
@@ -247,6 +255,9 @@ unsafe impl GlobalAlloc for Memory {
     }
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if texts::has(p) {
+            return;
+        }
         let start = START.load(Relaxed);
         if start == 0 || !small(&l) {
             return unsafe { System.dealloc(p, l) };
@@ -278,7 +289,7 @@ unsafe impl GlobalAlloc for Memory {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         unsafe {
             let new = Layout::from_size_align_unchecked(n, l.align());
-            if START.load(Relaxed) == 0 || !small(&l) && !small(&new) {
+            if (START.load(Relaxed) == 0 || !small(&l) && !small(&new)) && !texts::has(p) {
                 return System.realloc(p, l, n);
             }
             if small(&l) && small(&new) && class(l.size()).0 == class(n).0 && mine(p, START.load(Relaxed)) {
@@ -296,6 +307,8 @@ unsafe impl GlobalAlloc for Memory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     #[test]
     fn classes() {
@@ -366,5 +379,40 @@ mod tests {
             libc::waitpid(pid, &mut st, 0);
         }
         assert_eq!(st, 0);
+    }
+    /// The texts go to a file, and what a session writes there does not reach its base.
+    #[test]
+    fn texts_on_the_disk() {
+        let all: Vec<String> = (0..3000).map(|i| format!("{i} ").repeat(i % 700)).collect();
+        for _ in 0..2 {
+            let load = texts::Loading::start();
+            let kept: Vec<Arc<str>> = all.iter().map(|t| load.text(t)).collect();
+            assert!(!texts::has(Box::leak(Box::new(1u8))));
+            drop(load);
+            let at = kept[1500].as_ptr() as usize;
+            assert!(kept.iter().all(|t| texts::has(t.as_ptr() as *mut u8)));
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let file = maps.lines().find(|l| {
+                let (from, to) = l.split(' ').next().unwrap().split_once('-').unwrap();
+                (usize::from_str_radix(from, 16).unwrap()..usize::from_str_radix(to, 16).unwrap()).contains(&at)
+            });
+            assert!(file.unwrap().contains("(deleted)"), "{file:?}");
+
+            let more = kept.clone();
+            texts::release();
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let same = kept.iter().zip(&all).all(|(a, b)| **a == **b);
+                // Never freed, even without any user left.
+                drop((kept, more));
+                unsafe { libc::_exit(!same as i32) }
+            }
+            let mut st = 0;
+            unsafe {
+                libc::waitpid(pid, &mut st, 0);
+            }
+            assert_eq!(st, 0);
+            assert!(kept.iter().zip(&all).all(|(a, b)| **a == **b && Arc::strong_count(a) == 2));
+        }
     }
 }

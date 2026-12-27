@@ -406,6 +406,7 @@ impl Front {
         let reading = lap();
 
         self.set_roots(&under(folders.source_root_config));
+        let texts = crate::texts::Loading::start();
         for (file, c) in changed {
             let text = match c.change {
                 vfs::Change::Create(t, _) | vfs::Change::Modify(t, _) => match t {
@@ -416,8 +417,15 @@ impl Front {
             };
             let db = &mut self.db;
             let library = db.source_root(db.file_source_root(file).source_root_id(db)).source_root(db).is_library;
-            db.set_file_text_with_durability(file, &text, if library { Durability::HIGH } else { Durability::LOW });
+            if library {
+                // `set_file_text` would copy the text elsewhere.
+                db.set_file_text_with_durability(file, "", Durability::HIGH);
+                db.file_text(file).set_text(db).with_durability(Durability::HIGH).to(texts.text(&text));
+            } else {
+                db.set_file_text_with_durability(file, &text, Durability::LOW);
+            }
         }
+        drop(texts);
         let server = match ws.find_sysroot_proc_macro_srv() {
             Some(Ok(p)) => {
                 Ok(std::sync::Arc::new(Server { path: p, env: config.extra_env, version: ws.toolchain.clone() }))

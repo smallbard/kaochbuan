@@ -1,6 +1,8 @@
 //! Tests on a small loaded project: conditional drops, `async` bodies cut in two, touch-ups of the sources.
 use hir_def::{DefWithBodyId, FunctionId, ModuleDefId, nameres::crate_def_map};
 
+use hir_ty::next_solver::GenericArgs;
+
 use crate::{Machine, coroutine, il::*, interp::Key, project, ty::name};
 
 const MAIN: &str = r#"
@@ -59,9 +61,21 @@ fn passes() {
     m.locked(|| {
         drops(&m, p.krate);
         futures(&m, p.krate);
+        kept_il(&m, p.krate);
     });
 }
 
+/// Once translated, a function of a library no longer needs its IL, unlike one of the workspace.
+fn kept_il(m: &Machine<'_>, krate: base_db::Crate) {
+    let path = ["panicking", "panic_const", "panic_const_add_overflow"];
+    let foreign = crate::find::function(m.cx.db, base_db::LangCrateOrigin::Core, &path).unwrap();
+    for (f, kept) in [(function(m, krate, "always"), true), (foreign, false)] {
+        let k = Key::Item(DefWithBodyId::FunctionId(f).into());
+        m.code(m.slot(Inst::Fn(f, GenericArgs::empty()))).map(|_| ()).unwrap();
+        assert_eq!(m.bodies.borrow().contains_key(&k), kept);
+        assert!(m.body(k).is_ok());
+    }
+}
 fn function(m: &Machine<'_>, krate: base_db::Crate, n: &str) -> FunctionId {
     let map = crate_def_map(m.cx.db, krate);
     match map[map.root].scope.get(&name(n)).take_values() {
