@@ -30,24 +30,25 @@ crate with rustc, then links the result into the running program.
     git clone --depth 1 --branch 15.1.0 https://github.com/BurntSushi/ripgrep /tmp/ripgrep
     python3 subsecond/compare.py /tmp/ripgrep /tmp/compare <path of dx>     # ~1 min, needs the Dioxus CLI
 
-The delay goes from the write of the file to the first run of the new code. Measured on 2026-12-26 with `dx` 0.7.12 and
+The delay goes from the write of the file to the first run of the new code. Measured on 2026-12-27 with `dx` 0.7.12 and
 Rust 1.101, on an idle 16-thread machine, after 30 searches in ripgrep's own `crates` folder. Each reload is the median
-of 10 modifications.
+of 10 modifications, and each figure the median of three runs.
 
 | ripgrep | kaochbuan | Subsecond |
 |---|---|---|
-| Modification in `main.rs` | **24 ms** | 438 ms |
-| Modification in the `searcher` crate | **18 ms** | 805 ms |
-| Very first reload | **53 ms** | 425 ms |
+| Modification in `main.rs` | **22 ms** | 428 ms |
+| Modification in the `searcher` crate | **17 ms** | 798 ms |
+| Very first reload | **51 ms** | 426 ms |
 | One search, once the code is hot (native release: 2.3 ms) | 77 ms | **12 ms** |
-| Very first search | 1,539 ms | **15 ms** |
-| Memory, tool and program | 1,032 MB | **225 MB** |
+| Very first search | 1,794 ms | **14 ms** |
+| Memory, tool and program | 656 MB | **225 MB** |
 
 - **Best case for both:** the modification changes one constant in a small function. Renames, type changes and large
   projects were not compared.
 - **Search is a weak point of the VM**, like all text processing: do not generalize the ratio of 6 with Subsecond, which
   runs native debug code. See the table of [ADR 0001](../docs/adr/0001-dedicated-il-from-rust-analyzer.md).
-- **Variations:** in another run, the first reload of kaochbuan took 72 ms and its memory was 857 MB.
+- **Variations:** over the three runs, the memory of kaochbuan went from 649 to 661 MB, and its very first search from 1,661
+  to 1,911 ms.
 - **Inner crates:** the documentation of Subsecond 0.7.10 says that only the crate of `main.rs` is patched. `dx` 0.7.12
   does patch `searcher`, by also recompiling the crates between it and `main.rs`.
 - **Beyond speed:** Subsecond needs calls to `subsecond::call` in the program, but supports many more platforms.
