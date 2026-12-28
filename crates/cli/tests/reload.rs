@@ -453,3 +453,45 @@ fn positions_follow_the_code() {
     l.save(&game.replace("const", "\nconst"));
     l.expect("1 src/game.rs:1 sample::game 3.");
 }
+
+/// A frame stays in the base code of `spin` while other calls optimize it, then the function changes. Once the new
+/// version was called `calls` times, the frame turns enough to ask for optimized code: it must finish on its own code,
+/// and leave the new version in place.
+fn an_old_frame_becomes_hot(name: &str, calls: u32) {
+    let main = r#"
+mod game;
+use std::{hint::black_box, sync::atomic::{AtomicBool, Ordering::SeqCst}, thread, time::Duration};
+static INSIDE: AtomicBool = AtomicBool::new(false);
+static GO: AtomicBool = AtomicBool::new(false);
+pub fn turn() { INSIDE.store(true, SeqCst); while !GO.load(SeqCst) { thread::sleep(Duration::from_millis(5)); } }
+fn main() {
+    // Through a pointer: a caller would keep a copy of the function.
+    let spin: fn(u32) -> u32 = black_box(game::spin);
+    let old = thread::spawn(move || spin(5000));
+    while !INSIDE.load(SeqCst) { thread::sleep(Duration::from_millis(5)); }
+    for _ in 0..100 { spin(1); }
+    println!("ready {}", spin(1));
+    while spin(1) == 1 { thread::sleep(Duration::from_millis(5)); }
+    for _ in 1..CALLS { spin(1); }
+    GO.store(true, SeqCst);
+    let old = old.join().unwrap();
+    println!("old frame {old}, new calls {}", spin(1));
+    loop { thread::sleep(Duration::from_millis(100)); }
+}
+"#;
+    let game = "pub fn spin(n: u32) -> u32 { let mut i = 0; while i < n { if n > 1 { crate::turn(); } i += 1; } 1 }";
+    let p = Live::start(name, &main.replace("CALLS", &calls.to_string()), game);
+    p.expect("ready 1");
+    p.save(&game.replace("} 1 }", "} 2 }"));
+    p.expect("old frame 1, new calls 2");
+}
+
+#[test]
+fn an_old_frame_does_not_bring_its_version_back() {
+    an_old_frame_becomes_hot("old-frame", 1);
+}
+
+#[test]
+fn an_old_frame_does_not_enter_the_new_version() {
+    an_old_frame_becomes_hot("old-frame-warm", 100);
+}

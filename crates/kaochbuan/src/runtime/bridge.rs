@@ -883,7 +883,7 @@ impl<'db> Bridge<'db> {
             entry: crate::codegen::shared::Shared::new(Some(e)),
             ..Default::default()
         }));
-        c.stale.set(true);
+        c.retire();
         e.code.set(Some(n));
         self.installed.set(self.installed.get() + 1);
         if std::env::var_os("KAO_BRIDGE_LOG").is_some() {

@@ -126,6 +126,7 @@ impl<'db> Machine<'db> {
         *j = Jit::No;
         let Some(e) = c.entry.get() else { return c.settled.set(true) };
         n.entry.set(Some(e));
+        n.origin.set(Some(c));
         // Can be called directly, if the arguments are where its callers have always put them.
         if e.shape.get().is_none_or(|s| s == n.shape()) {
             e.fix(&n);
@@ -201,6 +202,7 @@ impl<'db> Machine<'db> {
             self.tiers.optimized.set((n + 1, t + start.elapsed()));
         }
         n.entry.set(Some(e));
+        n.origin.set(Some(c));
         e.code.set(Some(n));
         n
     }

@@ -452,6 +452,8 @@ pub struct Code<'db> {
     /// Replaced by a reload: the active frames finish on it, without optimizing it.
     pub stale: Shared<bool>,
     pub entry: Shared<Option<&'db Entry<'db>>>,
+    /// The form from which this one was made: frames may still run it.
+    pub origin: Shared<Option<&'db Code<'db>>>,
     /// Optimized form before instruction selection, to inline it elsewhere. Absent: base code.
     pub opt: Option<Box<Ir<'db>>>,
     /// Where to resume a loop of the base code.
@@ -476,6 +478,18 @@ pub enum Jit<'db> {
     Pending(Box<Pending<'db>>),
 }
 
+impl<'db> Code<'db> {
+    /// Withdraws this code and the forms from which it was made: a frame that still runs one of them must neither
+    /// publish it again nor enter the version that replaces it.
+    pub fn retire(&self) {
+        self.stale.set(true);
+        let mut from = self.origin.get();
+        while let Some(c) = from {
+            c.stale.set(true);
+            from = c.origin.get();
+        }
+    }
+}
 impl Code<'_> {
     /// Gives back the spare room of the lists: a code is never freed, and no longer grows.
     pub fn shrink(&mut self) {

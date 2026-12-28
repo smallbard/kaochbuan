@@ -1137,7 +1137,7 @@ impl<'db> Machine<'db> {
             let hit = matches!(i, Inst::Fn(f, _) if diff.changed.contains(&InferBodyId::from(*f)));
             if hit || r.wide && self.inst_mentions(i, &workspace) {
                 if let Some(c) = e.code.replace(None) {
-                    c.stale.set(true);
+                    c.retire();
                     if hit {
                         again.push(*e);
                     }
@@ -1149,7 +1149,7 @@ impl<'db> Machine<'db> {
                 // The machine code contains its virtual targets: the next calls will have a new one.
                 if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) {
                     e.code.set(None);
-                    c.stale.set(true);
+                    c.retire();
                 }
             }
         }
@@ -1171,7 +1171,7 @@ impl<'db> Machine<'db> {
                 renewed.push(i);
             }
             match e.code.get() {
-                Some(c) => c.stale.set(true),
+                Some(c) => c.retire(),
                 // Never translated, and its source no longer exists: the old code can still call it.
                 None if matches!(i, Inst::Fn(f, _) if diff.gone.contains(&InferBodyId::from(f))) => e
                     .code
@@ -1267,7 +1267,7 @@ impl<'db> Machine<'db> {
             if let Some(c) = e.code.get()
                 && (!v.code(self, i) || c.opt.is_some() || !c.inlined.is_empty())
             {
-                c.stale.set(true);
+                c.retire();
                 e.code.set(None);
                 e.gives.set(None);
             }
