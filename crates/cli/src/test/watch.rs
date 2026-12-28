@@ -18,7 +18,7 @@ use hir_def::FunctionId;
 use ide_db::RootDatabase;
 use kaochbuan::{Machine, depend::Delta, harness, project::Front, reload::Edit};
 
-use super::{FAILED, Loaded, Needs, Target, collect, entry, for_harness, fresh, room, settle_in};
+use super::{FAILED, Loaded, Needs, Target, collect, entry, for_harness, fresh, profile, room, settle_in};
 use crate::{Options, Reloader, Shared};
 
 /// Exit code of the process of a target that cannot go on.
@@ -76,11 +76,13 @@ pub(super) fn all(o: &Options, loaded: Loaded, targets: Vec<(Target, Crate)>) ->
             pid => pids.push(pid),
         }
     }
-    // Their copy is enough.
-    unsafe {
-        // The machine refers to the project: it goes first.
-        drop(Box::from_raw(loaded.vm));
-        drop(Box::from_raw(loaded.front));
+    // Their copy is enough. A session has nothing to give back: it belongs to its base.
+    if !crate::memory::separated() {
+        unsafe {
+            // The machine refers to the project: it goes first.
+            drop(Box::from_raw(loaded.vm));
+            drop(Box::from_raw(loaded.front));
+        }
     }
     while !pids.is_empty() {
         let mut st = 0;
@@ -92,6 +94,8 @@ pub(super) fn all(o: &Options, loaded: Loaded, targets: Vec<(Target, Crate)>) ->
                     libc::kill(*p, libc::SIGKILL);
                 }
             }
+            // In a session, the client asks for the tests again.
+            crate::base::again("");
             return Err(std::process::Command::new(std::env::current_exe()?).args(std::env::args_os().skip(1)).exec())
                 .context("cannot restart");
         }
@@ -343,7 +347,7 @@ fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> any
     let before = hir::attach_db(shared, || unsafe { &*vm }.before_main(k.into()));
     let mut f = Follower { o, t, k, front, vm, root, tests, own, main, before, whole: false };
     let both = Shared(vm, db);
-    let workspace = std::fs::canonicalize(&f.front().workspace)?;
+    let workspace = std::fs::canonicalize(kaochbuan::project::real(&f.front().workspace))?;
     let first = main.context("the tests cannot be found again")?;
     let mut sources = Reloader::new(&workspace, &both, unsafe { &mut (*front).vfs }, first)?;
     let args = crate::argv(t.name.clone(), o)?;
@@ -352,6 +356,7 @@ fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> any
     // Since when the tests have to run, their process, and what remains to translate for the next one.
     let (mut due, mut running) = (Some(Instant::now()), None::<Run>);
     let (mut missing, mut tried, mut rehearsed) = (None::<Needs>, HashSet::new(), false);
+    let (path, mut noted) = (profile(t), false);
     loop {
         if (f.tests.is_empty() && !own || f.main.is_none()) && due.take().is_some() && !o.quiet {
             eprintln!("[kaochbuan] {}: no test; waiting for a change", t.title());
@@ -386,6 +391,11 @@ fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> any
                 eprintln!("[kaochbuan] {}: {said}, in {since:.1?}; waiting for a change", t.title());
             }
             turn.give();
+            // For the next launch, above all with the service: its base prepares them for all the worktrees.
+            if let Some(n) = missing.as_ref().filter(|_| !std::mem::replace(&mut noted, true)) {
+                let old = std::fs::read(&path).ok().and_then(|b| Needs::read(&b));
+                let _ = n.add(old, &path);
+            }
         }
         let busy = running.is_some() || missing.is_some();
         let within = if busy { Some(Duration::ZERO) } else { due.map(|_| TICK) };

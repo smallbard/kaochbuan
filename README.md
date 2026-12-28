@@ -113,7 +113,7 @@ functions that it awaits directly.
 
     kaochbuan run   [options] [<project>] [-- <arguments>]
     kaochbuan watch [options] [<project>] [-- <arguments>]
-    kaochbuan test  [--watch] [--workspace | -p <package>] [<filter>] [-- <options of libtest>]
+    kaochbuan test  [--watch] [--service] [--workspace | -p <package>] [<filter>] [-- <options of libtest>]
     kaochbuan list | stop | clean
 
 `<project>` is the current directory by default. `list` shows what the service keeps in memory, and `stop` stops it.
@@ -183,9 +183,10 @@ If this is harmless for a dependency, add `!` after its name to accept them; mos
 
 ### Shared service
 
-With `--service`, `run` and `watch` ask a service, started on demand, for a program that is already loaded and
+With `--service`, `run`, `watch` and `test` ask a service, started on demand, for a program that is already loaded and
 analyzed. Launching ripgrep again from the same worktree then takes 0.45 s instead of about 3 s, and its worktrees share
-most of their memory. This mode is on trial, and does not accept `--native` or `--eco`. See
+most of their memory. With `test --watch` in three worktrees of ruff, the second and the third are ready in 8 to 9 s
+instead of 19 to 21 s. This mode is on trial, and does not accept `--native` or `--eco`. See
 [ADR 0002](docs/adr/0002-central-service-and-fork-sessions.md).
 
 ## Performance

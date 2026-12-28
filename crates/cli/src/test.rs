@@ -7,8 +7,8 @@
 //! With `--watch`, the process of a target keeps the translated code and follows the sources, but never runs anything
 //! itself: each run is a new `fork`, that nothing of the previous ones can disturb.
 use std::{
-    collections::{HashSet, VecDeque},
-    ffi::CString,
+    collections::{BTreeMap, HashSet, VecDeque},
+    ffi::{CString, OsString},
     fmt::Write as _,
     io::{Read, Write},
     ops::ControlFlow,
@@ -45,7 +45,7 @@ pub use watch::again;
 const FAILED: i32 = 101;
 /// Translation made ahead between two looks at the turn.
 const STEP: Duration = Duration::from_millis(20);
-const USAGE: &str = "usage: kaochbuan test [--project <folder>] [--workspace [--exclude <package>] | -p <package>] [--lib] [--bin <name>] [--test <name>] [--watch | --no-fail-fast] [--quiet] [--no-check | --full-errors] [<filter>] [-- <options of libtest>]";
+const USAGE: &str = "usage: kaochbuan test [--project <folder>] [--workspace [--exclude <package>] | -p <package>] [--lib] [--bin <name>] [--test <name>] [--watch | --no-fail-fast] [--service] [--quiet] [--no-check | --full-errors] [<filter>] [-- <options of libtest>]";
 
 /// The packages to test, with the rules of cargo.
 enum Packages {
@@ -75,10 +75,12 @@ struct Asked {
     fail_fast: bool,
 }
 
-fn parse(a: &[String]) -> anyhow::Result<Asked> {
+/// `cwd`: the folder that the paths start from.
+fn parse(a: &[String], cwd: &Path) -> anyhow::Result<Asked> {
     let mut a = a.iter().cloned();
     let mut asked = Asked { options: Options::new(false), targets: vec![], packages: Packages::Here, fail_fast: true };
     let (o, mut filter) = (&mut asked.options, None);
+    o.service = std::env::var_os("KAO_SERVICE").is_some_and(|v| v == "1");
     let (mut workspace, mut named, mut excluded) = (false, vec![], vec![]);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -95,6 +97,7 @@ fn parse(a: &[String]) -> anyhow::Result<Asked> {
             "--test" => asked.targets.push(("test", Some(a.next().context(USAGE)?))),
             "--no-fail-fast" => asked.fail_fast = false,
             "--watch" => o.watch = true,
+            "--service" => o.service = true,
             "--no-check" => o.check = false,
             "--full-errors" => o.full_errors = true,
             "--quiet" => o.quiet = true,
@@ -112,11 +115,12 @@ fn parse(a: &[String]) -> anyhow::Result<Asked> {
         _ => Packages::Here,
     };
     o.checked = [vec!["--tests".to_owned()], asked.packages.args()].concat();
-    o.project = std::fs::canonicalize(&o.project).with_context(|| o.project.display().to_string())?;
+    o.project = std::fs::canonicalize(cwd.join(&o.project)).with_context(|| o.project.display().to_string())?;
     Ok(asked)
 }
 
 /// A target that `cargo test` would run.
+#[derive(Clone)]
 struct Target {
     package: String,
     /// Several packages have tests: the titles say which one.
@@ -139,6 +143,17 @@ impl Target {
         let title = if self.kind == "test" { root.to_string() } else { format!("unit tests of {root}") };
         if self.several { format!("{}: {title}", self.package) } else { title }
     }
+    fn find(&self, front: &Front) -> Option<Crate> {
+        let db = &front.db;
+        let root = kaochbuan::project::logical(&self.root);
+        hir::attach_db(db, || {
+            Crate::all(db).into_iter().find(|k| {
+                let data = base_db::Crate::from(*k).data(db);
+                let path = front.vfs.file_path(data.root_file_id);
+                self.matches(data.target_kind) && path.as_path().is_some_and(|p| AsRef::<Path>::as_ref(p) == root)
+            })
+        })
+    }
     fn matches(&self, k: TargetKind) -> bool {
         match k {
             TargetKind::Bin => self.kind == "bin",
@@ -148,9 +163,13 @@ impl Target {
         }
     }
 }
+/// Environment of a command.
+pub type Env = [(OsString, OsString)];
 /// Targets of these packages.
-fn targets(project: &Path, asked: &Packages) -> anyhow::Result<Vec<Target>> {
+fn targets(project: &Path, asked: &Packages, env: &Env) -> anyhow::Result<Vec<Target>> {
     let out = Command::new("cargo")
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(project)
         .output()
@@ -365,6 +384,15 @@ struct Needs {
     hot: HashSet<u64>,
 }
 impl Needs {
+    /// Those of all these profiles.
+    fn all(profiles: impl Iterator<Item = impl AsRef<Path>>) -> Needs {
+        let mut all = Needs::default();
+        for n in profiles.filter_map(|p| Needs::read(&std::fs::read(p).ok()?)) {
+            all.used.extend(n.used);
+            all.hot.extend(n.hot);
+        }
+        all
+    }
     fn of(vm: &Machine<'static>) -> Needs {
         Needs { used: vm.used().into_iter().collect(), hot: vm.hot().into_iter().collect() }
     }
@@ -379,14 +407,17 @@ impl Needs {
         Some(Needs { used: used.iter().copied().collect(), hot: hot.iter().copied().collect() })
     }
     /// Notes them with those of the previous runs: a filter can have left out some tests.
-    fn add(mut self, old: Option<Needs>, path: &Path) -> std::io::Result<()> {
-        if let Some(old) = old.filter(|o| o.used.len() < crate::base::PROFILE_MAX) {
-            self.used.extend(old.used);
-            self.hot.extend(old.hot);
+    fn add(&self, old: Option<Needs>, path: &Path) -> std::io::Result<()> {
+        let mut all = old.filter(|o| o.used.len() < crate::base::PROFILE_MAX).unwrap_or_default();
+        let had = (all.used.len(), all.hot.len());
+        all.used.extend(&self.used);
+        all.hot.extend(&self.hot);
+        if had == (all.used.len(), all.hot.len()) {
+            return Ok(());
         }
         let new = path.with_extension(std::process::id().to_string());
         path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-        std::fs::write(&new, self.bytes())?;
+        std::fs::write(&new, all.bytes())?;
         std::fs::rename(&new, path)
     }
     /// Translates and compiles for a moment. True when nothing remains.
@@ -403,6 +434,73 @@ fn profile(t: &Target) -> PathBuf {
     cache().join("profiles").join(format!("test-{:016x}", digest(of.as_os_str().as_encoded_bytes())))
 }
 
+/// Where `libtest` starts, and its crate.
+pub fn start(db: &RootDatabase) -> anyhow::Result<(FunctionId, Crate)> {
+    hir::attach_db(db, || {
+        let k = find::lang_crate(db, LangCrateOrigin::Test)?;
+        Some((find::function(db, LangCrateOrigin::Test, &["test_main_env_args"])?, k.into()))
+    })
+    .context("`test` not found in the standard library")
+}
+/// What a base prepares for a target: what the previous runs of its tests used.
+struct One {
+    target: Target,
+    tried: HashSet<usize>,
+    done: bool,
+}
+/// The targets that have been asked for, by their profile.
+#[derive(Default)]
+pub struct Ahead(BTreeMap<PathBuf, One>);
+impl Ahead {
+    /// Adds the targets of this request, as the base whose repository is in `top` sees them. True if there are new ones.
+    pub fn want(&mut self, r: &Request, top: &Path) -> bool {
+        let from = crate::service::tree(&r.asked.options.project).0;
+        let had = self.0.len();
+        for t in &r.targets {
+            self.0.entry(profile(t)).or_insert_with(|| {
+                let mut target = t.clone();
+                target.root = kaochbuan::project::moved(&t.root, &from, top).unwrap_or(target.root);
+                One { target, tried: HashSet::new(), done: false }
+            });
+        }
+        self.0.len() != had
+    }
+    pub fn again(&mut self) {
+        self.0.values_mut().for_each(|o| (o.tried, o.done) = Default::default());
+    }
+    /// Something can be prepared: a run has told what it used.
+    pub fn can(&self) -> bool {
+        self.0.iter().any(|(p, o)| !o.done && p.exists())
+    }
+    pub fn waits(&self) -> bool {
+        self.0.values().any(|o| !o.done)
+    }
+    /// Prepares for a moment. `vm` then sees the project from another crate.
+    pub fn prepare(&mut self, front: &Front, vm: &mut Machine<'static>, start: FunctionId, budget: Duration) {
+        let _quiet = Quiet::new();
+        let end = Instant::now() + budget;
+        for (p, o) in self.0.iter_mut().filter(|(p, o)| !o.done && p.exists()) {
+            let Some(k) = o.target.find(front) else {
+                o.done = true;
+                continue;
+            };
+            let needs = Needs::all([p].into_iter());
+            vm.look_from(k.into());
+            if o.tried.is_empty() {
+                vm.seed(k.into(), &needs.used);
+                // This looks at all the functions of the workspace, which remains to be known.
+                vm.before_main(k.into());
+            }
+            while !o.done && Instant::now() < end {
+                o.done = needs.meet(vm, start, &mut o.tried, STEP);
+            }
+            if !o.done {
+                return;
+            }
+        }
+    }
+}
+
 /// The loaded project, and a machine that has already translated what all the tests use: `libtest` and the start of a
 /// program. The process of each target inherits both, and changes them for its crate.
 #[derive(Clone, Copy)]
@@ -411,26 +509,21 @@ struct Loaded {
     vm: *mut Machine<'static>,
 }
 impl Loaded {
-    fn new(front: Front, all: &[(Target, Crate)]) -> anyhow::Result<Loaded> {
+    fn new(front: Front) -> anyhow::Result<Loaded> {
         let front = Box::into_raw(Box::new(front));
         let db: &'static RootDatabase = unsafe { &(*front).db };
-        let (start, krate) = hir::attach_db(db, || {
-            let k = find::lang_crate(db, LangCrateOrigin::Test)?;
-            Some((find::function(db, LangCrateOrigin::Test, &["test_main_env_args"])?, k))
-        })
-        .context("`test` not found in the standard library")?;
-        let vm = Box::into_raw(Machine::new(db, krate).live());
-        let known: Vec<Needs> = all.iter().filter_map(|(t, _)| Needs::read(&std::fs::read(profile(t)).ok()?)).collect();
-        let quiet = Quiet::new();
+        let vm = Box::into_raw(Machine::new(db, start(db)?.1.into()).live());
+        Ok(Loaded { front, vm })
+    }
+    fn prepare(&self, all: &[(Target, Crate)]) -> anyhow::Result<()> {
+        let Loaded { front, vm } = *self;
         let (vm_, mut tried) = (unsafe { &*vm }, HashSet::new());
-        if known.is_empty() {
+        let start = start(unsafe { &(*front).db })?.0;
+        let needs = Needs::all(all.iter().map(|(t, _)| profile(t)));
+        let quiet = Quiet::new();
+        if needs.used.is_empty() {
             while !vm_.prepare(start, STEP, None, &mut tried) {}
         } else {
-            let mut needs = Needs::default();
-            for n in known {
-                needs.used.extend(n.used);
-                needs.hot.extend(n.hot);
-            }
             while !needs.meet(vm_, start, &mut tried, STEP) {}
         }
         drop(quiet);
@@ -442,7 +535,7 @@ impl Loaded {
             }
         }
         kaochbuan::settle();
-        Ok(Loaded { front, vm })
+        Ok(())
     }
     /// In the process of this target: the whole becomes the test program of its crate. Returns its root file, with its text
     /// before the addition of the harness.
@@ -456,12 +549,21 @@ impl Loaded {
         text: impl FnOnce(&RootDatabase) -> String,
     ) -> (vfs::FileId, String) {
         let front = unsafe { &mut *self.front };
-        harness::enable(&mut front.db, k.into());
+        let krate = base_db::Crate::from(k);
+        let before = krate.cfg_options(&front.db).clone();
+        harness::enable(&mut front.db, krate);
+        // Only a session has notes on its code: without them, the whole crate is translated again.
+        let after = krate.cfg_options(&front.db).clone();
+        let delta = Delta { tests: Some((krate, before, after)), ..Delta::default() };
         let text = hir::attach_db(&front.db, || text(&front.db));
         let root = harness::append(&mut front.db, k.into(), &text);
         let (sources, kept) = (front.sources(), front.without(&[k.into()].into()));
         hir::attach_db(&front.db, || unsafe {
-            (*self.vm).switch(&o.project, k.into(), &sources, &kept, &Delta::default())
+            (*self.vm).switch(&o.project, k.into(), &sources, &kept, &delta);
+            if memory::separated() && std::env::var_os("KAO_CHECK").is_some_and(|v| v == "1") {
+                crate::base::check(&*self.vm);
+            }
+            (*self.vm).unfollow();
         });
         root
     }
@@ -573,7 +675,7 @@ fn settle_in(db: &RootDatabase, k: Crate, t: &Target) -> anyhow::Result<()> {
     let env: Vec<(String, String)> = base_db::Crate::from(k).env(db).clone().into();
     // No other thread is running yet.
     for (k, v) in env.iter().filter(|(k, _)| k.starts_with("CARGO_") || k == "OUT_DIR") {
-        unsafe { std::env::set_var(k, v) }
+        unsafe { std::env::set_var(k, kaochbuan::project::real(v.as_ref())) }
     }
     Ok(())
 }
@@ -677,15 +779,7 @@ fn sort_out(front: &Front, all: Vec<Target>, whole: bool) -> (Vec<(Target, Crate
     let db = &front.db;
     let (mut kept, mut skipped) = (vec![], vec![]);
     for t in all {
-        let root = kaochbuan::project::logical(&t.root);
-        let found = hir::attach_db(db, || {
-            Crate::all(db).into_iter().find(|k| {
-                let data = base_db::Crate::from(*k).data(db);
-                let path = front.vfs.file_path(data.root_file_id);
-                t.matches(data.target_kind) && path.as_path().is_some_and(|p| AsRef::<Path>::as_ref(p) == root)
-            })
-        });
-        let Some(k) = found else {
+        let Some(k) = t.find(front) else {
             skipped.push(format!("{}: not found by rust-analyzer", t.title()));
             continue;
         };
@@ -713,12 +807,19 @@ fn sort_out(front: &Front, all: Vec<Target>, whole: bool) -> (Vec<(Target, Crate
     (kept, skipped)
 }
 
-pub fn main(args: &[String]) -> anyhow::Result<i32> {
-    let Asked { options: o, targets: only, packages, fail_fast } = parse(args)?;
-    let t = Instant::now();
-    let mut all = targets(&o.project, &packages)?;
-    if !only.is_empty() {
-        for (kind, name) in &only {
+/// What a command asks, and the targets that it names.
+pub struct Request {
+    asked: Asked,
+    targets: Vec<Target>,
+}
+impl Request {
+    pub fn new(args: &[String], cwd: &Path, env: &Env) -> anyhow::Result<Request> {
+        Request::of(parse(args, cwd)?, env)
+    }
+    fn of(asked: Asked, env: &Env) -> anyhow::Result<Request> {
+        let mut all = targets(&asked.options.project, &asked.packages, env)?;
+        let only = &asked.targets;
+        for (kind, name) in only {
             if !all.iter().any(|t| t.kind == *kind && name.as_ref().is_none_or(|n| *n == t.name)) {
                 bail!(
                     "no target with tests for `--{kind}{}`",
@@ -726,30 +827,59 @@ pub fn main(args: &[String]) -> anyhow::Result<i32> {
                 );
             }
         }
-        all.retain(|t| only.iter().any(|(k, n)| t.kind == *k && n.as_ref().is_none_or(|n| *n == t.name)));
+        all.retain(|t| {
+            only.is_empty() || only.iter().any(|(k, n)| t.kind == *k && n.as_ref().is_none_or(|n| *n == t.name))
+        });
+        Ok(Request { asked, targets: all })
     }
+    pub fn options(&self) -> &Options {
+        &self.asked.options
+    }
+    /// Runs its tests in this process, a session: the project and the machine are those of the base.
+    pub fn session(&self, front: *mut Front, vm: *mut Machine<'static>) -> anyhow::Result<i32> {
+        self.launch(Loaded { front, vm }, true)
+    }
+    /// `ahead`: the base has already prepared what it could.
+    fn launch(&self, loaded: Loaded, ahead: bool) -> anyhow::Result<i32> {
+        let Asked { options: o, targets: only, fail_fast, .. } = &self.asked;
+        let (all, mut skipped) = sort_out(unsafe { &*loaded.front }, self.targets.clone(), only.is_empty());
+        if !ahead {
+            loaded.prepare(&all)?;
+        }
+        if o.watch {
+            for s in &skipped {
+                eprintln!("[kaochbuan] not run: {s}");
+            }
+            return watch::all(o, loaded, all);
+        }
+        let (failed, done) = each(o, loaded, &all, *fail_fast)?;
+        skipped.extend(all[done..].iter().map(|t| format!("{}: after a failure (see `--no-fail-fast`)", t.0.title())));
+        for s in &skipped {
+            eprintln!("[kaochbuan] not run: {s}");
+        }
+        for f in &failed {
+            eprintln!("[kaochbuan] failed: {f}");
+        }
+        // Tests that pass prove nothing if rustc rejects the code.
+        let rejected = check::verdict() == Some(false);
+        Ok(if failed.is_empty() && !rejected { 0 } else { FAILED })
+    }
+}
+
+/// `args`: `test` and what follows.
+pub fn main(args: &[String]) -> anyhow::Result<i32> {
+    let t = Instant::now();
+    let asked = parse(&args[1..], &std::env::current_dir()?)?;
+    if asked.options.service {
+        return crate::client::run(&asked.options, args);
+    }
+    let r = Request::of(asked, &std::env::vars_os().collect::<Vec<_>>())?;
+    let o = r.options();
     let front = load(&o.project)?;
     kaochbuan::names::resolve(&front.db, None);
     if !o.quiet {
         eprintln!("[kaochbuan] project loaded in {:.1?}", t.elapsed());
     }
-    check::start(&o);
-    let (all, mut skipped) = sort_out(&front, all, only.is_empty());
-    if o.watch {
-        for s in &skipped {
-            eprintln!("[kaochbuan] not run: {s}");
-        }
-        return watch::all(&o, Loaded::new(front, &all)?, all);
-    }
-    let (failed, done) = each(&o, Loaded::new(front, &all)?, &all, fail_fast)?;
-    skipped.extend(all[done..].iter().map(|t| format!("{}: after a failure (see `--no-fail-fast`)", t.0.title())));
-    for s in &skipped {
-        eprintln!("[kaochbuan] not run: {s}");
-    }
-    for f in &failed {
-        eprintln!("[kaochbuan] failed: {f}");
-    }
-    // Tests that pass prove nothing if rustc rejects the code.
-    let rejected = check::verdict() == Some(false);
-    Ok(if failed.is_empty() && !rejected { 0 } else { FAILED })
+    check::start(o);
+    r.launch(Loaded::new(front)?, false)
 }

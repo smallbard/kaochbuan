@@ -79,7 +79,8 @@ impl Drop for Leave {
 pub fn separated() -> bool {
     START.load(Relaxed) != 0
 }
-/// To be called in a new session, which has a single thread.
+/// To be called in a new session, which has a single thread. A session can itself be the base of others: they do not free
+/// its blocks either.
 pub fn separate() {
     let p = unsafe {
         libc::mmap(
@@ -95,6 +96,11 @@ pub fn separate() {
     if p == libc::MAP_FAILED {
         return;
     }
+    LOCAL.with(|l| {
+        let l = unsafe { &mut *l.get() };
+        (l.free, l.at, l.end) = ([null_mut(); CLASSES], 0, 0);
+    });
+    LEFT.lock().unwrap_or_else(|e| e.into_inner()).0 = [null_mut(); CLASSES];
     NEXT.store(p as usize, Relaxed);
     START.store(p as usize, Relaxed);
 }

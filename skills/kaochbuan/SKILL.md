@@ -16,6 +16,7 @@ from what is not started again. cargo still decides whether the work is correct.
 | A program to modify while it runs, or slow to reach the point to observe | `kaochbuan watch` |
 | The same, when the project has several worktrees or is launched often | `kaochbuan watch --service` |
 | A few tests to run after each of several edits, and `cargo test` takes more than about 2 s after an edit | `kaochbuan test --watch` |
+| The same, when the project has several worktrees | `kaochbuan test --watch --service` |
 | A single run of the tests, or the whole suite before the end of the work | `cargo test` |
 | Speed measurements, release behaviour, documentation tests, tests that launch the compiled binary | cargo |
 
@@ -91,8 +92,9 @@ ripgrep instead of five. Each one sees only the edits of its own worktree, and a
 - Two servers cannot listen on the same port: give each worktree its own, as well as its own database if it writes there.
 - To finish, `kill` only the process that you launched. `kaochbuan stop` ends the programs of **all** the worktrees and
   projects, including those of other agents: leave it to the user. A project without a program leaves memory by itself.
-- `kaochbuan test` does not accept `--service` yet. For the tests of several worktrees, launch one `test --watch` in each:
-  they share nothing in memory, so look at what is free first (about 3 GB each for ruff).
+- `kaochbuan test --watch --service` does the same for the tests, with one process and one log for each worktree. For ruff,
+  the second worktree is ready in 8 s instead of 19 s, and three of them hold 7.5 GB instead of 12 GB. Look at the memory
+  that is free before you launch more of them.
 
 ## Loop on a few tests
 

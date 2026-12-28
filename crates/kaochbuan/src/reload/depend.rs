@@ -147,6 +147,8 @@ pub struct Delta {
     pub names: Vec<(Crate, String)>,
     /// Dependencies whose sources did not change, but which are no longer compiled with the same options: the old and the new.
     pub options: Vec<(Crate, CfgOptions, CfgOptions)>,
+    /// Crate of the workspace that becomes a test program: its options before and after.
+    pub tests: Option<(Crate, CfgOptions, CfgOptions)>,
 }
 /// What remains valid.
 pub struct Verdict<'db> {
@@ -308,6 +310,7 @@ impl<'db> Machine<'db> {
     }
 }
 
+/// Digest of the expansion of a macro. The last bit says that it can depend on `cfg(test)`.
 /// `None` if the identity of the call already contains the result of others, such as `concat!(env!("A"))`: it would never
 /// change.
 fn digest_of(m: &Machine<'_>, c: MacroCallId) -> Option<u64> {
@@ -327,13 +330,25 @@ fn digest_of(m: &Machine<'_>, c: MacroCallId) -> Option<u64> {
     let r = c.parse_macro_expansion(m.cx.db);
     r.value.0.syntax_node().text().for_each_chunk(|t| h.write(t.as_bytes()));
     r.err.is_some().hash(&mut h);
-    Some(h.finish())
+    Some(h.finish() & !1 | about_tests(m.cx.db, c).is_some() as u64)
 }
-/// Its result can depend on something else than its text: a procedural macro, its position, or a file or a variable that is
-/// read.
+/// Expansion of a macro, if it can depend on `cfg(test)`.
+fn about_tests(db: &dyn hir_ty::db::HirDatabase, c: MacroCallId) -> Option<String> {
+    let root = c.parse_macro_expansion(db).value.0.syntax_node();
+    let tokens = || root.descendants_with_tokens().filter_map(|t| t.into_token());
+    if !tokens().any(|t| t.text().starts_with("cfg")) {
+        return None;
+    }
+    // Nothing separates the words there.
+    let text = tokens().flat_map(|t| [t.text().to_owned(), " ".into()]).collect::<String>();
+    source::speaks_of_tests(&text).then_some(text)
+}
+/// Its result can depend on something else than its text: a procedural macro, its position, a file or a variable that is
+/// read, or `cfg(test)`.
 fn reads(m: &Machine<'_>, c: MacroCallId) -> bool {
     matches!(c.loc(m.cx.db).def.kind, MacroDefKind::ProcMacro(..) | MacroDefKind::BuiltInEager(..))
         || placed(m.cx.db, c)
+        || about_tests(m.cx.db, c).is_some()
 }
 /// Its result depends on its position, which moves with what precedes it.
 fn placed(db: &dyn SourceDatabase, c: MacroCallId) -> bool {
@@ -665,6 +680,9 @@ impl<'db> Deps<'db> {
         let (mut before, mut after) = (source::refs(&self.tables), source::refs(new));
         before.extend(source::refs(&far.old));
         after.extend(source::refs(&far.new));
+        let flip = self.look_at_tests(db, delta, new);
+        before.extend(source::refs(&flip.old));
+        after.extend(source::refs(&flip.new));
         let mut diff = Diff::new(&before, &after, scope(db, &self.owners, before.keys().chain(after.keys()).copied()));
         for (k, n) in delta.names.iter().chain(&far.names) {
             diff.crates.entry(*k).or_default().insert(source::name(n));
@@ -695,6 +713,9 @@ impl<'db> Deps<'db> {
             .items
             .iter()
             .map(|i| {
+                if flip.files.contains(&i.file) {
+                    return lost();
+                }
                 let (Some(t), true) =
                     (self.tables.get(&i.file), present.contains(&i.krate) && !delta.lost.contains(&i.krate))
                 else {
@@ -719,6 +740,11 @@ impl<'db> Deps<'db> {
                     if !ok || !same {
                         return lost();
                     }
+                }
+                if delta.tests.as_ref().is_some_and(|t| t.0 == i.krate)
+                    && i.calls.iter().any(|(_, h)| h.is_none_or(|h| h & 1 == 1))
+                {
+                    return lost();
                 }
                 // Many items come from the same call.
                 if !i.calls.iter().all(|(c, h)| {
@@ -860,6 +886,38 @@ impl<'db> Deps<'db> {
         }
         let stats = (codes.iter().filter(|c| **c).count(), self.funcs.iter().filter(|f| f.code.is_some()).count());
         Verdict { items, crates, types, funcs, codes, values, clean, stats, _db: std::marker::PhantomData }
+    }
+    /// What `cfg(test)` changes in the crate that becomes a test program. All that is written in a file that speaks of it is
+    /// lost; for the others, only the names count, as after a modification.
+    fn look_at_tests(&self, db: &dyn hir_ty::db::HirDatabase, delta: &Delta, changed: &HashMap<FileId, Table>) -> Flip {
+        let mut flip = Flip::default();
+        let Some((k, a, b)) = &delta.tests else { return flip };
+        let ours: Vec<_> =
+            self.texts.iter().filter(|(f, _)| self.owners.get(f).is_some_and(|o| o.contains(k))).collect();
+        // What macros define counts as if their expansion was written there.
+        let mut more: HashMap<FileId, String> = HashMap::new();
+        for (at, c) in crate_def_map(db, *k).modules().flat_map(|(_, m)| m.scope.iter_macro_invoc()) {
+            if let Some(t) = about_tests(db, *c) {
+                *more.entry(at.file_id.original_file(db).file_id(db)).or_default() += &t;
+            }
+        }
+        for (f, old) in &ours {
+            let more = more.get(*f);
+            if more.is_none() && !changed.contains_key(*f) && !source::speaks_of_tests(old) {
+                continue;
+            }
+            let (mut old, mut now) = (old.to_string(), old.to_string());
+            holds(|| now = db.file_text(**f).text(db).to_string());
+            if let Some(t) = more {
+                old += t;
+                now += t;
+            }
+            let of = |t: &str, cfg| Table::with(t, &source::Options { cfg: Some(cfg), ..Default::default() });
+            flip.files.insert(**f);
+            flip.old.insert(**f, of(&old, a));
+            flip.new.insert(**f, of(&now, b));
+        }
+        flip
     }
     /// What the dependencies that are no longer compiled with the same options change.
     fn look_at_options(&self, db: &dyn hir_ty::db::HirDatabase, delta: &Delta) -> Far {
@@ -1026,6 +1084,14 @@ impl<'db> Verdict<'db> {
     pub fn ty(&self, m: &Machine<'db>, t: Ty<'db>) -> bool {
         m.deps.borrow().type_of.get(&t).is_some_and(|n| self.types[*n as usize])
     }
+}
+/// What `cfg(test)` changes in a crate.
+#[derive(Default)]
+struct Flip {
+    /// Files where nothing is kept.
+    files: HashSet<FileId>,
+    old: HashMap<FileId, Table>,
+    new: HashMap<FileId, Table>,
 }
 /// What changed in the dependencies whose sources are the same.
 #[derive(Default)]

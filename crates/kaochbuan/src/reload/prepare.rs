@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hir_def::{CallableDefId, FunctionId, HasModule, Lookup};
+use hir_def::{AssocItemId, CallableDefId, FunctionId, HasModule, Lookup, ModuleDefId};
 use hir_expand::HirFileId;
 use hir_ty::{
     InferBodyId,
@@ -358,6 +358,44 @@ impl<'db> Machine<'db> {
         crate::codegen::jit::settle();
         self.locked(|| asked.iter().for_each(|c| self.compile_alone(c)));
         done
+    }
+    /// Notes, among the functions of `wanted`, those of this crate and of its dependencies that no type parameter completes:
+    /// `prepare` starts from them too. The tests that will call them are not there yet.
+    pub fn seed(&self, krate: base_db::Crate, wanted: &HashSet<u64>) {
+        let db = self.cx.db;
+        let mut below = HashSet::from([krate]);
+        for k in base_db::all_crates(db).iter().rev().filter(|k| !k.data(db).target_kind.is_proc_macro()) {
+            if below.contains(k) {
+                below.extend(k.data(db).dependencies.iter().map(|d| d.crate_id));
+            }
+        }
+        self.locked(|| {
+            let mut p = Prints { m: self, memo: std::mem::take(&mut self.preparation.virtuals.borrow_mut().1) };
+            for k in &below {
+                let d = k.data(db);
+                if d.origin.is_lang() || d.target_kind.is_proc_macro() {
+                    continue;
+                }
+                for (_, m) in hir_def::nameres::crate_def_map(db, *k).modules() {
+                    let free = m.scope.declarations().filter_map(|d| match d {
+                        ModuleDefId::FunctionId(f) => Some(f),
+                        _ => None,
+                    });
+                    let methods = m.scope.impls().flat_map(|i| &i.impl_items(db).items).filter_map(|i| match i.1 {
+                        AssocItemId::FunctionId(f) => Some(f),
+                        _ => None,
+                    });
+                    for f in free.chain(methods) {
+                        let Some(args) = self.cx.only_lifetimes(f) else { continue };
+                        let i = Inst::Fn(f, args);
+                        if wanted.contains(&p.inst(&i)) {
+                            self.entry(i);
+                        }
+                    }
+                }
+            }
+            self.preparation.virtuals.borrow_mut().1 = p.memo;
+        });
     }
     /// Translates ahead of time the functions of `wanted`, or all those that `main` can reach, for about `budget`. True
     /// when nothing remains.

@@ -28,7 +28,7 @@ use kaochbuan::{
 use crate::{
     argv, edits, main_of, options,
     service::{idle, key, tree},
-    watch,
+    test, watch,
     wire::{Program, Request, receive, say, wait},
 };
 
@@ -45,7 +45,7 @@ pub fn again(why: &str) {
 /// What decides the analysis, apart from the Rust sources.
 #[derive(PartialEq, Default)]
 struct Shape {
-    /// Manifests, Cargo configuration, and files of the packages that have a build script.
+    /// Manifests, Cargo configuration, files of the packages that have a build script, and targets that no manifest names.
     cargo: BTreeMap<PathBuf, u64>,
     env: u64,
     /// Other files of each package, which a macro can read.
@@ -79,6 +79,17 @@ impl Shape {
                 let p = dir.join(n);
                 if let Some(h) = read(&p) {
                     s.cargo.insert(short(&p), h);
+                }
+            }
+            for n in ["src/main.rs", "src/lib.rs"].map(|n| dir.join(n)).into_iter().filter(|p| p.exists()) {
+                s.cargo.insert(short(&n), 0);
+            }
+            for d in ["src/bin", "tests"] {
+                for e in std::fs::read_dir(dir.join(d)).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "rs") || p.join("main.rs").exists() {
+                        s.cargo.insert(short(&p), 0);
+                    }
                 }
             }
             let mut h = DefaultHasher::new();
@@ -128,12 +139,22 @@ fn others(root: &Path, dir: &Path, h: &mut DefaultHasher) {
         p.strip_prefix(root).ok().hash(h);
         let Ok(m) = std::fs::metadata(&p) else { continue };
         m.len().hash(h);
-        // Too large to be read each time: the date is enough, at worst macros are redone for nothing.
-        if m.len() > 1 << 20 {
+        // Too large to be read each time: the date is enough, at worst the project is loaded again for nothing. Two
+        // worktrees never have the same.
+        if m.len() > 16 << 20 {
             m.modified().ok().hash(h);
         } else if m.is_file() {
             std::fs::read(&p).map(|b| digest(&b)).ok().hash(h);
         }
+    }
+}
+
+/// Translates again all that was kept, and prints the differences.
+pub fn check(vm: &Machine<'static>) {
+    let bad = vm.check_kept();
+    eprintln!("[kaochbuan] check: {} functions kept, {} differences", vm.used().len(), bad.len());
+    for b in bad.iter().take(50) {
+        eprintln!("[kaochbuan] kept by mistake: {b}");
     }
 }
 
@@ -149,25 +170,64 @@ struct World {
     reused: Option<(usize, usize)>,
     /// `KAO_CHECK`.
     check: bool,
+    /// Translation ahead of time for `main`: what has been seen, and whether nothing remains.
+    tried: HashSet<usize>,
+    done: bool,
+    /// The same for the tests, once some have been asked for.
+    tests: Option<test::Ahead>,
+}
+/// What a program starts with: the `main` of this binary, or that of the tests.
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    Bin(Option<&'a str>),
+    Tests,
+}
+impl Start<'_> {
+    fn find(self, db: &'static RootDatabase) -> anyhow::Result<(FunctionId, hir::Crate)> {
+        match self {
+            Start::Bin(b) => hir::attach_db(db, || main_of(db, b)).map(|m| (m.0, m.1)),
+            Start::Tests => test::start(db),
+        }
+    }
+    /// The binary whose names are needed; `None`: all of them.
+    fn bin(&self) -> Option<&str> {
+        match self {
+            Start::Bin(b) => *b,
+            Start::Tests => None,
+        }
+    }
 }
 impl World {
     fn load(
         project: &Path,
-        bin: Option<&str>,
+        start: Start<'_>,
         env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> anyhow::Result<World> {
         let front = Box::into_raw(Box::new(kaochbuan::project::load(project)?));
         // The rust-analyzer database lives as long as the process, and changes only when no program is running.
         let db: &'static RootDatabase = unsafe { &(*front).db };
-        kaochbuan::names::resolve(db, bin);
-        let (main, krate, _) = hir::attach_db(db, || main_of(db, bin))?;
+        kaochbuan::names::resolve(db, start.bin());
+        let (main, krate) = start.find(db)?;
         let vm = Box::into_raw(Machine::new(db, krate.into()).live());
         unsafe {
             (*vm).follow();
         }
         let top = tree(project).0;
         let shape = Shape::of(unsafe { &*front }, &top, &top, env);
-        Ok(World { front, vm, main, krate, project: project.to_owned(), top, shape, reused: None, check: false })
+        Ok(World {
+            front,
+            vm,
+            main,
+            krate,
+            project: project.to_owned(),
+            top,
+            shape,
+            reused: None,
+            check: false,
+            tried: HashSet::new(),
+            done: false,
+            tests: None,
+        })
     }
     fn front(&mut self) -> &mut Front {
         unsafe { &mut *self.front }
@@ -182,7 +242,7 @@ impl World {
     }
     /// Reloads the crate graph, keeping the crates that did not change. If `moved` is set, `project` is another
     /// worktree, and its files take the identity of those of the base.
-    fn open(&mut self, project: &Path, bin: Option<&str>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
+    fn open(&mut self, project: &Path, start: Start<'_>, shape: &Shape, moved: bool) -> anyhow::Result<()> {
         self.seal();
         self.front().open(project)?;
         // After the build scripts: they may have generated some of these files.
@@ -196,9 +256,8 @@ impl World {
         let mut delta = std::mem::take(&mut self.front().delta);
         delta.env.extend(&read);
         let lost = read.into_iter().collect::<HashSet<_>>();
-        kaochbuan::names::resolve(self.db(), bin);
-        let (main, krate, _) = hir::attach_db(self.db(), || main_of(self.db(), bin))?;
-        (self.main, self.krate) = (main, krate);
+        kaochbuan::names::resolve(self.db(), start.bin().filter(|_| self.tests.is_none()));
+        (self.main, self.krate) = start.find(self.db())?;
         crate::memory::trim();
         let mut kept = self.front().without(&lost);
         kept.retain(|k| unsafe { &*self.front }.kept.contains(k));
@@ -227,11 +286,7 @@ impl World {
             self.reused = Some((kept, had));
         }
         if self.check {
-            let bad = hir::attach_db(self.db(), || unsafe { (*self.vm).check_kept() });
-            eprintln!("[kaochbuan] check: {kept} functions kept, {} differences", bad.len());
-            for b in bad.iter().take(50) {
-                eprintln!("[kaochbuan] kept by mistake: {b}");
-            }
+            hir::attach_db(self.db(), || check(unsafe { &*self.vm }));
         }
     }
     /// Notes what the translated code depends on, while its sources are still there.
@@ -309,7 +364,7 @@ impl World {
         let any = !edits.is_empty() || !touched.is_empty();
         // No program is running: nothing of the old version has to survive, unlike in a reload.
         if any {
-            let bin = self.krate.display_name(self.db()).map(|n| n.to_string());
+            let bin = self.krate.display_name(self.db()).filter(|_| self.tests.is_none()).map(|n| n.to_string());
             kaochbuan::names::resolve(self.db(), bin.as_deref());
             let kept = self.front().without(&touched);
             self.switch(&kept, &delta);
@@ -328,7 +383,13 @@ impl World {
         let db = unsafe { &raw mut (*self.front).db };
         // Before the cleanup: this reads the macros again.
         self.seal();
-        let file = self.krate.root_file(self.db());
+        // `libtest` is not a source that changes.
+        let local = |k: &hir::Crate| k.origin(self.db()).is_local();
+        let Some(krate) = Some(self.krate).filter(local).or_else(|| hir::Crate::all(self.db()).into_iter().find(local))
+        else {
+            return;
+        };
+        let file = krate.root_file(self.db());
         let text = self.db().file_text(file).text(self.db()).to_string();
         for t in [format!("{text}\n"), text] {
             unsafe {
@@ -357,8 +418,38 @@ impl World {
     fn profile(&self) -> Option<HashSet<u64>> {
         Some(std::fs::read(self.profile_path()).ok()?.as_chunks().0.iter().map(|b| u64::from_ne_bytes(*b)).collect())
     }
-    fn prepare(&self, budget: Duration, tried: &mut HashSet<usize>) -> bool {
-        unsafe { (*self.vm).prepare(self.main, budget, Some(&self.profile().unwrap_or_default()), tried) }
+    /// The code changed: it has to be prepared again.
+    fn again(&mut self) {
+        // The `main` of the tests is prepared with them.
+        (self.tried, self.done) = (HashSet::new(), !self.krate.origin(self.db()).is_local());
+        if let Some(t) = &mut self.tests {
+            t.again();
+        }
+    }
+    /// Something can be prepared now: a program has told what it uses.
+    fn can_prepare(&self) -> bool {
+        !self.done && self.profile().is_some() || self.tests.as_ref().is_some_and(test::Ahead::can)
+    }
+    /// Something remains to be prepared, now or later.
+    fn waits(&self) -> bool {
+        !self.done || self.tests.as_ref().is_some_and(test::Ahead::waits)
+    }
+    /// Prepares for a moment. True when nothing remains for now.
+    fn prepare(&mut self, budget: Duration) -> bool {
+        let vm = unsafe { &mut *self.vm };
+        if !self.done
+            && let Some(p) = self.profile()
+        {
+            self.done = vm.prepare(self.main, budget, Some(&p), &mut self.tried);
+        }
+        let db = self.db();
+        if let Some(t) = self.tests.as_mut().filter(|t| t.can())
+            && let Ok((start, _)) = test::start(db)
+        {
+            hir::attach_db(db, || t.prepare(unsafe { &*self.front }, vm, start, budget));
+            vm.look_from(self.krate.into());
+        }
+        !self.can_prepare()
     }
 }
 
@@ -412,8 +503,8 @@ pub fn main() -> anyhow::Result<()> {
     let mut control = Some(control);
     let mut world: Option<World> = None;
     let mut sessions: Vec<Session> = vec![];
-    // Translation ahead of time: what has been seen, as long as some remains.
-    let mut todo: Option<HashSet<usize>> = None;
+    // Translation ahead of time remains to be done.
+    let mut todo = false;
     let mut settled = false;
     loop {
         let fds: Vec<_> =
@@ -421,8 +512,8 @@ pub fn main() -> anyhow::Result<()> {
         if fds.is_empty() {
             return Ok(());
         }
-        let delay = if todo.is_some() {
-            Some(if world.as_ref().is_some_and(|w| w.profile().is_some()) {
+        let delay = if todo {
+            Some(if world.as_ref().is_some_and(World::can_prepare) {
                 Duration::ZERO
             } else {
                 Duration::from_millis(300)
@@ -432,19 +523,17 @@ pub fn main() -> anyhow::Result<()> {
         };
         let ready = wait(&fds, delay)?;
         if ready.is_empty() {
-            let (Some(tried), Some(w)) = (&mut todo, &mut world) else { return Ok(()) };
+            let Some(w) = world.as_mut().filter(|_| todo) else { return Ok(()) };
             // Nothing to prepare as long as no program has told what it uses.
-            if w.profile().is_none() {
-                if sessions.is_empty() {
-                    todo = None;
-                }
+            if !w.can_prepare() {
+                todo = !sessions.is_empty();
                 continue;
             }
-            if w.prepare(Duration::from_millis(50), tried) {
+            if w.prepare(Duration::from_millis(50)) {
                 if !settled {
                     w.rehearse();
                 }
-                (settled, todo) = (true, None);
+                (settled, todo) = (true, w.waits());
             }
             continue;
         }
@@ -459,25 +548,32 @@ pub fn main() -> anyhow::Result<()> {
         let Some(c) = control.as_ref().filter(|c| ready.contains(&c.as_raw_fd())) else { continue };
         let Ok(Some((fields, mut fds))) = receive(c) else {
             control = None;
-            todo = None;
+            todo = false;
             continue;
         };
         let Some(program) = Request::of(fields).program.filter(|_| fds.len() == 4) else { continue };
         let client = UnixStream::from(fds.remove(0));
-        match request(&mut world, &program) {
+        let asked = match program.args.split_first() {
+            Some((a, args)) if a == "test" => test::Request::new(args, &program.cwd, &program.env).map(Some),
+            _ => Ok(None),
+        };
+        let asked = match asked {
+            Ok(a) => a,
+            Err(e) => {
+                say(&client, &format!("error {e:?}"));
+                continue;
+            }
+        };
+        match request(&mut world, &program, asked.as_ref()) {
             Ok(fresh) => {
-                if fresh {
-                    todo = Some(HashSet::new());
-                }
+                let w = world.as_mut().expect("project loaded");
+                todo |= fresh;
                 // When what will be used is known, better do it here: the session would need it right away.
-                if fresh
-                    && !settled
-                    && let (Some(tried), Some(w)) = (&mut todo, &mut world)
-                    && w.profile().is_some()
-                    && w.prepare(Duration::from_secs(10), tried)
-                {
-                    w.rehearse();
-                    (settled, todo) = (true, None);
+                if fresh && (!settled || asked.is_some()) && w.can_prepare() && w.prepare(Duration::from_secs(10)) {
+                    if !settled {
+                        w.rehearse();
+                    }
+                    (settled, todo) = (true, w.waits());
                 }
                 kaochbuan::settle();
                 alone();
@@ -490,7 +586,9 @@ pub fn main() -> anyhow::Result<()> {
                     // Without this, the end of the other programs would never be seen.
                     drop((control, sessions));
                     let w = world.as_mut().expect("project loaded");
-                    let code = std::panic::catch_unwind(AssertUnwindSafe(|| session(w, &program, fds, client)));
+                    let code = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        session(w, &program, asked.as_ref(), fds, client)
+                    }));
                     match code {
                         Ok(Ok(c)) => std::process::exit(c),
                         Ok(Err(e)) => eprintln!("Error: {e:?}"),
@@ -548,20 +646,34 @@ fn alone() {
 }
 
 /// Brings the base to a state where it can serve this request. True if it changed: it has to be prepared again.
-fn request(world: &mut Option<World>, p: &Program) -> anyhow::Result<bool> {
+fn request(world: &mut Option<World>, p: &Program, asked: Option<&test::Request>) -> anyhow::Result<bool> {
     // The options carry a path relative to the client, but the base only reads the binary name from them.
-    let (project, env, bin) = (&p.project, &p.env, p.bin());
-    let Some(w) = world else {
-        *world = Some(World::load(project, bin, env)?);
-        return Ok(true);
-    };
+    let (project, env) = (&p.project, &p.env);
+    let start = if asked.is_some() { Start::Tests } else { Start::Bin(p.bin()) };
+    let mut more = world.is_none();
+    if world.is_none() {
+        *world = Some(World::load(project, start, env)?);
+        world.iter_mut().for_each(World::again);
+    }
+    let w = world.as_mut().context("project loaded")?;
+    if let Some(r) = asked {
+        if w.tests.is_none() && !more {
+            // Until now, only the names of a binary.
+            kaochbuan::names::resolve(w.db(), None);
+        }
+        // Even for another worktree: it has the same targets.
+        more |= {
+            let top = w.top.clone();
+            w.tests.get_or_insert_default().want(r, &top)
+        };
+    }
     if w.project != *project {
-        return Ok(false);
+        return Ok(more);
     }
     let shape = w.look(None, env);
     let fresh = if shape.cargo != w.shape.cargo || shape.env != w.shape.env {
         set_env(env);
-        w.open(project, bin, &shape, false)?;
+        w.open(project, start, &shape, false)?;
         w.shape = w.look(None, env);
         true
     } else {
@@ -569,11 +681,14 @@ fn request(world: &mut Option<World>, p: &Program) -> anyhow::Result<bool> {
         w.shape = shape;
         any
     };
+    if fresh {
+        w.again();
+    }
     // The session will load its C libraries itself.
     unsafe {
         (*w.vm).set_libs(None);
     }
-    Ok(fresh)
+    Ok(fresh || more)
 }
 fn set_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) {
     // No other thread is running.
@@ -590,7 +705,13 @@ fn set_env(env: &[(std::ffi::OsString, std::ffi::OsString)]) {
 }
 
 /// The process of the program.
-fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) -> anyhow::Result<i32> {
+fn session(
+    w: &mut World,
+    p: &Program,
+    asked: Option<&test::Request>,
+    fds: Vec<OwnedFd>,
+    client: UnixStream,
+) -> anyhow::Result<i32> {
     let start = Instant::now();
     set_env(&p.env);
     unsafe {
@@ -601,7 +722,8 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
     }
     drop(fds);
     w.reused = None;
-    w.check = p.env.iter().any(|(k, v)| k == "KAO_CHECK" && v == "1");
+    // For the tests, each target does it, as its own crate sees the code.
+    w.check = asked.is_none() && p.env.iter().any(|(k, v)| k == "KAO_CHECK" && v == "1");
     std::env::set_current_dir(&p.cwd).with_context(|| p.cwd.display().to_string())?;
     say(&client, &format!("pid {}", std::process::id()));
     let c = client.try_clone()?;
@@ -616,7 +738,9 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
     })?;
     let _ = CLIENT.set(client);
 
-    let o = options(&p.args)?;
+    let of_program = if asked.is_none() { Some(options(&p.args)?) } else { None };
+    let o = of_program.as_ref().or(asked.map(test::Request::options)).context("options")?;
+    let start_of = if asked.is_some() { Start::Tests } else { Start::Bin(o.bin.as_deref()) };
     let mut how = "";
     if w.project != o.project {
         let top = tree(&o.project).0;
@@ -624,16 +748,30 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
         let shape = w.look(Some(&top), &p.env);
         if shape.cargo != w.shape.cargo || shape.env != w.shape.env {
             how = ", by changing the graph";
-            w.open(&o.project, o.bin.as_deref(), &shape, true)?;
+            w.open(&o.project, start_of, &shape, true)?;
         } else {
             how = ", as a modification";
             w.update(&shape, true);
         }
     }
+    let ready = |w: &World| {
+        if !o.quiet {
+            let kept = w.reused.map_or_default(|(n, all)| format!(", {n} functions kept of {all}"));
+            eprintln!("[kaochbuan] project ready in {:.1?}{how}{kept}", start.elapsed());
+        }
+    };
+    if let Some(r) = asked {
+        ready(w);
+        crate::check::start(r.options());
+        // Each target still has to become a test program.
+        w.seal();
+        crate::memory::trim();
+        return r.session(w.front, w.vm);
+    }
     let db = w.db();
     let found = hir::attach_db(db, || main_of(db, o.bin.as_deref()));
-    let (main, krate, name) = found.inspect_err(|e| crate::explain(&o, e))?;
-    crate::check::start(&o);
+    let (main, krate, name) = found.inspect_err(|e| crate::explain(o, e))?;
+    crate::check::start(o);
     if krate != w.krate {
         w.krate = krate;
         let kept = w.front().without(&HashSet::new());
@@ -653,13 +791,10 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
             note_profile();
         }
     })?;
-    if !o.quiet {
-        let kept = w.reused.map_or_default(|(n, all)| format!(", {n} functions kept of {all}"));
-        eprintln!("[kaochbuan] project ready in {:.1?}{how}{kept}", start.elapsed());
-    }
-    let argv = argv(name, &o)?;
+    ready(w);
+    let argv = argv(name, o)?;
     if o.watch {
-        return watch(&o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv);
+        return watch(o, unsafe { &raw mut (*w.front).db }, unsafe { &mut (*w.front).vfs }, w.vm, main, &argv);
     }
     // A fresh `main`, without the stack of the base.
     struct Vm(*const Machine<'static>);
@@ -675,12 +810,12 @@ fn session(w: &mut World, p: &Program, fds: Vec<OwnedFd>, client: UnixStream) ->
     match r {
         Ok(Ok(code)) => {
             if code != 0 && !kaochbuan::traps().is_empty() {
-                crate::check::explain(&o);
+                crate::check::explain(o);
             }
             Ok(code)
         }
         Ok(Err(e)) => {
-            crate::check::explain(&o);
+            crate::check::explain(o);
             bail!(e)
         }
         Err(_) => Ok(1),

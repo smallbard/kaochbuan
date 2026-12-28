@@ -200,20 +200,28 @@ pub fn rss(pid: u32) -> u64 {
         .unwrap_or(0)
         / 1024
 }
+/// Processes started by this one, itself included: each target of `test --watch` has its own.
+fn descendants(pid: u32) -> Vec<u32> {
+    std::iter::once(pid).chain(children(pid).into_iter().flat_map(descendants)).collect()
+}
+fn children(pid: u32) -> Vec<u32> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
+    tasks
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<_>>())
+        .collect()
+}
 fn list(conn: &UnixStream, key: &Path, b: &Base) {
     let pid = b.child.id();
     let rss = rss(pid);
     say(conn, &format!("note {}: base {pid}, {rss} MB", key.display()));
-    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
-    for s in tasks
-        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
-        .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse::<u32>().ok()).collect::<Vec<_>>())
-    {
+    for s in children(pid) {
         if std::fs::read_to_string(format!("/proc/{s}/comm")).is_ok_and(|c| c.starts_with("rust-analyzer")) {
             continue;
         }
         let dir = std::fs::read_link(format!("/proc/{s}/cwd")).unwrap_or_default();
-        say(conn, &format!("note   program {s}, {} MB, in {}", private(s), dir.display()));
+        let memory: u64 = descendants(s).into_iter().map(private).sum();
+        say(conn, &format!("note   program {s}, {memory} MB, in {}", dir.display()));
     }
 }
 

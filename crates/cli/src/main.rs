@@ -63,7 +63,7 @@ impl Options {
 }
 
 fn options(a: &[String]) -> anyhow::Result<Options> {
-    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan test [--workspace | -p <package>] [<filter>] [-- <options of libtest>]\n       kaochbuan list|stop|clean";
+    let usage = "usage: kaochbuan run|watch [--bin <name>] [--quiet] [--no-check | --full-errors] [--service | [--eco] [--native <dependencies>]] [<project>] [-- <arguments>]\n       kaochbuan test [--watch] [--service] [--workspace | -p <package>] [<filter>] [-- <options of libtest>]\n       kaochbuan list|stop|clean";
     let mut a = a.iter().cloned();
     let watch = match a.next().as_deref() {
         Some("run") => false,
@@ -151,8 +151,7 @@ fn main() -> anyhow::Result<()> {
         Some("service") => return service::main(),
         Some("list" | "stop") => std::process::exit(client::ask(&args[0])?),
         Some("test") => {
-            let code =
-                kaochbuan::deep_thread("main").spawn(move || test::main(&args[1..]))?.join().expect("main thread")?;
+            let code = kaochbuan::deep_thread("main").spawn(move || test::main(&args))?.join().expect("main thread")?;
             std::process::exit(code)
         }
         Some("clean") => return clean::main(),

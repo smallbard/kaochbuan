@@ -614,6 +614,14 @@ impl<'db> Cx<'db> {
     pub fn erase(&self, t: Ty<'db>) -> Ty<'db> {
         t.fold_with(&mut Erase(self.it()))
     }
+    /// Generic arguments of a function that only has lifetimes, erased.
+    pub fn only_lifetimes(&self, f: hir_def::FunctionId) -> Option<GenericArgs<'db>> {
+        let args =
+            <GenericArgs<'db> as rustc_type_ir::inherent::GenericArgs<_>>::identity_for_item(self.it(), f.into());
+        args.iter()
+            .all(|a| matches!(a.kind(), rustc_type_ir::GenericArgKind::Lifetime(_)))
+            .then(|| args.fold_with(&mut Erase(self.it())))
+    }
     /// The same type for each writing of what `TypeId` sees as equal.
     pub fn identity(&self, t: Ty<'db>) -> Ty<'db> {
         t.fold_with(&mut Identity(self.it()))

@@ -113,6 +113,10 @@ impl Options<'_> {
     fn is_on(&self, text: &str) -> Option<bool> {
         Some(is_on(self.cfg?, text.trim()))
     }
+    /// The code is that of a test program.
+    fn has_tests(&self) -> bool {
+        self.is_on("test") == Some(true)
+    }
     /// True if an attribute removes this node.
     fn is_off(&self, n: &SyntaxNode) -> bool {
         self.cfg.is_some()
@@ -143,6 +147,14 @@ fn within(t: &str) -> &str {
         }
     }
     t.get(1..).unwrap_or("")
+}
+/// Can this text depend on `cfg(test)`? In an attribute, `cfg!` or `cfg_attr`.
+pub fn speaks_of_tests(text: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices("cfg").any(|(i, _)| {
+        let rest = text[i..].trim_start_matches(word).trim_start().trim_start_matches('!').trim_start();
+        rest.starts_with('(') && within(rest).split(|c| !word(c)).any(|w| w == "test")
+    })
 }
 /// The parts of a text that commas separate.
 fn parts(t: &str) -> Vec<&str> {
@@ -305,7 +317,7 @@ impl Found {
 fn is_public(v: Option<ast::Visibility>) -> bool {
     v.is_some_and(|v| v.syntax().text() == "pub")
 }
-/// Test code is not part of the program.
+/// Test code is not part of the program, unless it is that of the tests.
 fn is_test(n: &SyntaxNode) -> bool {
     n.children().filter(|x| x.kind() == K::ATTR).any(|a| {
         let t: String = a.text().to_string().split_whitespace().collect();
@@ -372,7 +384,7 @@ impl Table {
                     | K::MACRO_CALL
                     | K::TYPE_ALIAS
                     | K::EXTERN_BLOCK
-            ) || is_test(&c)
+            ) || is_test(&c) && !o.has_tests()
                 || o.is_off(&c)
             {
                 continue;
@@ -1297,6 +1309,16 @@ mod tests {
             fates(&[user, defs], &[user, &defs.replace("=> { 1 }", "=> { 2 }")], &["A", "B", "f", "g", "h"]),
             "nnbnn"
         );
+    }
+    #[test]
+    fn what_speaks_of_tests() {
+        for t in ["#[cfg(test)] mod a;", "cfg!( test )", "#[cfg_attr(any(x, test), y)]", "#[cfg(not(all(test, unix)))]"]
+        {
+            assert!(speaks_of_tests(t), "{t}");
+        }
+        for t in ["#[test] fn a() {}", "#[cfg(unix)] mod test;", "cfg(feature = \"tests\")", "let cfg = test;"] {
+            assert!(!speaks_of_tests(t), "{t}");
+        }
     }
     #[test]
     fn options() {

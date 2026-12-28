@@ -197,9 +197,33 @@ after the first one; one of them differs by one file.
   it, a new session replaces the old one.
 - **Little memory is saved on ruff.** The cause is not known yet.
 
+## Tests
+
+Measured on 2026-12-28 with `test --watch` on one test of `ruff_linter`, in three identical worktrees, two rounds for each
+column. The last two are launched together.
+
+| | Alone | Service |
+|---|---|---|
+| First worktree, nothing loaded | 17.6 s | 22 s |
+| First worktree, project already loaded | 17.6 s | 5.9 s |
+| The two others | 19.1 to 20.5 s | 7.5 to 8.8 s |
+| Memory of all the processes | 12.0 GB | 7.4 to 7.6 GB |
+| Edit to the result of the test | 1.8 to 2.2 s | 1.6 to 2.2 s |
+
+A single run of the 351 tests of `globset` takes 1.9 s through the service, once the project is loaded.
+
+- **The base does not know the tests.** It has the code of the programs, without `cfg(test)`, and each session turns one
+  crate into a test program. Loading the tests in the base would take one base for each target.
+- **What `cfg(test)` does not touch is kept.** A file that writes it, or that calls a macro whose expansion writes it at the
+  level of a module, is translated again. For the rest, only the names count, as for a modification of a worktree. An item
+  that calls such a macro in its body is lost too.
+- **The base prepares what the previous run of the target used**, as seen from the crate of the target: the same call can
+  lead to another implementation from the crate of a program.
+- **Control.** With `KAO_CHECK=1`, no difference for the 23,628 functions kept on `globset`, nor for the 45,090 on
+  `ruff_linter`.
+
 ## Known limits
 
-- `kaochbuan test` does not accept `--service`.
 - `list` shows the folder from which a program was launched, not its project.
 - `--native` and `--eco` are not accepted with `--service`.
 - The program has no controlling terminal: it does read from and write to the terminal, but cannot open `/dev/tty`.

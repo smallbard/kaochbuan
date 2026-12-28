@@ -739,3 +739,183 @@ fn reloads_follow_what_was_kept() {
         expect(&b, &wanted.join("|"));
     }
 }
+
+/// A library, without any program: only its tests can start the base.
+const TESTED: &str = r#"
+pub fn name() -> &'static str { "A" }
+#[test] fn right_name() { assert_eq!(name(), include_str!("../name.txt").trim()) }
+#[test] fn right_folder() {
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(std::env::var("CARGO_MANIFEST_DIR").unwrap(), here.to_str().unwrap());
+    assert_eq!(env!("CARGO_MANIFEST_DIR"), here.to_str().unwrap());
+    assert!(std::panic::Location::caller().file().starts_with(here.to_str().unwrap()) || !file!().starts_with('/'));
+    assert_eq!(std::env::var("KAO_TRIAL").unwrap(), "yes");
+}
+"#;
+
+/// What `cfg(test)` changes from one file to another: the code already translated for the program must not be used there.
+const FLIP: &str = r#"
+#[cfg(not(test))] pub(crate) use crate::one as chosen;
+#[cfg(test)] pub(crate) use crate::two as chosen;
+macro_rules! both { ($n:ident) => { #[cfg(test)] pub fn $n() -> u32 { 20 } #[cfg(not(test))] pub fn $n() -> u32 { 10 } } }
+pub(crate) use both;
+pub trait Size { fn size(&self) -> u32 { 100 } }
+#[cfg(not(test))] impl Size for u8 {}
+#[cfg(test)] impl Size for u8 { fn size(&self) -> u32 { 200 } }
+pub struct Held { #[cfg(test)] pub more: [u64; 4], pub n: u32 }
+impl Held { pub fn new() -> Held { Held { #[cfg(test)] more: [7; 4], n: 5 } } }
+"#;
+/// It never speaks of tests itself.
+const USES: &str = r#"
+use crate::flip::{Held, Size, both, chosen};
+both!(made);
+pub fn sum() -> u32 { chosen::n() + made() + 1u8.size() + held(&Held::new()) + same(4) }
+fn held(h: &Held) -> u32 { h.n + size_of_val(h) as u32 }
+pub fn same(n: u32) -> u32 { (0..n).map(|i| i * i).sum() }
+"#;
+
+/// Macros of another crate: only their expansion speaks of tests.
+const MACROS: &str = r#"
+#[macro_export] macro_rules! deep { () => {{ #[cfg(not(test))] let n = 0; #[cfg(test)] let n = 1000; n }} }
+#[macro_export] macro_rules! outer { () => { $crate::deep!() } }
+#[macro_export] macro_rules! extra { () => { #[cfg(test)] pub fn shadow() -> u32 { 5000 } } }
+"#;
+/// Each of these files has only one reason to change, that it does not write.
+const ALONE: [(&str, &str); 7] = [
+    ("calls", "pub fn called() -> u32 { macros::outer!() }\n"),
+    ("one", "pub fn n() -> u32 { 1 }\n"),
+    ("two", "pub fn n() -> u32 { 2 }\n"),
+    ("names", "use crate::flip::chosen;\npub fn named() -> u32 { chosen::n() }\n"),
+    ("plain", "pub fn shadow() -> u32 { 3000 }\n"),
+    ("extra", "pub use crate::plain::*;\nmacros::extra!();\n"),
+    ("shadow", "pub fn shadowed() -> u32 { crate::extra::shadow() }\n"),
+];
+
+#[test]
+fn what_tests_change() {
+    let r = Repo::new("flip");
+    r.write("a/src/main.rs", "fn main() { println!(\"{:?}\", sample::all()) }\n");
+    r.write("a/src/flip.rs", FLIP);
+    r.write("a/src/uses.rs", USES);
+    let manifest = std::fs::read_to_string(r.tree("a").join("Cargo.toml")).unwrap();
+    r.write("a/Cargo.toml", format!("{manifest}\n[dependencies]\nmacros = {{ path = \"macros\" }}\n"));
+    r.write("a/macros/Cargo.toml", "[package]\nname = \"macros\"\nedition = \"2024\"\n");
+    r.write("a/macros/src/lib.rs", MACROS);
+    for (n, t) in ALONE {
+        r.write(&format!("a/src/{n}.rs"), t);
+    }
+    let lib = "pub mod calls;\npub mod extra;\npub mod flip;\npub mod names;\npub mod one;\npub mod two;\npub mod plain;\npub mod shadow;\npub mod uses;\n\
+        pub fn all() -> [u32; 4] { [uses::sum(), calls::called(), names::named(), shadow::shadowed()] }\n\
+        #[test] fn sum() { assert_eq!(all(), [281, 1000, 2, 5000]) }\n";
+    r.write("a/src/lib.rs", lib);
+    r.commit();
+    r.worktree("b");
+    r.write("b/src/uses.rs", USES.replace("i * i", "i * i + 0"));
+    // 1 + 10 + 100 + 5 + 4 + 14: the base has the code of the program, then prepares that of the tests.
+    for _ in 0..2 {
+        r.run("a", &["--quiet", "--no-check", "--service"], "[134, 0, 1, 3000]\n");
+        for tree in ["a", "b"] {
+            let a = ["test", "--service", "--no-check", "--lib"];
+            let o = r.command(&a, &r.tree(tree)).env("KAO_CHECK", "1").output().unwrap();
+            let e = text(&o.stderr);
+            assert!(o.status.success() && e.contains(" 0 differences"), "{tree}: {e}{}", text(&o.stdout));
+        }
+        // A change: the base prepares again before it answers.
+        r.write("a/src/lib.rs", format!("{lib}pub fn more() {{}}\n"));
+    }
+    assert_eq!(r.bases(), 1);
+}
+
+#[test]
+fn tests_of_worktrees() {
+    let r = Repo::new("tests");
+    r.git(&["rm", "-q", "-r", "src"]);
+    r.write("a/src/lib.rs", TESTED);
+    r.write("a/name.txt", "A\n");
+    r.write("a/tests/api.rs", "#[test] fn outside() { assert!(!sample::name().is_empty()) }\n");
+    r.commit();
+    r.worktree("b");
+    r.write("b/src/lib.rs", TESTED.replace("{ \"A\" }", "{ \"B\" }"));
+    r.write("b/name.txt", "B\n");
+    // Another target, that the base does not have.
+    r.write("b/tests/more.rs", "#[test] fn more() { assert_eq!(sample::name(), \"B\") }\n");
+    let run = |tree: &str, more: &[&str]| {
+        let o = r.command(&[&["test", "--service", "--no-check"], more].concat(), &r.tree(tree)).output().unwrap();
+        let mut v: Vec<String> = text(&o.stdout)
+            .lines()
+            .filter(|l| l.starts_with("test ") && l.contains(" ... "))
+            .map(str::to_owned)
+            .collect();
+        v.sort();
+        (v.join("\n"), o.status.code(), text(&o.stderr).into_owned())
+    };
+    for _ in 0..2 {
+        let (got, code, err) = run("a", &[]);
+        assert_eq!(got, "test outside ... ok\ntest right_folder ... ok\ntest right_name ... ok", "{err}");
+        assert_eq!(code, Some(0));
+        let (got, code, err) = run("b", &[]);
+        assert_eq!(
+            got, "test more ... ok\ntest outside ... ok\ntest right_folder ... ok\ntest right_name ... ok",
+            "{err}"
+        );
+        assert_eq!(code, Some(0));
+    }
+    let (_, code, err) = run("a", &["-p", "nowhere"]);
+    assert!(code == Some(1) && err.contains("no package `nowhere`"), "{err}");
+    // A program asked for later comes from the same base.
+    r.write("a/src/main.rs", "fn main() { println!(\"{}\", sample::name()) }\n");
+    r.run("a", &["--quiet", "--no-check", "--service"], "A\n");
+    assert_eq!(run("a", &["--lib", "right_name"]).1, Some(0));
+    assert_eq!(r.bases(), 1);
+}
+
+#[test]
+fn watched_tests_of_worktrees() {
+    let r = Repo::new("watched");
+    r.write("a/src/lib.rs", TESTED);
+    r.write("a/name.txt", "A\n");
+    r.commit();
+    r.worktree("b");
+    let watch = |tree: &str| {
+        let (c, lines) =
+            follow(&mut r.command(&["test", "--lib", "--service", "--watch", "--no-check"], &r.tree(tree)));
+        (Kill(c), lines)
+    };
+    let until = |lines: &Receiver<String>, what: &str| {
+        let mut all = String::new();
+        loop {
+            match lines.recv_timeout(Duration::from_secs(60)) {
+                Ok(l) if l.contains(what) => return all,
+                Ok(l) => all += &format!("{l}\n"),
+                Err(e) => panic!("no `{what}`: {e}\n{all}"),
+            }
+        }
+    };
+    let (_a, a) = watch("a");
+    until(&a, ": ok, in");
+    let (b_child, b) = watch("b");
+    until(&b, ": ok, in");
+    r.write("b/src/lib.rs", TESTED.replace("{ \"A\" }", "{ \"B\" }"));
+    until(&b, ": failed, in");
+    r.write("b/src/lib.rs", TESTED);
+    until(&b, ": ok, in");
+    // What needs a new start: the client asks for the tests again.
+    append(&r.tree("b/Cargo.toml"), FEATURE);
+    r.write("b/src/lib.rs", TESTED.replace("{ \"A\" }", "{ if cfg!(feature = \"x\") { \"X\" } else { \"A\" } }"));
+    assert!(until(&b, ": failed, in").contains("restarting"));
+    // Nothing of that reached the other one.
+    assert!(a.try_recv().is_err());
+    // The end of the client is that of all its processes: the base then has a single session.
+    drop(b_child);
+    let sessions = || {
+        let o = r.command(&["list"], &r.sample.dir).output().unwrap();
+        text(&o.stdout).lines().filter(|l| l.contains("program ")).count()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while sessions() != 1 {
+        assert!(Instant::now() < end, "the session did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    r.write("a/src/lib.rs", TESTED.replace("{ \"A\" }", "{ \"A2\" }"));
+    until(&a, ": failed, in");
+}

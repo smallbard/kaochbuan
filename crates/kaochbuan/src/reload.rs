@@ -1223,6 +1223,14 @@ impl<'db> Machine<'db> {
         delta: &depend::Delta,
     ) -> (usize, usize) {
         self.set_libs(Some(project));
+        self.look_from(krate);
+        self.changes.version.set(self.changes.version.get() + 1);
+        self.changes.epoch.set(self.changes.epoch.get() + 1);
+        self.locked(|| self.keep_only(files, kept, delta))
+    }
+    /// Translates from now on as seen by this crate: only the implementations of the crates that it uses are found. What is
+    /// already translated remains. No program must be running.
+    pub fn look_from(&mut self, krate: base_db::Crate) {
         let (layouts, coroutines, futures, rec) = (
             std::mem::take(&mut self.cx.layouts),
             std::mem::take(&mut self.cx.coroutines),
@@ -1231,9 +1239,6 @@ impl<'db> Machine<'db> {
         );
         self.cx = crate::il::ty::Cx::new(self.cx.db, crate::il::ty::Cx::env_empty(krate), false);
         (self.cx.layouts, self.cx.coroutines, self.cx.futures, self.cx.rec) = (layouts, coroutines, futures, rec);
-        self.changes.version.set(self.changes.version.get() + 1);
-        self.changes.epoch.set(self.changes.epoch.get() + 1);
-        self.locked(|| self.keep_only(files, kept, delta))
     }
     /// Forgets what the new sources make wrong.
     fn keep_only(
@@ -1262,10 +1267,10 @@ impl<'db> Machine<'db> {
             if !v.entry(self, i) {
                 return false;
             }
-            // The functions that call it keep the address of its slot: only the code goes away. Optimized code may
-            // contain that of another function.
+            // The functions that call it keep the address of its slot: only the code goes away. Optimized code contains
+            // that of other functions.
             if let Some(c) = e.code.get()
-                && (!v.code(self, i) || c.opt.is_some() || !c.inlined.is_empty())
+                && !(v.code(self, i) && c.inlined.iter().all(|e| v.code(self, &e.inst)))
             {
                 c.retire();
                 e.code.set(None);
