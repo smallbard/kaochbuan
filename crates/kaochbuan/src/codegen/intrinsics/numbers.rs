@@ -24,12 +24,12 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
     let float = |f: fn(f64) -> f64, g: fn(f32) -> f32| -> Res<NativeFn> {
         Ok(if cx.size(tys[0])? == 4 {
             Rc::new(move |a, d| unsafe {
-                *(d as *mut f32) = g(*(a[0] as *const f32));
+                (d as *mut f32).write_unaligned(g((a[0] as *const f32).read_unaligned()));
                 Ok(())
             })
         } else {
             Rc::new(move |a, d| unsafe {
-                *(d as *mut f64) = f(*(a[0] as *const f64));
+                (d as *mut f64).write_unaligned(f((a[0] as *const f64).read_unaligned()));
                 Ok(())
             })
         })
@@ -37,12 +37,14 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
     let float2 = |f: fn(f64, f64) -> f64, g: fn(f32, f32) -> f32| -> Res<NativeFn> {
         Ok(if cx.size(tys[0])? == 4 {
             Rc::new(move |a, d| unsafe {
-                *(d as *mut f32) = g(*(a[0] as *const f32), *(a[1] as *const f32));
+                (d as *mut f32)
+                    .write_unaligned(g((a[0] as *const f32).read_unaligned(), (a[1] as *const f32).read_unaligned()));
                 Ok(())
             })
         } else {
             Rc::new(move |a, d| unsafe {
-                *(d as *mut f64) = f(*(a[0] as *const f64), *(a[1] as *const f64));
+                (d as *mut f64)
+                    .write_unaligned(f((a[0] as *const f64).read_unaligned(), (a[1] as *const f64).read_unaligned()));
                 Ok(())
             })
         })
@@ -81,7 +83,7 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
             let left = name == "rotate_left";
             Rc::new(move |a, d| unsafe {
                 let b = n as u32 * 8;
-                let s = *(a[1] as *const u32) % b;
+                let s = (a[1] as *const u32).read_unaligned() % b;
                 let s = if left { s } else { (b - s) % b };
                 let x = load(a[0], n);
                 wr(d, if s == 0 { x } else { x << s | x >> (b - s) }, n);
@@ -124,18 +126,24 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
         "round_ties_even_f64" | "round_ties_even_f32" => float(f64::round_ties_even, f32::round_ties_even)?,
         "powf64" | "powf32" => float2(f64::powf, f32::powf)?,
         "powif64" => Rc::new(|a, d| unsafe {
-            *(d as *mut f64) = (*(a[0] as *const f64)).powi(*(a[1] as *const i32));
+            (d as *mut f64)
+                .write_unaligned((a[0] as *const f64).read_unaligned().powi((a[1] as *const i32).read_unaligned()));
             Ok(())
         }),
         "powif32" => Rc::new(|a, d| unsafe {
-            *(d as *mut f32) = (*(a[0] as *const f32)).powi(*(a[1] as *const i32));
+            (d as *mut f32)
+                .write_unaligned((a[0] as *const f32).read_unaligned().powi((a[1] as *const i32).read_unaligned()));
             Ok(())
         }),
         "copysignf64" | "copysignf32" => float2(f64::copysign, f32::copysign)?,
         "maximum_number_nsz_f64" | "maximum_number_nsz_f32" | "maxnumf64" | "maxnumf32" => float2(f64::max, f32::max)?,
         "minimum_number_nsz_f64" | "minimum_number_nsz_f32" | "minnumf64" | "minnumf32" => float2(f64::min, f32::min)?,
         "fmaf64" | "fmuladdf64" => Rc::new(|a, d| unsafe {
-            *(d as *mut f64) = (*(a[0] as *const f64)).mul_add(*(a[1] as *const f64), *(a[2] as *const f64));
+            (d as *mut f64).write_unaligned(
+                (a[0] as *const f64)
+                    .read_unaligned()
+                    .mul_add((a[1] as *const f64).read_unaligned(), (a[2] as *const f64).read_unaligned()),
+            );
             Ok(())
         }),
         _ => return Ok(None),

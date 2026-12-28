@@ -283,13 +283,17 @@ extern "C" fn start(s: *mut Start) -> *mut u8 {
 /// `pthread_create`, followed by the thread destructors of the program.
 pub unsafe fn create(m: Handle, a: &[*mut u8]) -> i32 {
     unsafe {
-        let s = Box::into_raw(Box::new(Start { machine: m, f: *(a[2] as *const _), arg: *(a[3] as *const _) }));
+        let s = Box::into_raw(Box::new(Start {
+            machine: m,
+            f: std::ptr::read_unaligned(a[2] as *const _),
+            arg: std::ptr::read_unaligned(a[3] as *const _),
+        }));
         let f: extern "C" fn(*mut Start) -> *mut u8 = start;
         let threads = &(*s).machine.get().program.others as *const AtomicUsize;
         (*threads).fetch_add(1, SeqCst);
         let r = libc::pthread_create(
-            *(a[0] as *const _),
-            *(a[1] as *const _),
+            std::ptr::read_unaligned(a[0] as *const _),
+            std::ptr::read_unaligned(a[1] as *const _),
             std::mem::transmute::<
                 extern "C" fn(*mut Start) -> *mut u8,
                 extern "C" fn(*mut libc::c_void) -> *mut libc::c_void,

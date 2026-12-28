@@ -13,7 +13,7 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
     Ok(Some(match name {
         // Returns the payload put in a box by the unwinding.
         "__rust_panic_cleanup" => Rc::new(|a, d| unsafe {
-            *(d as *mut [usize; 2]) = *Box::from_raw(ptr!(a[0]) as *mut [usize; 2]);
+            (d as *mut [usize; 2]).write_unaligned(*Box::from_raw(ptr!(a[0]) as *mut [usize; 2]));
             Ok(())
         }),
         "__rust_no_alloc_shim_is_unstable_v2" | "const_deallocate" => nop(),
@@ -59,27 +59,27 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
         "pthread_create" => {
             let h = Handle::new(m);
             Rc::new(move |a, d| unsafe {
-                *(d as *mut i32) = sync::create(h, a);
+                (d as *mut i32).write_unaligned(sync::create(h, a));
                 Ok(())
             })
         }
         "pthread_key_create" => {
             let h = Handle::new(m);
             Rc::new(move |a, d| unsafe {
-                let r = libc::pthread_key_create(*(a[0] as *const _), None);
+                let r = libc::pthread_key_create((a[0] as *const *mut libc::pthread_key_t).read_unaligned(), None);
                 if r == 0 && us!(a[1]) != 0 {
-                    h.get().program.add_key(**(a[0] as *const *const libc::pthread_key_t), us!(a[1]));
+                    h.get().program.add_key(*(a[0] as *const *const libc::pthread_key_t).read_unaligned(), us!(a[1]));
                 }
-                *(d as *mut i32) = r;
+                (d as *mut i32).write_unaligned(r);
                 Ok(())
             })
         }
         "pthread_key_delete" => {
             let h = Handle::new(m);
             Rc::new(move |a, d| unsafe {
-                let k = *(a[0] as *const libc::pthread_key_t);
+                let k = (a[0] as *const libc::pthread_key_t).read_unaligned();
                 h.get().program.forget_key(k);
-                *(d as *mut i32) = libc::pthread_key_delete(k);
+                (d as *mut i32).write_unaligned(libc::pthread_key_delete(k));
                 Ok(())
             })
         }
@@ -88,12 +88,12 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
             Rc::new(move |a, _| {
                 let m = h.get();
                 if m.live && m.program.in_main() {
-                    m.thread().exiting.set(Some(unsafe { *(a[0] as *const i32) }));
+                    m.thread().exiting.set(Some(unsafe { (a[0] as *const i32).read_unaligned() }));
                     return Err("exit".into());
                 }
                 m.outside(|| {
                     h.get().finish_thread();
-                    unsafe { libc::exit(*(a[0] as *const i32)) }
+                    unsafe { libc::exit((a[0] as *const i32).read_unaligned()) }
                 });
                 Ok(())
             })
@@ -104,7 +104,8 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
         }),
         "min_stack_size" => konst(libc::PTHREAD_STACK_MIN as u128, 8),
         "pthread_attr_setstacksize" => Rc::new(|a, d| unsafe {
-            *(d as *mut i32) = libc::pthread_attr_setstacksize(ptr!(a[0]) as *mut _, us!(a[1]).max(256 << 20));
+            (d as *mut i32)
+                .write_unaligned(libc::pthread_attr_setstacksize(ptr!(a[0]) as *mut _, us!(a[1]).max(256 << 20)));
             Ok(())
         }),
         n if raw_syscall(n) => {
@@ -121,11 +122,15 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
             })
         }
         "sigaction" => Rc::new(|a, d| unsafe {
-            *(d as *mut i32) = signal::action(*(a[0] as *const i32), ptr!(a[1]) as *const _, ptr!(a[2]) as *mut _);
+            (d as *mut i32).write_unaligned(signal::action(
+                (a[0] as *const i32).read_unaligned(),
+                ptr!(a[1]) as *const _,
+                ptr!(a[2]) as *mut _,
+            ));
             Ok(())
         }),
         "signal" => Rc::new(|a, d| unsafe {
-            us_w(d, signal::simple(*(a[0] as *const i32), us!(a[1])));
+            us_w(d, signal::simple((a[0] as *const i32).read_unaligned(), us!(a[1])));
             Ok(())
         }),
         _ => return Ok(None),

@@ -541,7 +541,7 @@ impl<'db> Gen<'_, 'db> {
             let m = crate::runtime::machine::Handle::new(self.m);
             self.ops.push(Op::Native {
                 f: std::rc::Rc::new(move |_, d| unsafe {
-                    *(d as *mut *mut u8) = m.get().local(p, l);
+                    (d as *mut *mut u8).write_unaligned(m.get().local(p, l));
                     Ok(())
                 }),
                 args: [].into(),

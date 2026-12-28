@@ -1,12 +1,13 @@
 //! Intrinsics and functions of the allocator, implemented by the machine.
+// An operand is read where it is, perhaps in a `packed` structure: nothing is aligned.
 macro_rules! ptr {
     ($a:expr) => {
-        *($a as *const *mut u8)
+        ($a as *const *mut u8).read_unaligned()
     };
 }
 macro_rules! us {
     ($a:expr) => {
-        *($a as *const usize)
+        ($a as *const usize).read_unaligned()
     };
 }
 

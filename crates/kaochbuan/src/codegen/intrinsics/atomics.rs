@@ -49,7 +49,7 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
     let rmw = |f: fn(u128, u128, u8) -> u128| -> Res<NativeFn> {
         let n = atomic_size(cx, tys[1])?;
         Ok(Rc::new(move |a, d| unsafe {
-            let (p, b) = (*(a[0] as *const *mut u8), load(a[1], n));
+            let (p, b) = ((a[0] as *const *mut u8).read_unaligned(), load(a[1], n));
             loop {
                 let old = load(p, n);
                 if swap(p, old, f(old, b, n), n).is_ok() {

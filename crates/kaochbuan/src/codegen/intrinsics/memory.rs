@@ -63,7 +63,7 @@ pub fn native<'db>(c: &Call<'_, 'db>) -> Res<Option<NativeFn>> {
         "compare_bytes" => Rc::new(|a, d| unsafe {
             let n = us!(a[2]);
             let (x, y) = (std::slice::from_raw_parts(ptr!(a[0]), n), std::slice::from_raw_parts(ptr!(a[1]), n));
-            *(d as *mut i32) = x.cmp(y) as i32;
+            (d as *mut i32).write_unaligned(x.cmp(y) as i32);
             Ok(())
         }),
         "raw_eq" => {

@@ -197,14 +197,14 @@ pub fn native<'db>(cx: &Cx<'db>, name: &str, tys: &[Ty<'db>], ret: Ty<'db>) -> R
             let ((t, _), n) = (lanes(cx, tys[0])?, cx.size(ret)?);
             Rc::new(move |a, d| unsafe {
                 std::ptr::copy(a[0], d, n);
-                std::ptr::copy(a[2], at(d, *(a[1] as *const u32) as usize, t), t.size as usize);
+                std::ptr::copy(a[2], at(d, (a[1] as *const u32).read_unaligned() as usize, t), t.size as usize);
                 Ok(())
             })
         }
         "extract" | "extract_dyn" => {
             let (t, _) = lanes(cx, tys[0])?;
             Rc::new(move |a, d| unsafe {
-                std::ptr::copy(at(a[0], *(a[1] as *const u32) as usize, t), d, t.size as usize);
+                std::ptr::copy(at(a[0], (a[1] as *const u32).read_unaligned() as usize, t), d, t.size as usize);
                 Ok(())
             })
         }
