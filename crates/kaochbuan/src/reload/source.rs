@@ -694,7 +694,8 @@ pub struct Diff {
     /// Their names lead to them without any import.
     macros: Names,
     pub scope: Scope,
-    /// Items added: they can hide others for whoever imports `*`.
+    /// Items added: they can hide others for whoever imports `*`. If the file itself imports `*`, they are also in `names`:
+    /// a path to this file led elsewhere.
     free: Names,
     /// Methods added and associated constants changed, the types that have them, and their trait if it is of the workspace.
     methods: HashMap<Name, HashSet<(Option<Name>, Option<Name>)>>,
@@ -960,6 +961,9 @@ impl Diff {
                         d.files.entry(*f).or_default().names.insert(r.name);
                         if x.is_none() {
                             d.free.add(r.name, *f, r.public);
+                            if a.glob || b.glob {
+                                d.names.add(r.name, *f, r.public);
+                            }
                         }
                     }
                 }
@@ -995,6 +999,9 @@ impl Diff {
                         if u.public { &mut d.names } else { &mut d.inner }.add(u.leaf, *f, u.public);
                     } else {
                         d.free.add(u.leaf, *f, u.public);
+                        if a.glob || b.glob {
+                            d.names.add(u.leaf, *f, u.public);
+                        }
                     }
                 }
             }
@@ -1264,6 +1271,14 @@ mod tests {
         ); // `k` is gone.
         assert_eq!(fates(&[old], &[&format!("#![no_std]\n{old}")], &["g"]), "s");
         assert_eq!(fates(&[old], &[&format!("{old}\n#[cfg(test)] mod tests {{ fn f() {{}} }}")], &["g"]), "n");
+    }
+    #[test]
+    fn added_over_a_glob() {
+        // `crate::b::x` led to what the `*` of `b` gives.
+        let user = "fn f() { crate::b::x() } fn g() { crate::b::y() }";
+        let b = "pub use crate::c::*;";
+        assert_eq!(fates(&[user, b], &[user, &format!("{b} pub fn x() {{}}")], &["f", "g"]), "bn");
+        assert_eq!(fates(&[user, b], &[user, &format!("{b} pub use crate::d::x;")], &["f", "g"]), "bn");
     }
     #[test]
     fn names_from_elsewhere() {
