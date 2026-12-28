@@ -247,6 +247,10 @@ fn has_doc_tests(text: &str) -> bool {
     })
 }
 
+/// The tests for the harness: none if the target has its own, which ignores `#[test]`.
+fn for_harness(db: &RootDatabase, k: Crate, t: &Target) -> Vec<String> {
+    if t.own_harness { vec![] } else { collect(db, k) }
+}
 /// Call of the harness for each test, in the order of their names: `libtest` relies on it.
 fn collect(db: &RootDatabase, k: Crate) -> Vec<String> {
     let edition = k.edition(db);
@@ -470,7 +474,7 @@ fn run(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &mut Turn) -> an
     let mut any = false;
     unsafe {
         loaded.become_tests(o, k, |db| {
-            let tests = collect(db, k);
+            let tests = for_harness(db, k, t);
             any = !tests.is_empty();
             if any { harness(&tests) } else { String::new() }
         });

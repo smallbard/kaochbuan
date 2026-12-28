@@ -18,7 +18,7 @@ use hir_def::FunctionId;
 use ide_db::RootDatabase;
 use kaochbuan::{Machine, depend::Delta, harness, project::Front, reload::Edit};
 
-use super::{FAILED, Loaded, Needs, Target, collect, entry, fresh, room, settle_in};
+use super::{FAILED, Loaded, Needs, Target, collect, entry, for_harness, fresh, room, settle_in};
 use crate::{Options, Reloader, Shared};
 
 /// Exit code of the process of a target that cannot go on.
@@ -331,7 +331,7 @@ fn follow(o: &Options, loaded: Loaded, k: Crate, t: &Target, turn: &File) -> any
     let (mut tests, mut own) = (vec![], false);
     let root = unsafe {
         loaded.become_tests(o, k, |db| {
-            tests = collect(db, k);
+            tests = for_harness(db, k, t);
             own = tests.is_empty() && entry(db, k, t, false).is_some();
             if own { String::new() } else { super::harness(&tests) }
         })

@@ -56,7 +56,7 @@ fn sample(name: &str) -> Sample {
             ),
             ("tests/api.rs", "#[test] fn outside() { assert!(sample::add(2, 2) == 4 && !sample::seen_as_test()) }\n"),
             ("tests/gated.rs", "#[test] fn gated() {}\n"),
-            ("tests/own.rs", "fn main() { println!(\"test own ... ok\") }\n"),
+            ("tests/own.rs", "fn main() { println!(\"test own ... ok\") }\n#[test] fn never_run() {}\n"),
             ("tests/program.rs", "#[test] fn program() { assert!(!env!(\"CARGO_BIN_EXE_sample\").is_empty()) }\n"),
         ],
     )
