@@ -55,6 +55,11 @@ measurements, except where a single one is given as such.
 Other changes, for one test of ruff_linter (single measurements): 1.7 s for a new test or a type that changes, 0.1 to 0.9 s
 to find that the test does not use the change. The start takes 15 s, and the processes hold about 2.7 GB, largely shared.
 
+On 2026-12-28, for `ruff_linter`, medians of 5 changes: 1.9 s for one snapshot test, 2.8 s for the 93 tests of
+`pyflakes`, and 4 to 6 s with cargo. The test of the table above does almost nothing; this one spends 1.3 s running.
+
+- **What runs before `main` was looked for in the whole project after each change**, which took 0.7 s. salsa now keeps the
+  result for each function: a reload went from 1.0 to 0.2 s.
 - **It pays on large packages**, where cargo spends seconds on compiling and linking, and for a few tests.
 - **It does not pay on small ones**, where cargo needs less than half a second.
 - **Tests that compute a lot lose part of the gain**: the code runs more slowly than that of rustc.

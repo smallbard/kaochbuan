@@ -3,9 +3,12 @@
 //!
 //! No list of these statics exists. To look for them only where they can be, the search starts from the crates whose text
 //! names this section, and goes through those that depend on them: the macros that make such statics come from there.
+//!
+//! `test --watch` asks for them after each modification. The queries below are therefore kept by salsa, which only does
+//! again those that a modified file reaches.
 use std::{collections::HashSet, sync::Mutex};
 
-use base_db::{Crate, all_crates, relevant_crates};
+use base_db::{Crate, FileText, all_crates, relevant_crates};
 use hir_def::{
     AssocItemId, DefWithBodyId, FunctionId, HasModule, Lookup, ModuleDefId, StaticId,
     expr_store::Body,
@@ -32,12 +35,28 @@ pub(crate) fn mark(f: vfs::FileId, text: &str) {
 }
 
 /// Does a file of this crate that satisfies `what` exist? Those of its folder, even if no `mod` reaches them.
-fn mentions(db: &dyn HirDatabase, k: Crate, what: impl Fn(&str) -> bool) -> bool {
+fn mentions(db: &dyn HirDatabase, k: Crate, what: impl Fn(FileText) -> bool) -> bool {
     let root = db.source_root(db.file_source_root(k.data(db).root_file_id).source_root_id(db)).source_root(db);
     root.iter().any(|f| {
         let rust = root.path_for_file(&f).and_then(|p| p.name_and_extension()).is_some_and(|n| n.1 == Some("rs"));
-        rust && what(db.file_text(f).text(db))
+        rust && what(db.file_text(f))
     })
+}
+#[salsa::tracked(returns(copy))]
+fn names_section(db: &dyn HirDatabase, f: FileText) -> bool {
+    f.text(db).contains(SECTION)
+}
+/// Does this crate contain the section in its own text?
+#[salsa::tracked(returns(copy))]
+fn makes_some(db: &dyn HirDatabase, k: Crate) -> bool {
+    mentions(db, k, |f| names_section(db, f))
+}
+/// Dependencies that the text of this file names, by their rank.
+#[salsa::tracked(returns(ref))]
+fn named_there(db: &dyn HirDatabase, f: FileText, k: Crate) -> Box<[usize]> {
+    let text = f.text(db);
+    let all = k.data(db).dependencies.iter().enumerate();
+    all.filter(|(_, d)| has_word(text, d.name.as_str())).map(|(i, _)| i).collect()
 }
 /// Does this word appear there?
 fn has_word(text: &str, word: &str) -> bool {
@@ -61,14 +80,14 @@ fn crates(db: &dyn HirDatabase, main: Crate) -> Vec<Crate> {
         }
         // Its own statics would be for the compiler. But if it names the section, it makes some where it is used.
         if d.target_kind.is_proc_macro() {
-            if marked.contains(&k) || d.origin.is_local() && mentions(db, k, |t| t.contains(SECTION)) {
+            if marked.contains(&k) || d.origin.is_local() && makes_some(db, k) {
                 can.insert(k);
             }
             continue;
         }
         if d.dependencies.iter().any(|d| can.contains(&d.crate_id))
             || marked.contains(&k)
-            || d.origin.is_local() && mentions(db, k, |t| t.contains(SECTION))
+            || d.origin.is_local() && makes_some(db, k)
         {
             can.insert(k);
         }
@@ -87,8 +106,8 @@ fn crates(db: &dyn HirDatabase, main: Crate) -> Vec<Crate> {
             continue;
         }
         order.push(k);
-        for d in k.data(db).dependencies.iter().filter(|d| can.contains(&d.crate_id)) {
-            if !linked.contains(&d.crate_id) && mentions(db, k, |t| has_word(t, d.name.as_str())) {
+        for (i, d) in k.data(db).dependencies.iter().enumerate().filter(|(_, d)| can.contains(&d.crate_id)) {
+            if !linked.contains(&d.crate_id) && mentions(db, k, |f| named_there(db, f, k).contains(&i)) {
                 linked.insert(d.crate_id);
             }
         }
@@ -105,6 +124,7 @@ fn priority(db: &dyn HirDatabase, s: StaticId) -> Option<u32> {
 /// Can the body of this function contain such a static? `ctor` puts its own inside the function that it is applied to,
 /// which then comes from a macro, and `salsa` accepts functions declared in others. All the bodies would take too long to
 /// read: the text decides.
+#[salsa::tracked(returns(copy))]
 fn can_hide(db: &dyn HirDatabase, f: FunctionId) -> bool {
     let src = f.lookup(db).source(db);
     let Some(body) = src.value.body() else { return false };
@@ -134,6 +154,12 @@ fn own_attribute(a: &str) -> bool {
     ];
     let name = a.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
     !PLAIN.contains(&name)
+}
+#[salsa::tracked(returns(ref))]
+fn statics_of(db: &dyn HirDatabase, k: Crate) -> Box<[(u32, StaticId)]> {
+    let mut all = vec![];
+    statics(db, crate_def_map(db, k), &mut all);
+    all.into()
 }
 /// Statics of these modules, of their unnamed constants and of some functions: this is where macros hide them.
 fn statics(db: &dyn HirDatabase, map: &DefMap, all: &mut Vec<(u32, StaticId)>) {
@@ -182,7 +208,7 @@ impl<'db> Machine<'db> {
         let db = self.cx.db;
         let mut all = vec![];
         for k in crates(db, main) {
-            statics(db, crate_def_map(db, k), &mut all);
+            all.extend_from_slice(statics_of(db, k));
         }
         all.sort_by_key(|s| s.0);
         let all: Vec<StaticId> = all.into_iter().map(|s| s.1).collect();
