@@ -58,3 +58,27 @@ fn a_macro_keeps_its_edition() {
     let o = p.kaochbuan(&["run", "--quiet"]).output().unwrap();
     assert_eq!(text(&o.stdout), "variable\ntemporary\n9\ntemporary\nvariable\n9\n", "{}", text(&o.stderr));
 }
+
+/// `pub use` of a name that `pub(crate) use m::*` also brings: the first one decides who sees it, even if it is resolved
+/// last.
+#[test]
+fn a_name_imported_twice_is_public() {
+    let p = Sample::new("imports", &[]);
+    p.write("Cargo.toml", &alone("sample", "[dependencies]\ndep = { path = \"dep\" }\nkeep = { path = \"keep\" }\n"));
+    p.write("keep/Cargo.toml", &package("keep", "[lib]\nproc-macro = true\n"));
+    p.write("keep/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro_derive(Meta)] pub fn meta(_: TokenStream) -> TokenStream { TokenStream::new() }\n#[proc_macro_attribute] pub fn keep(_: TokenStream, t: TokenStream) -> TokenStream { t }\n");
+    p.write("dep/Cargo.toml", &package("dep", "[dependencies]\nkeep = { path = \"../keep\" }\n"));
+    p.write("dep/src/lib.rs", "pub use rules::one::rules::X;\npub use tell::Tell;\npub mod rules;\nmod tell;\n");
+    p.write("dep/src/tell.rs", "pub trait Tell { fn go(&self) -> u8; }\n");
+    p.write("dep/src/rules/mod.rs", "pub mod one;\n");
+    p.write("dep/src/rules/one/mod.rs", "pub(crate) mod rules;\n");
+    p.write(
+        "dep/src/rules/one/rules/mod.rs",
+        "pub(crate) use bare::*;\npub use errors::X;\npub(crate) use errors::*;\nmod bare;\nmod errors;\n",
+    );
+    p.write("dep/src/rules/one/rules/bare.rs", "use keep::Meta;\nuse crate::Tell;\n#[derive(Meta)] pub(crate) struct Y;\nimpl Tell for Y { #[keep::keep] fn go(&self) -> u8 { 8 } }\n");
+    p.write("dep/src/rules/one/rules/errors.rs", "use keep::{Meta, keep};\nuse crate::Tell;\n#[derive(Meta)] pub struct X { pub n: u8 }\nimpl Tell for X { #[keep] fn go(&self) -> u8 { self.n } }\n#[derive(Meta)] pub(crate) struct Z;\n");
+    p.write("src/main.rs", "use dep::{Tell, X};\nfn main() { println!(\"{}\", X { n: 1 }.go()); }\n");
+    let o = p.kaochbuan(&["run", "--quiet"]).output().unwrap();
+    assert_eq!(text(&o.stdout), "1\n", "{}", text(&o.stderr));
+}

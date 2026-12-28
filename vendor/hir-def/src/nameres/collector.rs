@@ -821,7 +821,10 @@ impl<'db> DefCollector<'db> {
         let mut indeterminate_imports = std::mem::take(&mut self.indeterminate_imports);
         indeterminate_imports.retain_mut(|(directive, partially_resolved)| {
             // An item that a macro gave meanwhile can also have taken the place of the one that a glob had brought.
-            let defs = |r: &PerNs| (r.types.map(|d| d.def), r.values.map(|d| d.def), r.macros.map(|d| d.def));
+            // Its visibility can have changed too.
+            let defs = |r: &PerNs| {
+                (r.types.map(|d| (d.def, d.vis)), r.values.map(|d| (d.def, d.vis)), r.macros.map(|d| (d.def, d.vis)))
+            };
             directive.status = self.resolve_import(directive.module_id, &directive.import);
             match directive.status {
                 PartialResolvedImport::Indeterminate(import)

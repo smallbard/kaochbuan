@@ -43,6 +43,12 @@ impl<Def: PartialEq, Import: Copy + PartialEq> Item<Def, Import> {
     pub(crate) fn is_reresolved_by(&self, def: &Def, import: Option<Import>) -> bool {
         import.is_some() && self.import == import && self.def != *def
     }
+
+    /// kaochbuan: the same for an import that names its item: it can also find it again with another visibility, once
+    /// `pub use m::A` has taken the place of what `pub(crate) use m::*` had brought.
+    pub(crate) fn is_renewed_by(&self, new: &Self, import: Option<Import>) -> bool {
+        import.is_some() && self.import == import && (self.def != new.def || self.vis != new.vis)
+    }
 }
 
 pub type TypesItem = Item<ModuleDefId, ImportOrExternCrate>;
