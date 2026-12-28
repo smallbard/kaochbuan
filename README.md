@@ -186,7 +186,7 @@ If this is harmless for a dependency, add `!` after its name to accept them; mos
 With `--service`, `run`, `watch` and `test` ask a service, started on demand, for a program that is already loaded and
 analyzed. Launching ripgrep again from the same worktree then takes 0.45 s instead of about 3 s, and its worktrees share
 most of their memory. With `test --watch` in three worktrees of ruff, the second and the third are ready in 8 to 9 s
-instead of 19 to 21 s. This mode is on trial, and does not accept `--native` or `--eco`. See
+instead of 19 to 21 s, except the very first time. This mode is on trial, and does not accept `--native` or `--eco`. See
 [ADR 0002](docs/adr/0002-central-service-and-fork-sessions.md).
 
 ## Performance

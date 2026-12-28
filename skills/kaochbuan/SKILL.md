@@ -22,7 +22,11 @@ from what is not started again. cargo still decides whether the work is correct.
 
 What kaochbuan saves is the compilation and the link after each edit. It pays for that once, when it loads the project: 5 s
 for ripgrep, 20 s for ruff. So keep one process for the whole loop. `kaochbuan test` without `--watch` loads the project
-each time, and loses against cargo.
+each time, and loses against cargo. Start it in the background as soon as you know which tests you need, then read the code
+while it loads. For one or two obvious edits, cargo is as good: its first build takes no longer.
+
+The very first launch of a project also builds its macros and learns what the tests use: 50 s until the first answer, for
+three worktrees of ruff at the same time. `project ready in …` does not count this wait, nor the first run of the tests.
 
 As an example, after an edit in the largest crate of ruff, one test takes 1.9 s with `test --watch` and 4 to 6 s with cargo;
 93 tests take 2.8 s. In a small package, where cargo needs less than a second, use cargo.
@@ -44,13 +48,16 @@ As an example, after an edit in the largest crate of ruff, one test takes 1.9 s 
        # edit, save
        <skill>/scripts/verdict.sh watch <log> 412
 
-4. Observe the program itself. `reloaded in …` only says that the new code is in place.
-5. Stop it with `kill` on its process when you have finished: it never ends by itself. Note `$!` at launch, as several of
-   them can be running.
+4. Observe the program itself. `reloaded in …` only says that the new code is in place, and the script does not know when a
+   server listens. Looking can change the state, such as a request that is counted.
+5. Stop it with `kill` on its process when you have finished: it never ends by itself. Note `$!` at launch, without `setsid`
+   in front, which would give another process: `kaochbuan list` does not show the one to stop.
 6. Run `cargo test`, or at least `cargo check`, before you say that the work is done.
 
 The exit code of the script: 0 if all is well, 1 if a test fails or if there is an error, 2 if there was no answer in time
-(120 s, or the last argument). It waits for rustc too; with `--fast` as its first argument, it does not.
+(100 s, or the last argument) or if kaochbuan saw no change in the code: look at `git diff`, an edit made by a script may
+have missed. It waits for rustc too; with `--fast` as its first argument, it does not, and answers in much less than a second
+for a small program.
 
 ### What an edit keeps, and what it does not change
 
@@ -69,10 +76,10 @@ If the state matters:
 
 - Save only code that compiles: if in doubt, run `cargo check` on a copy first. Make edits that depend on each other in
   one write of the file.
-- To add state, use a new `static` instead of a new field.
-- What the program did not record is lost, such as the time at which it started: a `static` added now begins now. See
-  if it can be computed from the state that is still there; otherwise say so. The process is that of kaochbuan, which
-  started a few seconds before the program.
+- First see if what you need can be computed from the state that is still there: it then covers what happened before the
+  edit. Otherwise, use a new `static` instead of a new field. It begins now.
+- What the program did not record is lost, such as the time at which it started: say so. The process is that of kaochbuan,
+  which started a few seconds before the program.
 - If the task requires a change that restarts the program, tell the user before you make it.
 
 If an edit seems to have no effect, look for one of these cases before you doubt your code.
@@ -91,17 +98,20 @@ ripgrep instead of five. Each one sees only the edits of its own worktree, and a
   for ruff, against 2 to 5 s with it. Prefer `--service` for these, even with one worktree.
 - Two servers cannot listen on the same port: give each worktree its own, as well as its own database if it writes there.
 - To finish, `kill` only the process that you launched. `kaochbuan stop` ends the programs of **all** the worktrees and
-  projects, including those of other agents: leave it to the user. A project without a program leaves memory by itself.
+  projects, including those of other agents: leave it to the user. `kaochbuan list` can still show your program for a few
+  seconds. The project stays in memory for the next launch, and leaves it after 30 minutes without a program.
 - `kaochbuan test --watch --service` does the same for the tests, with one process and one log for each worktree. For ruff,
-  the second worktree is ready in 8 s instead of 19 s, and three of them hold 7.5 GB instead of 12 GB. Look at the memory
-  that is free before you launch more of them.
+  once the project is loaded, three worktrees give their first answer in 10 to 14 s, and hold about 8 GB. The very first
+  time, they took up to 20 GB: look at the memory that is free before you launch more of them.
+- `kaochbuan list` counts the shared memory again for each program: do not add its figures.
 
 ## Loop on a few tests
 
     kaochbuan test --watch -p <package> [--lib | --test <name>] [<filter>] > <log> 2>&1 &
 
 Then follow the same steps, with `verdict.sh --fast test <log> …` while you look for the solution: rustc needs a few seconds
-more. Before you say that it works, call it without `--fast`, then run `cargo test` for the rest.
+more. Before you say that it works, call it without `--fast`, then run `cargo test` for the rest: it compiles the project the
+first time.
 
 Choose a filter that keeps only the tests that you need. The first edit is slower than the next ones.
 
@@ -116,7 +126,7 @@ test can pass in a project that does not compile.
 | `[kaochbuan] restarting: …` | The program starts again, without its state |
 | `[kaochbuan] …; the previous version keeps running` | Syntax error: nothing was applied |
 | `[kaochbuan] <function> cannot be translated and will panic` | Type error, or a limit of kaochbuan if rustc accepts the code |
-| `[kaochbuan] cargo check: ok` | rustc accepts the project |
+| `[kaochbuan] cargo check: ok` | rustc accepts the project. Before the line of your edit, it speaks of the previous version |
 | `[kaochbuan] cargo check: 1 error (see above)` | It does not: the errors are just above, one line each |
 | `[kaochbuan] <target>: ok, in …; waiting for a change` | The tests of this target pass |
 | `[kaochbuan] <target>: failed, in …` | At least one fails, see `failures:` above |
