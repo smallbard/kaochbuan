@@ -29,6 +29,10 @@ kaochbuan runs the code of a Cargo project, its dependencies and `std` in a virt
 sources. When you save a file, it replaces the modified functions in the running program, which keeps its state. On
 ripgrep, a modified function body is live in 20 to 38 ms.
 
+**The price is execution speed.** Once hot, code takes about 3 times as long as in a release build on small programs, and
+over 30 times on a ripgrep search. The first run of any code is slower still, and the program uses more memory. See
+[Performance](#performance).
+
 - **No changes to your code**: no macro, no attribute, no special entry point.
 - **Real programs**: threads, `async`, procedural macros, build scripts, `unsafe` and C dependencies.
 - **rustc still has the last word**: `cargo check` runs in the background and reports its errors.
