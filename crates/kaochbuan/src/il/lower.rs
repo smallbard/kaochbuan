@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use hir_def::{
-    AdtId, CallableDefId, ExpressionStoreOwnerId, HasModule, VariantId,
+    AdtId, CallableDefId, ConstId, DefWithBodyId, ExpressionStoreOwnerId, HasModule, ItemContainerId, Lookup,
+    VariantId,
     expr_store::{Body as HirBody, ExpressionStore},
     hir::{
         ArithOp, Array, AsmOperand, BinaryOp, BindingAnnotation, BindingId, Expr, ExprId, LabelId, Literal, Pat, PatId,
@@ -13,6 +14,7 @@ use hir_def::{
     },
     item_tree::FieldsShape,
     resolver::{HasResolver, Resolver, ValueNs},
+    signatures::ImplSignature,
 };
 use hir_ty::{
     Adjust, Adjustment, AutoBorrow, BindingMode, ByRef, InferBodyId, InferenceDiagnostic, InferenceResult,
@@ -96,6 +98,39 @@ struct Lower<'a, 'db> {
     dead: Vec<(Block, Local)>,
     /// Expression being translated.
     here: At,
+}
+
+impl<'a, 'db: 'a> Lower<'a, 'db> {
+    /// Ready to read this body, and its root expression.
+    fn of(db: &'db dyn HirDatabase, owner: InferBodyId<'db>) -> (Self, ExprId) {
+        let (store, root_expr) = owner.store_and_root_expr(db);
+        let krate = owner.module(db).krate(db);
+        let env = ParamEnvAndCrate { param_env: db.trait_environment(owner.generic_def(db)), krate };
+        let lw = Lower {
+            cx: Cx::new(db, env, true),
+            store,
+            infer: InferenceResult::of(db, owner),
+            owner,
+            store_owner: owner.expression_store_owner(db),
+            resolver: owner.resolver(db),
+            edition: krate.data(db).edition,
+            body: Body { locals: vec![], args: 0, blocks: vec![], same: vec![], keep: false },
+            cur: 0,
+            scopes: vec![Scope::default()],
+            temp_scope: 0,
+            targets: vec![],
+            bindings: HashMap::new(),
+            alias: HashMap::new(),
+            extended: HashMap::new(),
+            supers: HashMap::new(),
+            or_choice: HashMap::new(),
+            resume: None,
+            context: None,
+            dead: vec![],
+            here: None,
+        };
+        (lw, root_expr)
+    }
 }
 
 /// Type of the `async` closure of which `e` is the body.
@@ -190,32 +225,8 @@ fn build<'db, T>(
         Root::Closure(c) => c.loc(db).owner,
         Root::Coroutine(c, _) => c.loc(db).owner,
     };
-    let (store, root_expr) = owner.store_and_root_expr(db);
-    let krate = owner.module(db).krate(db);
-    let env = ParamEnvAndCrate { param_env: db.trait_environment(owner.generic_def(db)), krate };
-    let mut lw = Lower {
-        cx: Cx::new(db, env, true),
-        store,
-        infer: InferenceResult::of(db, owner),
-        owner,
-        store_owner: owner.expression_store_owner(db),
-        resolver: owner.resolver(db),
-        edition: krate.data(db).edition,
-        body: Body { locals: vec![], args: 0, blocks: vec![], same: vec![], keep: false },
-        cur: 0,
-        scopes: vec![Scope::default()],
-        temp_scope: 0,
-        targets: vec![],
-        bindings: HashMap::new(),
-        alias: HashMap::new(),
-        extended: HashMap::new(),
-        supers: HashMap::new(),
-        or_choice: HashMap::new(),
-        resume: None,
-        context: None,
-        dead: vec![],
-        here: None,
-    };
+    let (mut lw, root_expr) = Lower::of(db, owner);
+    let store = lw.store;
     if lw.infer.has_type_mismatches() {
         lw.body.same = lw
             .infer
@@ -1271,7 +1282,7 @@ impl<'a, 'db> Lower<'a, 'db> {
         if let (
             BinaryOp::ArithOp(ArithOp::Div),
             TyKind::Float(_),
-            InferBodyId::DefWithBodyId(hir_def::DefWithBodyId::ConstId(_)),
+            InferBodyId::DefWithBodyId(DefWithBodyId::ConstId(_)),
         ) = (op, lt.kind(), self.owner)
             && zero(lhs)
             && zero(rhs)
@@ -1579,7 +1590,46 @@ impl<'a, 'db> Lower<'a, 'db> {
                     Ok(ValueNs::EnumVariantId(_) | ValueNs::StructId(_) | ValueNs::FunctionId(_)) => {
                         self.inert(self.ty(e))
                     }
-                    Ok(ValueNs::ConstId(_)) => self.promotable_ty(self.ty(e)),
+                    Ok(ValueNs::ConstId(c)) => self.promotable_ty(self.ty(e)) || self.inert_const(c, 8),
+                    _ => false,
+                },
+                _ => false,
+            }
+    }
+    /// The value of this constant has nothing to drop and no interior mutability, although its type can: a variant of an
+    /// `enum`, beside another one with a `Box`. rustc also reads the value, except in a trait, where another one can replace it.
+    fn inert_const(&self, c: ConstId, fuel: u32) -> bool {
+        let db = self.cx.db;
+        let in_trait = match c.lookup(db).container {
+            ItemContainerId::TraitId(_) => true,
+            ItemContainerId::ImplId(i) => ImplSignature::of(db, i).target_trait.is_some(),
+            _ => false,
+        };
+        if fuel == 0 || in_trait {
+            return false;
+        }
+        let (body, root) = Lower::of(db, DefWithBodyId::ConstId(c).into());
+        body.inert_value(root, fuel - 1)
+    }
+    fn inert_value(&self, e: ExprId, fuel: u32) -> bool {
+        self.promotable_ty(self.ty(e))
+            || match &self.store[e] {
+                Expr::Block { statements, tail: Some(t), .. } if statements.is_empty() => self.inert_value(*t, fuel),
+                Expr::Tuple { exprs } | Expr::Array(Array::ElementList { elements: exprs }) => {
+                    exprs.iter().all(|x| self.inert_value(*x, fuel))
+                }
+                Expr::Array(Array::Repeat { initializer, .. }) => self.inert_value(*initializer, fuel),
+                Expr::RecordLit { fields, spread: RecordSpread::None, .. } => {
+                    self.inert(self.ty(e)) && fields.iter().all(|f| self.inert_value(f.expr, fuel))
+                }
+                Expr::Call { callee, args } => {
+                    matches!(self.ty(*callee).kind(), TyKind::FnDef(d, _) if !matches!(d.0, CallableDefId::FunctionId(_)))
+                        && self.inert(self.ty(e))
+                        && args.iter().all(|a| self.inert_value(*a, fuel))
+                }
+                Expr::Path(_) => match self.resolve(e) {
+                    Ok(ValueNs::EnumVariantId(_) | ValueNs::StructId(_)) => self.inert(self.ty(e)),
+                    Ok(ValueNs::ConstId(c)) => self.inert_const(c, fuel),
                     _ => false,
                 },
                 _ => false,
