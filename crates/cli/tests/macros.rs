@@ -59,6 +59,66 @@ fn a_macro_keeps_its_edition() {
     assert_eq!(text(&o.stdout), "variable\ntemporary\n9\ntemporary\nvariable\n9\n", "{}", text(&o.stderr));
 }
 
+/// The tokens that a procedural macro gives have lost their spaces: rustc puts them back between two tokens, except
+/// where it knows that they stick together.
+#[test]
+fn the_text_of_what_a_macro_gives() {
+    let p = Sample::new("text", &[]);
+    p.write("Cargo.toml", &alone("sample", "[dependencies]\nagain = { path = \"again\" }\n"));
+    p.write("again/Cargo.toml", &package("again", "[lib]\nproc-macro = true\n"));
+    p.write(
+        "again/src/lib.rs",
+        r#"use proc_macro::*;
+// Makes the tokens again, as `syn` and `quote` do.
+fn again(t: TokenStream) -> TokenStream {
+    t.into_iter().map(|t| -> TokenTree { match t {
+        TokenTree::Group(g) => Group::new(g.delimiter(), again(g.stream())).into(),
+        TokenTree::Punct(p) => Punct::new(p.as_char(), p.spacing()).into(),
+        TokenTree::Ident(i) => Ident::new(&i.to_string(), i.span()).into(),
+        t => t,
+    } }).collect()
+}
+fn call(name: &str, t: TokenStream) -> TokenStream {
+    let mut all: TokenStream = format!("{name}!").parse().unwrap();
+    all.extend([TokenTree::from(Group::new(Delimiter::Parenthesis, again(t)))]);
+    all
+}
+#[proc_macro] pub fn show(t: TokenStream) -> TokenStream { call("stringify", t) }
+#[proc_macro] pub fn check(t: TokenStream) -> TokenStream { call("assert", t) }
+"#,
+    );
+    p.write(
+        "src/main.rs",
+        r#"struct S;
+impl S { const MAX: u32 = 3; fn id<T>(t: T) -> T { t } }
+fn main() {
+    println!("{}", again::show!(value <= Self::MAX as usize));
+    println!("{}", again::show!(Foo<'db>));
+    println!("{}", again::show!(f(&mut a.b)?[1]));
+    println!("{}", again::show!(-1 + !a && b || *c));
+    println!("{}", again::show!(#[a] fn f(x: &'a u8) -> Vec<Vec<u8>> { x; }));
+    println!("{}", again::show!(vec![1..=2]));
+    std::panic::set_hook(Box::new(|e| println!("{}", e.payload().downcast_ref::<&str>().unwrap())));
+    let v = std::hint::black_box(5);
+    let _ = std::panic::catch_unwind(|| again::check!(v <= S::MAX));
+    let _ = std::panic::catch_unwind(|| again::check!(S::id::<bool>(v == 1)));
+}
+"#,
+    );
+    let o = p.kaochbuan(&["run", "--quiet"]).output().unwrap();
+    let want = [
+        "value <= Self :: MAX as usize",
+        "Foo < 'db >",
+        "f(& mut a.b) ? [1]",
+        "- 1 + ! a && b || * c",
+        "#[a] fn f(x : & 'a u8) -> Vec < Vec < u8 >> { x; }",
+        "vec! [1 ..= 2]",
+        "assertion failed: v <= S::MAX",
+        "assertion failed: S::id::<bool>(v == 1)",
+    ];
+    assert_eq!(text(&o.stdout).lines().collect::<Vec<_>>(), want, "{}", text(&o.stderr));
+}
+
 /// `pub use` of a name that `pub(crate) use m::*` also brings: the first one decides who sees it, even if it is resolved
 /// last.
 #[test]

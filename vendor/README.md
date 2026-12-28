@@ -22,6 +22,7 @@ be redone at each version change; `grep -rn "kaochbuan:" vendor` shows the fixes
 | `hir-ty` | Trait proofs stopped at depth 50, against 128 for rustc: the `Send` proof of a large future failed |
 | `hir-ty` | `PatAdjust`, which `InferenceResult::pat_adjustment` gives, was not exported |
 | `hir-expand` | `line!`, `column!`, `file!` and `module_path!` gave a dummy value, `stringify!(f(x))` gave `(f (x))` in a macro, and `assert!(x)` panicked with `explicit panic` |
+| `hir-expand` | `builtin/token_text.rs`: the text of `stringify!` and of `assert!` has the spaces that rustc puts, also between the tokens of a procedural macro (`v < = Self : : MAX`) |
 | `hir-expand` | `include!` only read `.rs` files (ICU4X includes `*.rs.data` files) |
 | `hir-expand` | Also for the service: the build script outputs copied by each worktree, and a file read by `include_str!` read again when the environment of its crate is written |
 | `hir-def` | A name declared by a module, but that a `derive` gives after the others, did not take the place of the one brought by a `*`: `Condvar` of `salsa` was taken for that of `std` |

@@ -5,6 +5,7 @@ pub mod quote;
 mod attr_macro;
 mod derive_macro;
 mod fn_macro;
+mod token_text;
 
 pub use self::{
     attr_macro::{BuiltinAttrExpander, find_builtin_attr, pseudo_derive_attr_expansion},

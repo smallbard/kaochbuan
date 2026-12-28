@@ -18,7 +18,10 @@ use syntax_bridge::syntax_node_to_token_tree;
 
 use crate::{
     EditionedFileId, ExpandError, ExpandResult, MacroCallId,
-    builtin::quote::{WithDelimiter, dollar_crate},
+    builtin::{
+        quote::{WithDelimiter, dollar_crate},
+        token_text,
+    },
     hygiene::{span_with_call_site_ctxt, span_with_def_site_ctxt},
     name,
     tt::{self, DelimSpan, TtElement, TtIter},
@@ -159,67 +162,6 @@ pub fn call_place(db: &dyn SourceDatabase, id: MacroCallId) -> (EditionedFileId,
     (at.file_id, at.range.start().into())
 }
 
-/// kaochbuan: the tokens with the spaces of their source, without the parentheses that rust-analyzer adds around the
-/// expressions given to a macro. `tt::pretty` writes `(f (x))` for `f(x)`.
-fn source_text(db: &dyn SourceDatabase, tt: tt::TokenTreesView<'_>) -> String {
-    struct Text<'a> {
-        db: &'a dyn SourceDatabase,
-        out: String,
-        /// Where the last token ends, and whether it opens a group.
-        last: Option<(EditionedFileId, usize, bool)>,
-        /// The last token is the quote of a lifetime.
-        quote: bool,
-    }
-    impl Text<'_> {
-        fn token(&mut self, text: &str, span: Span, opens: bool, closes: bool) {
-            let at = crate::resolve_span(self.db, span);
-            let (start, end) = (usize::from(at.range.start()), usize::from(at.range.end()));
-            let near = match self.last {
-                None => true,
-                Some((file, before, opened)) if file == at.file_id && before <= start => {
-                    let gap = self.db.file_text(file.file_id(self.db)).text(self.db).get(before..start);
-                    gap.is_some_and(|g| g.is_empty() || (opened || closes) && g.contains('\n'))
-                }
-                Some(_) => false,
-            };
-            // The quote of a lifetime is a token, with the position of the whole.
-            if !near && !matches!(text, "," | ";") && !self.quote {
-                self.out.push(' ');
-            }
-            self.out.push_str(text);
-            self.quote = text == "'";
-            self.last = Some((at.file_id, end, opens));
-        }
-        fn is_written(&self, span: Span, delimiter: &str) -> bool {
-            let at = crate::resolve_span(self.db, span);
-            let text = self.db.file_text(at.file_id.file_id(self.db)).text(self.db);
-            text.get(at.range.start().into()..).is_some_and(|t| t.starts_with(delimiter))
-        }
-        fn all(&mut self, tokens: TtIter<'_>) {
-            for t in tokens {
-                match t {
-                    TtElement::Leaf(l) => self.token(&l.to_string(), *l.span(), false, false),
-                    TtElement::Subtree(s, inside) => {
-                        let d = s.delimiter;
-                        let (open, close) = d.kind.display_open_close();
-                        let written = !open.is_empty() && self.is_written(d.open, open);
-                        if written {
-                            self.token(open, d.open, true, false);
-                        }
-                        self.all(inside);
-                        if written {
-                            self.token(close, d.close, false, true);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut t = Text { db, out: String::new(), last: None, quote: false };
-    t.all(tt.iter());
-    t.out
-}
-
 fn module_path_expand(
     db: &dyn SourceDatabase,
     id: MacroCallId,
@@ -282,11 +224,12 @@ fn trace_macros_expand(
 
 fn stringify_expand(
     db: &dyn SourceDatabase,
-    _id: MacroCallId,
+    id: MacroCallId,
     tt: &tt::TopSubtree,
     span: Span,
 ) -> ExpandResult<tt::TopSubtree> {
-    let pretty = source_text(db, tt.token_trees());
+    // kaochbuan: `tt::pretty` writes `(f (x))` for `f(x)`.
+    let pretty = token_text::tokens(db, id, tt.token_trees());
     let pretty = &*pretty;
 
     let expanded = quote! {span =>
@@ -319,7 +262,7 @@ fn assert_expand(
     let panic_args = rest.iter();
     let mac = if rest.iter().next().is_none() {
         // kaochbuan: rust-analyzer gave the message of `panic!()`.
-        let message = format!("assertion failed: {}", source_text(db, cond.value));
+        let message = format!("assertion failed: {}", token_text::expression(db, id, cond.value));
         let message = &*message;
         quote! {call_site_span => #dollar_crate::panicking::panic(#message) }
     } else if use_panic_2021(db, span) {
