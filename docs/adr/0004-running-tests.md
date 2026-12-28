@@ -71,8 +71,8 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
 
 - On ripgrep, the 980 tests give the same verdict. With `--watch`, five errors put in turn in four crates make the same
   tests fail as with cargo, up to 140 of them, and each time only 1 to 5 targets run again.
-- On ruff, on 2026-12-28, 9,501 tests pass with 4 at the same time in the two language servers, and 8 fail, 2 of them
-  because they exceed a delay (see below). 645 tests need a compiled binary. The time in the table was measured before point
+- On ruff, on 2026-12-28, 9,508 tests pass with 4 at the same time in the two language servers, and 1 fails, because
+  it exceeds a delay (see below). 645 tests need a compiled binary. The time in the table was measured before point
   11, when two targets exhausted the stack, and before point 12.
 - Before point 10, more than 2,700 tests of ruff failed, as `salsa` could not register its tables.
 - `--watch` keeps a process for each target: 5.7 GB for ripgrep. It refuses to start if memory would be short.
@@ -83,7 +83,9 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
   `expect-test` rely, but not in a pattern, nor `module_path!()` outside a body. A log line that contains `line!()` makes its
   function change when the code above it grows.
 - What runs before `main` is only looked for on Linux's `.init_array`, and not in a function whose text gives no hint of it.
-- `stringify!` and `assert!` put too many spaces between the tokens that a procedural macro gives (`v < = Self : : MAX`).
+- `stringify!` and `assert!` do not go to a new line after 78 columns, as rustc does. In what a `macro_rules!` gives to a
+  procedural macro, `a::<u8>` becomes `a :: < u8 >` instead of `a ::< u8 >`.
+- `type_name` writes the lifetimes, `Program<'_>`, as rustc does since 1.91, even with an older toolchain.
 - A C library with a lot of thread-local memory, such as jemalloc, can be refused by the libc. ruff_linter was measured with
   `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
 - A library or a binary with `harness = false` is not run.

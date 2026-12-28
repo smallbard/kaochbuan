@@ -7,11 +7,11 @@ use hir_def::{
 use hir_expand::{HirFileId, InFile, MacroCallId};
 use hir_ty::{
     InferBodyId,
-    next_solver::{GenericArgs, Ty, TyKind},
+    next_solver::{DbInterner, GenericArg, GenericArgs, Region, Ty, TyKind},
 };
 use rustc_type_ir::{
-    ExistentialPredicate,
-    inherent::{IntoKind, Term as _},
+    BoundVar, ExistentialPredicate, INNERMOST, RegionKind, TypeFoldable, TypeFolder, TypeVisitableExt,
+    inherent::{IntoKind, Region as _, Term as _},
 };
 
 use syntax::{
@@ -26,7 +26,11 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
     let db = cx.db;
     let list = |v: &mut dyn Iterator<Item = Ty<'db>>| v.map(|t| type_name(cx, t)).collect::<Vec<_>>().join(", ");
     match t.kind() {
-        TyKind::Ref(_, t, m) => format!("&{}{}", if m.is_not() { "" } else { "mut " }, type_name(cx, t)),
+        TyKind::Ref(r, t, m) => {
+            // Only a lifetime that `for<'a>` declares is written.
+            let lifetime = if matches!(r.kind(), RegionKind::ReBound(..)) { "'_ " } else { "" };
+            format!("&{lifetime}{}{}", if m.is_not() { "" } else { "mut " }, type_name(cx, t))
+        }
         TyKind::RawPtr(t, m) => format!("*{} {}", if m.is_not() { "const" } else { "mut" }, type_name(cx, t)),
         TyKind::Slice(t) => format!("[{}]", type_name(cx, t)),
         TyKind::Array(t, n) => {
@@ -42,7 +46,9 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
             format!("{}::{}{}", path(cx, m), name.as_str(), generics(cx, args, Some(a.def_id().into())))
         }
         TyKind::FnPtr(..) => {
-            let Some(s) = t.callable_sig(cx.it()).map(|s| cx.open(s)) else { return "fn".into() };
+            let Some(s) = t.callable_sig(cx.it()) else { return "fn".into() };
+            let s = if s.has_aliases() { cx.open(s) } else { s.skip_binder() };
+            let s = s.fold_with(&mut Bound(cx.it()));
             let out = s.output();
             let end = match out.kind() {
                 TyKind::Tuple(t) if t.is_empty() => String::new(),
@@ -60,13 +66,14 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
         TyKind::Coroutine(c, _) => inside(cx, c.0.loc(db).owner),
         TyKind::Dynamic(ps, _) => {
             let li = cx.it().lang_items();
+            let bound = |t: Ty<'db>| t.fold_with(&mut Bound(cx.it()));
             let (mut all, mut sugar) = (vec![], false);
             for p in ps {
                 match p.skip_binder() {
                     // `Fn(A) -> B`
                     ExistentialPredicate::Trait(t) if [li.Fn, li.FnMut, li.FnOnce].contains(&Some(t.def_id.0)) => {
                         sugar = true;
-                        let args = t.args.iter().find_map(|a| a.ty()).map_or("()".into(), |t| type_name(cx, t));
+                        let args = t.args.iter().find_map(|a| a.ty()).map_or("()".into(), |t| type_name(cx, bound(t)));
                         let args = args.strip_suffix(",)").map_or(args.clone(), |a| format!("{a})"));
                         all.push(named(cx, t.def_id.0) + &args);
                     }
@@ -75,7 +82,7 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
                     }
                     ExistentialPredicate::Projection(p) => {
                         let (Some(t), Some(first)) = (p.term.as_type(), all.first_mut()) else { continue };
-                        let t = type_name(cx, t);
+                        let t = type_name(cx, if sugar { bound(t) } else { t });
                         if sugar {
                             if t != "()" {
                                 *first += &format!(" -> {t}");
@@ -96,6 +103,21 @@ pub fn type_name<'db>(cx: &Cx<'db>, t: Ty<'db>) -> String {
         }
         TyKind::Param(_) => "_".into(),
         _ => format!("{t:?}"),
+    }
+}
+/// In the signature of a function, rust-analyzer does not always say that `for<'a>` declares a lifetime.
+struct Bound<'db>(DbInterner<'db>);
+impl<'db> TypeFolder<DbInterner<'db>> for Bound<'db> {
+    fn cx(&self) -> DbInterner<'db> {
+        self.0
+    }
+    fn fold_region(&mut self, r: Region<'db>) -> Region<'db> {
+        match r.kind() {
+            RegionKind::ReError(_) | RegionKind::ReLateParam(_) => {
+                Region::new_anon_bound(self.0, INNERMOST, BoundVar::ZERO)
+            }
+            _ => r,
+        }
     }
 }
 fn named(cx: &Cx<'_>, t: TraitId) -> String {
@@ -128,10 +150,10 @@ fn generics<'db>(cx: &Cx<'db>, args: GenericArgs<'db>, of: Option<GenericDefId>)
     let v: Vec<String> = args
         .iter()
         .take(n)
-        .filter_map(|a| match (a.ty(), a.konst()) {
-            (Some(t), _) => Some(type_name(cx, t)),
-            (_, Some(c)) => Some(cx.len(c).map_or("_".into(), |n| n.to_string())),
-            _ => None,
+        .map(|a| match (a.ty(), a.konst()) {
+            (Some(t), _) => type_name(cx, t),
+            (_, Some(c)) => cx.len(c).map_or("_".into(), |n| n.to_string()),
+            _ => "'_".into(),
         })
         .collect();
     if v.is_empty() { String::new() } else { format!("<{}>", v.join(", ")) }
@@ -142,25 +164,39 @@ fn function<'db>(cx: &Cx<'db>, f: FunctionId, args: GenericArgs<'db>) -> String 
     let (around, of) = match f.lookup(db).container {
         ItemContainerId::ImplId(i) => (implementation(cx, i, args), Some(i.into())),
         ItemContainerId::TraitId(t) => match args.iter().next().and_then(|a| a.ty()) {
-            Some(own) => (format!("<{} as {}>", type_name(cx, own), named(cx, t)), Some(t.into())),
+            Some(own) => {
+                let args = &args.as_slice()[..arity(cx, t.into()).min(args.len())];
+                (as_trait(cx, type_name(cx, own), t, args), Some(t.into()))
+            }
             None => (named(cx, t), Some(t.into())),
         },
         _ => (path(cx, f.module(db)), None),
     };
-    let outer = of.map_or(0, |d: GenericDefId| {
-        <GenericArgs<'db> as rustc_type_ir::inherent::GenericArgs<_>>::identity_for_item(cx.it(), d.into()).len()
-    });
+    let outer = of.map_or(0, |d| arity(cx, d));
     let own = GenericArgs::new_from_slice(args.as_slice().get(outer..).unwrap_or_default());
     format!("{around}::{}{}", FunctionSignature::of(db, f).name.as_str(), generics(cx, own, None))
 }
 fn implementation<'db>(cx: &Cx<'db>, i: ImplId, args: GenericArgs<'db>) -> String {
-    let own = cx.db.impl_self_ty(i);
-    let own = if args.is_empty() { own.instantiate_identity() } else { own.instantiate(cx.it(), args) };
-    let t = type_name(cx, own.skip_norm_wip());
+    let args = if args.is_empty() { own_parameters(cx, i.into()) } else { args };
+    let t = type_name(cx, cx.db.impl_self_ty(i).instantiate(cx.it(), args).skip_norm_wip());
     match cx.db.impl_trait(i) {
-        Some(r) => format!("<{t} as {}>", named(cx, r.skip_binder().def_id.0)),
+        Some(r) => {
+            let r = r.instantiate(cx.it(), args).skip_norm_wip();
+            as_trait(cx, t, r.def_id.0, r.args.as_slice())
+        }
         None => t,
     }
+}
+/// `<T as Trait<A>>`. `args`: those of the trait, `Self` first.
+fn as_trait<'db>(cx: &Cx<'db>, own: String, t: TraitId, args: &[GenericArg<'db>]) -> String {
+    let args = GenericArgs::new_from_slice(args.get(1..).unwrap_or_default());
+    format!("<{own} as {}{}>", named(cx, t), generics(cx, args, None))
+}
+fn own_parameters<'db>(cx: &Cx<'db>, d: GenericDefId) -> GenericArgs<'db> {
+    <GenericArgs<'db> as rustc_type_ir::inherent::GenericArgs<_>>::identity_for_item(cx.it(), d.into())
+}
+fn arity(cx: &Cx<'_>, d: GenericDefId) -> usize {
+    own_parameters(cx, d).len()
 }
 fn path(cx: &Cx<'_>, m: ModuleId) -> String {
     let db = cx.db;
