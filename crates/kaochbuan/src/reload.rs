@@ -1125,7 +1125,12 @@ impl<'db> Machine<'db> {
             let gives = !diff.dead.is_empty()
                 && match (e.gives.get(), i) {
                     (Some(t), _) => self.mentions(t, &ended),
-                    (None, Inst::Fn(f, a)) if e.code.get().is_none() && self.returns_opaque(*f) => {
+                    // Asking rust-analyzer about a function that no longer exists would make it panic.
+                    (None, Inst::Fn(f, a))
+                        if e.code.get().is_none()
+                            && !diff.gone.contains(&InferBodyId::from(*f))
+                            && self.returns_opaque(*f) =>
+                    {
                         self.mentions(self.output(*f, *a), &ended)
                     }
                     _ => false,

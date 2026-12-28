@@ -320,6 +320,20 @@ fn async_bodies() {
     p.expect("task t3 0");
 }
 
+/// A function that was never called, and so never translated, goes away while the future that names it changes.
+#[test]
+fn a_function_never_called_goes_away_with_futures() {
+    let game = ASYNC_GAME.replace(
+        "let _f = End(\"m\"); pause().await;",
+        "let _f = End(\"m\"); if n == u64::MAX { return rare(n); } pause().await;",
+    ) + "fn rare(n: u64) -> String { format!(\"rare {n}\") }\n";
+    let p = Live::start("async-gone", ASYNC, &game);
+    p.expect("v1 0! | late");
+    p.save(&ASYNC_GAME.replace("v1", "v2"));
+    p.expect("v2 0! | late");
+    p.expect("task t1 0");
+}
+
 /// Threads start programs endlessly, with code of the VM in the child, during the reloads.
 const CHILDREN: &str = r#"
 mod game;
