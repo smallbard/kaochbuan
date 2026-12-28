@@ -5,6 +5,7 @@ pub mod find;
 pub mod harness;
 pub mod macros;
 pub mod names;
+pub mod profile;
 pub mod project;
 pub mod texts;
 pub mod touchups;

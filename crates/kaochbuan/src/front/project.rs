@@ -275,7 +275,13 @@ impl Front {
             },
             &config.extra_env,
         );
-        (rename(graph, ws), macros)
+        let without = crate::front::profile::without_assertions(ws.workspace_root().as_ref());
+        let without: HashSet<vfs::FileId> = without
+            .iter()
+            .filter_map(|p| vfs.file_id(&AbsPathBuf::assert_utf8(logical(p)).into()))
+            .map(|f| f.0)
+            .collect();
+        (settle(graph, ws, &without), macros)
     }
     /// Gives the texts of the modified files to the database.
     fn write_texts(&mut self, changed: impl IntoIterator<Item = (vfs::FileId, vfs::ChangedFile)>) {
@@ -484,18 +490,17 @@ fn under(c: SourceRootConfig) -> SourceRootConfig {
     SourceRootConfig { fsc: b.build(), local_filesets: c.local_filesets }
 }
 /// Gives the local crates the folders under which the base already knows them; `refresh_macros` will give the real ones
-/// back to those that read them. The crate numbers do not change.
-fn rename(g: CrateGraphBuilder, ws: &ProjectWorkspace) -> CrateGraphBuilder {
-    if hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()).is_none() {
-        return g;
-    }
+/// back to those that read them. Also gives each crate the options of its profile. `without`: roots of those that do not have
+/// `debug_assertions`. The crate numbers do not change.
+fn settle(g: CrateGraphBuilder, ws: &ProjectWorkspace, without: &HashSet<vfs::FileId>) -> CrateGraphBuilder {
+    let moved = hir_expand::REAL.read().unwrap_or_else(|e| e.into_inner()).is_some();
     let data = Arc::new(CrateWorkspaceData { target: ws.target.clone(), toolchain: ws.toolchain.clone() });
     let mut new = CrateGraphBuilder::default();
     for i in g.iter() {
         let k = &g[i];
         let mut env = k.env.clone();
         for v in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
-            if let Some(p) = env.get(v) {
+            if moved && let Some(p) = env.get(v) {
                 env.set(v, logical(p.as_ref()).to_string_lossy());
             }
         }
@@ -506,7 +511,7 @@ fn rename(g: CrateGraphBuilder, ws: &ProjectWorkspace) -> CrateGraphBuilder {
             k.basic.edition,
             k.extra.display_name.clone(),
             k.extra.version.clone(),
-            k.cfg_options.clone(),
+            crate::front::profile::options(k, without.contains(&k.basic.root_file_id)),
             k.extra.potential_cfg_options.clone(),
             env,
             k.basic.origin.clone(),
