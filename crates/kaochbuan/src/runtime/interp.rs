@@ -29,11 +29,11 @@ struct Frame<'db> {
 
 impl<'db> Machine<'db> {
     fn push(&self, t: &Thread, code: &'db Code<'db>) -> Result<*mut u8, Fault> {
-        let at = t.sp.get().next_multiple_of(code.align);
-        if at + code.frame > t.end {
+        let at = t.stacks.sp.get().next_multiple_of(code.align);
+        if at + code.frame > t.stacks.end.get() {
             return Err(Fault::Error("stack exhausted".into()));
         }
-        t.sp.set(at + code.frame);
+        t.stacks.sp.set(at + code.frame);
         Ok(at as *mut u8)
     }
     /// Runs `e` until it returns, without recursion of the host for interpreted calls.
@@ -49,14 +49,14 @@ impl<'db> Machine<'db> {
         frame: Option<*mut u8>,
     ) -> Result<(), Fault> {
         let t = self.thread();
-        let sp0 = t.sp.get();
+        let sp0 = t.stacks.sp.get();
         // Two versions of the loop: counting costs nothing when it is absent.
         let r = if self.diagnostics.counts() {
             self.exec_inner::<true>(e, args, ret, frame)
         } else {
             self.exec_inner::<false>(e, args, ret, frame)
         };
-        t.sp.set(sp0);
+        t.stacks.sp.set(sp0);
         r
     }
     fn exec_inner<const COUNT: bool>(
@@ -70,7 +70,7 @@ impl<'db> Machine<'db> {
             let mut frames: Vec<Frame<'db>> = vec![];
             let mut code = if frame.is_some() { self.code(e)? } else { self.warm(e)? };
             let t = self.thread();
-            let mut sp = t.sp.get();
+            let mut sp = t.stacks.sp.get();
             let mut base = match frame {
                 Some(f) => f,
                 None => self.push(t, code)?,
@@ -90,7 +90,7 @@ impl<'db> Machine<'db> {
                 if self.program.contended() { self.pause(); }
                 if self.diagnostics.trace() { crate::runtime::diagnostics::call(frames.len(), &$nc.name); }
                 let dest = $d;
-                let old = t.sp.get();
+                let old = t.stacks.sp.get();
                 let $nb = self.push(t, $nc)?;
                 $fill
                 frames.push(Frame { code, base, sp, ret: out, next: $next, unwind: $unwind, catch: $catch });
@@ -108,7 +108,7 @@ impl<'db> Machine<'db> {
                             t.unwound.set(payload);
                             return Err(Fault::Panic(payload_text(self, payload)));
                         };
-                        t.sp.set(sp);
+                        t.stacks.sp.set(sp);
                         code = f.code;
                         base = f.base;
                         sp = f.sp;
@@ -137,7 +137,7 @@ impl<'db> Machine<'db> {
                     if f.catch.is_some() {
                         (out as *mut u32).write_unaligned(0);
                     }
-                    t.sp.set(sp);
+                    t.stacks.sp.set(sp);
                     code = f.code;
                     base = f.base;
                     sp = f.sp;
@@ -186,12 +186,12 @@ impl<'db> Machine<'db> {
                             let new = self.speed_up(code.entry.get().unwrap(), code);
                             let start = base as usize;
                             if let Some((_, to)) = new.osr.iter().find(|r| r.0 == *to)
-                                && start >= t.stack as usize
-                                && start + new.frame <= t.end
+                                && start >= t.stacks.start.get()
+                                && start + new.frame <= t.stacks.end.get()
                             {
                                 code = new;
                                 pc = *to as usize;
-                                t.sp.set(start + new.frame);
+                                t.stacks.sp.set(start + new.frame);
                             }
                         }
                     }

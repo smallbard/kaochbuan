@@ -17,10 +17,10 @@ use std::{
     time::Duration,
 };
 
-use crate::runtime::machine::{Fault, Handle, Machine};
-
-/// Size of the interpretation stack of a thread.
-const STACK: usize = 64 << 20;
+use crate::runtime::{
+    machine::{Fault, Handle, Machine},
+    stacks::Stacks,
+};
 
 /// Table of the machine that the translation lock protects: a `RefCell`, whose debug builds check that this thread holds the
 /// lock.
@@ -206,15 +206,10 @@ pub struct Rec {
 /// What belongs to a thread: its interpretation stack and its `#[thread_local]`s. The machine code reads
 /// the first fields directly.
 pub struct Thread {
-    /// First free byte of the interpretation stack, and its end.
-    pub sp: Cell<usize>,
-    pub end: usize,
-    /// Below this, the machine code no longer calls directly: too little stack would remain for the host.
-    pub low: usize,
+    pub stacks: Stacks,
     /// Pending callees, from the deepest to the closest to the interpreter.
     pub recs: RefCell<Vec<Rec>>,
     machine: usize,
-    pub stack: *mut u8,
     /// Runs code of the machine: a reload must wait for it.
     active: AtomicBool,
     /// Translations and constants in progress in this thread, which then holds the translation lock.
@@ -237,7 +232,6 @@ impl Drop for Thread {
             for (_, p, l) in self.locals.borrow().iter() {
                 std::alloc::dealloc(*p, *l);
             }
-            libc::munmap(self.stack as *mut _, STACK);
         }
     }
 }
@@ -247,6 +241,10 @@ thread_local! {
     static THREADS: RefCell<Vec<Box<Thread>>> = const { RefCell::new(vec![]) };
     /// State of the last machine used by this thread.
     static CURRENT: Cell<*const Thread> = const { Cell::new(std::ptr::null()) };
+}
+/// State of this thread, in a function that the program called.
+pub fn current() -> &'static Thread {
+    unsafe { &*CURRENT.get() }
 }
 /// Replaces `__cxa_thread_atexit_impl`: the machine drops the `thread_local!`s of the program itself, while
 /// its own thread data still exists.
@@ -306,20 +304,6 @@ pub unsafe fn create(m: Handle, a: &[*mut u8]) -> i32 {
     }
 }
 
-/// Low limit of the host stack for direct calls: a quarter remains for translation.
-fn low() -> usize {
-    unsafe {
-        let mut a: libc::pthread_attr_t = std::mem::zeroed();
-        if libc::pthread_getattr_np(libc::pthread_self(), &mut a) != 0 {
-            return usize::MAX;
-        }
-        let (mut p, mut n) = (std::ptr::null_mut(), 0);
-        libc::pthread_attr_getstack(&a, &mut p, &mut n);
-        libc::pthread_attr_destroy(&mut a);
-        p as usize + n / 4
-    }
-}
-
 impl<'db> Machine<'db> {
     /// State of the current thread; it lives until the end of the thread.
     pub fn thread(&self) -> &'static Thread {
@@ -331,24 +315,10 @@ impl<'db> Machine<'db> {
         THREADS.with(|l| {
             let mut l = l.borrow_mut();
             let i = l.iter().position(|t| t.machine == me).unwrap_or_else(|| {
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        STACK,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                        -1,
-                        0,
-                    )
-                };
-                assert!(p != libc::MAP_FAILED, "interpretation stack");
                 l.push(Box::new(Thread {
-                    sp: Cell::new(p as usize),
-                    end: p as usize + STACK,
-                    low: low(),
+                    stacks: Stacks::new(),
                     recs: Default::default(),
                     machine: me,
-                    stack: p as *mut u8,
                     active: Default::default(),
                     busy: Default::default(),
                     failed: Default::default(),

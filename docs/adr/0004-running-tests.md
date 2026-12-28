@@ -25,6 +25,9 @@
 10. **What a program registers before `main` runs**, as the crates `inventory` and `ctor` do with statics of the section
    `.init_array`. Nothing lists them: kaochbuan starts from the crates whose text names this section, and searches those that
    depend on them, in modules, unnamed constants, and the functions whose text can hide one.
+11. **The stack that the program sees is that of its frames.** `stacker` asks native functions how much stack remains, and
+   continues on another one. Those of the host say nothing of interpreted calls: kaochbuan answers in their place, and gives
+   a new stack at each change.
 
 Left to cargo: documentation tests, targets that need a compiled binary (`CARGO_BIN_EXE_…`, `cargo_bin`), crates that replace `test`.
 
@@ -65,9 +68,10 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
 
 - On ripgrep, the 980 tests give the same verdict. With `--watch`, five errors put in turn in four crates make the same
   tests fail as with cargo, up to 140 of them, and each time only 1 to 5 targets run again.
-- On ruff, 8,436 tests pass, and 14 fail wrongly. The others are not reached, because two targets exhaust the stack (see
-  below). Before point 10, more than 2,700 failed, as `salsa` could not register its tables. The run then took 3 min,
-  because these tests stopped at once: two targets of `ty` now take most of the time.
+- On ruff, on 2026-12-28, 9,492 tests pass with 4 at the same time in the two language servers, and 12 fail. One of these 12
+  sometimes fails with cargo too, and 5 exceed a delay (see below). 645 tests need a compiled binary. The time in the table
+  was measured before point 11, when two targets exhausted the stack.
+- Before point 10, more than 2,700 tests of ruff failed, as `salsa` could not register its tables.
 - `--watch` keeps a process for each target: 5.7 GB for ripgrep. It refuses to start if memory would be short.
 
 ## Known limits
@@ -81,6 +85,9 @@ On 2026-12-27, all targets, single measurements unless stated otherwise:
   `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=65536`.
 - A library or a binary with `harness = false` is not run.
 - A development dependency that itself uses the tested library is not seen: rust-analyzer refuses the cycle.
-- A program that changes stack by itself, as with `stacker`, can exhaust that of the interpreter. Its target then stops, and
-  counts as failed.
+- `cfg(debug_assertions)` is off, while cargo turns it on by default: the tests that depend on it are not seen (5 on ruff),
+  and `debug_assert!` checks nothing.
+- The first run is slow enough to exceed the delays that some tests give themselves, such as 10 s for the answer of a server.
+  In `ty_server`, about 30 tests fail for this reason or as a consequence, 5 with `--test-threads=4`, and none of these 5 one
+  at a time.
 - The snapshots and the other files that tests read are not watched.

@@ -55,6 +55,9 @@ impl<'db> Machine<'db> {
             "miri_get_backtrace" => return Ok(no_frame as *const () as usize),
             _ => {}
         }
+        if let Some(p) = crate::runtime::stacks::replaced(&name) {
+            return Ok(p);
+        }
         self.c_symbol(&name, || crate::front::find::links(db, f.lookup(db).container, f.krate(db)))?
             .ok_or_else(|| format!("native function {name} not found"))
     }

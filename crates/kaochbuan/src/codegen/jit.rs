@@ -1046,14 +1046,14 @@ impl<'db> Gen<'_, 'db> {
         }
         // Place of the new frame, and everything that needs the interpreter first.
         let t = self.ctx;
-        let sp = self.b.ins().load(I64, MEM, t, offset_of!(Thread, sp) as i32);
+        let sp = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.sp) as i32);
         let up = self.addi(sp, 15);
         let at = self.b.ins().band_imm_s(up, -16);
         let size = self.b.ins().load(I64, MEM, code, offset_of!(Code<'db>, frame) as i32);
         let end = self.b.ins().iadd(at, size);
-        let max = self.b.ins().load(I64, MEM, t, offset_of!(Thread, end) as i32);
+        let max = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.end) as i32);
         let full = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, max);
-        let low = self.b.ins().load(I64, MEM, t, offset_of!(Thread, low) as i32);
+        let low = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.low) as i32);
         let host = self.b.ins().get_stack_pointer(I64);
         let deep = self.b.ins().icmp(IntCC::UnsignedLessThan, host, low);
         let a = self.c(self.waiting as i64);
@@ -1065,7 +1065,7 @@ impl<'db> Gen<'_, 'db> {
         // The result goes to an address computed before the call.
         let out = d.filter(|d| !d.steps.is_empty()).map(|d| self.addr(d).0);
         fill(self, at);
-        self.b.ins().store(MEM, end, t, offset_of!(Thread, sp) as i32);
+        self.b.ins().store(MEM, end, t, offset_of!(Thread, stacks.sp) as i32);
         let mut s = ir::Signature::new(CallConv::SystemV);
         s.params.extend([AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I64)]);
         s.returns.push(AbiParam::new(I32));
@@ -1089,7 +1089,7 @@ impl<'db> Gen<'_, 'db> {
         self.call(suspend as *const () as usize, &[t, code, r, at, sp, to], None);
         self.leave(live, pc);
         self.b.switch_to_block(done);
-        self.b.ins().store(MEM, sp, t, offset_of!(Thread, sp) as i32);
+        self.b.ins().store(MEM, sp, t, offset_of!(Thread, stacks.sp) as i32);
         if let Some(d) = d {
             self.copy_in(out.map_or(Ok(d.base), Err), at, ret);
         }

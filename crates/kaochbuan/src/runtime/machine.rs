@@ -191,6 +191,7 @@ impl<'db> Machine<'db> {
                 &raw const sigpipe,
             ];
             self.program.start_main();
+            self.thread().stacks.of_main();
             let ran = self
                 .start_up(HasModule::krate(&f, self.cx.db), (args.len() as i32, argv))
                 .and_then(|()| self.exec(start, &a, &raw mut code as *mut u8));
