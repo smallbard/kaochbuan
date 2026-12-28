@@ -181,8 +181,26 @@ change, "Items" compares the items of the workspace, "Options" is the current st
 - **Accepted limit**: importing a trait of an external crate, without naming it anywhere else, can change which method a
   call reaches. The functions of that file that do not write its name are kept.
 
+## Three worktrees at the same time
+
+Measured on 2026-12-28 with `watch`, one measurement each, medians of 3 for the edits. Two worktrees are launched together
+after the first one; one of them differs by one file.
+
+| | ripgrep, alone | ripgrep, service | ruff, alone | ruff, service |
+|---|---|---|---|---|
+| First worktree ready and run | 5.3 s | 5.7 s | 17.8 s | 19.7 s |
+| The two others | 5.4 s, 5.6 s | 0.7 s, 0.9 s | 20.0 s, 21.4 s | 6.6 s, 8.2 s |
+| Memory of all the processes | 1.85 GB | 1.09 GB | 6.29 GB | 5.78 GB |
+| Edit of `main` to the end of the run | 0.15 to 0.18 s | 0.13 to 0.15 s | 18.6 s | 2.2 to 4.6 s |
+
+- **ruff leaves the threads of `rayon` behind.** Without the service, the program is then loaded again at each edit. With
+  it, a new session replaces the old one.
+- **Little memory is saved on ruff.** The cause is not known yet.
+
 ## Known limits
 
+- `kaochbuan test` does not accept `--service`.
+- `list` shows the folder from which a program was launched, not its project.
 - `--native` and `--eco` are not accepted with `--service`.
 - The program has no controlling terminal: it does read from and write to the terminal, but cannot open `/dev/tty`.
 - A worktree shares the outputs of the base's build scripts if their inputs are identical. A script that
