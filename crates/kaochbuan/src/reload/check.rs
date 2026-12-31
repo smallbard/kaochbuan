@@ -211,7 +211,7 @@ impl<'a, 'db> Names<'a, 'db> {
     fn new(m: &'a Machine<'db>) -> Self {
         let mut n = Names { pr: Prints::new(m), at: BTreeMap::new() };
         for (i, p) in m.constants.all() {
-            let len = m.entries.borrow().get(&i).and_then(|e| e.code.get()).map_or(1, |c| c.ret);
+            let len = m.entries.borrow().get(&i).and_then(|e| e.code()).map_or(1, |c| c.ret);
             let id = n.pr.inst(&i);
             n.at.insert(p as usize, (len, 'c', id));
         }
@@ -321,7 +321,7 @@ impl<'db> Machine<'db> {
     }
     fn differences(&self, new: &Machine<'db>) -> Vec<String> {
         let kept: Vec<(Inst<'db>, &'db Entry<'db>)> =
-            self.entries.borrow().iter().filter(|(_, e)| e.code.get().is_some()).map(|(i, e)| (*i, *e)).collect();
+            self.entries.borrow().iter().filter(|(_, e)| e.code().is_some()).map(|(i, e)| (*i, *e)).collect();
         let constants = self.constants.all();
         let mut out = vec![];
         let mut again = HashMap::new();
@@ -336,7 +336,7 @@ impl<'db> Machine<'db> {
         let values: Vec<_> = constants.iter().map(|(i, p)| (*i, *p, new.constant(*i))).collect();
         let (mut a, mut b) = (Names::new(self), Names::new(new));
         for (i, e) in &kept {
-            let (Some(old), Some(new)) = (e.code.get(), again.get(i)) else { continue };
+            let (Some(old), Some(new)) = (e.code(), again.get(i)) else { continue };
             // The computation of a constant may have optimized one of them.
             if old.opt.is_none() && new.opt.is_none() && a.code(old) != b.code(new) {
                 out.push(format!("code of {}", self.name(i)));

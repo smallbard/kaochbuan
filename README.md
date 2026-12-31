@@ -29,7 +29,7 @@ kaochbuan runs the code of a Cargo project, its dependencies and `std` in a virt
 sources. When you save a file, it replaces the modified functions in the running program, which keeps its state. On
 ripgrep, a modified function body is live in 20 to 38 ms.
 
-**The price is execution speed.** Once hot, code takes about 3 times as long as in a release build on small programs, and
+**The price is execution speed.** Once hot, code takes about 2.5 times as long as in a release build on small programs, and
 about 4 times on a ripgrep search. The first run of any code is slower still, and the program uses more memory. See
 [Performance](#performance).
 
@@ -207,7 +207,7 @@ the first run of the new code.
 kaochbuan trades memory, the first launch and some execution speed for fast reloads.
 
 - **Execution speed:** on 15 small programs, the geometric mean is 0.4 times the duration of a native debug build, and
-  3 times that of a release build. Floating-point matrices are the weak point: 8 times release.
+  2.4 times that of a release build. Floating-point matrices are the weak point: 8 times release.
 - **Large projects:** on the web server of a backend project, a modified page is visible in 1.6 to 1.9 s, and the server
   is ready in 50 s without the service.
 

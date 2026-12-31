@@ -29,7 +29,7 @@ struct Frame<'db> {
 
 impl<'db> Machine<'db> {
     fn push(&self, t: &Thread, code: &'db Code<'db>) -> Result<*mut u8, Fault> {
-        let at = t.stacks.sp.get().next_multiple_of(code.align);
+        let at = t.stacks.sp.get().next_multiple_of(code.align.max(16));
         if at + code.frame > t.stacks.end.get() {
             return Err(Fault::Error("stack exhausted".into()));
         }
@@ -69,6 +69,12 @@ impl<'db> Machine<'db> {
         unsafe {
             let mut frames: Vec<Frame<'db>> = vec![];
             let mut code = if frame.is_some() { self.code(e)? } else { self.warm(e)? };
+            // The machine code puts the frames of its callees after its own, hence in the stack.
+            if frame.is_some()
+                && let Some(Op::Jit { .. }) = code.ops.first()
+            {
+                code = code.origin.get().expect("form for the interpreter");
+            }
             let t = self.thread();
             let mut sp = t.stacks.sp.get();
             let mut base = match frame {
@@ -360,6 +366,7 @@ impl<'db> Machine<'db> {
                         if code.hits.tick() > self.tiers.jit_after()
                             && let Some(n) = self.compile(code)
                             && let Some((_, to)) = n.heads.iter().find(|h| h.0 == *b)
+                            && (t.stacks.start.get()..t.stacks.end.get()).contains(&(base as usize))
                         {
                             code = n;
                             pc = *to as usize;

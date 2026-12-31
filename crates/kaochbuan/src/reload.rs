@@ -672,7 +672,7 @@ impl<'db> Machine<'db> {
                 .entries
                 .borrow()
                 .iter()
-                .filter(|(i, e)| e.code.get().is_none() && !tried.contains(*i))
+                .filter(|(i, e)| e.code().is_none() && !tried.contains(*i))
                 .map(|(i, e)| (*i, *e))
                 .collect();
             let todo: Vec<_> = waiting
@@ -759,7 +759,7 @@ impl<'db> Machine<'db> {
             .entries
             .borrow()
             .values()
-            .filter(|e| e.code.get().is_some())
+            .filter(|e| e.code().is_some())
             .filter_map(|e| {
                 Some(match e.inst {
                     Inst::Fn(f, _) => Key::Item(f.into()),
@@ -1127,7 +1127,7 @@ impl<'db> Machine<'db> {
                     (Some(t), _) => self.mentions(t, &ended),
                     // Asking rust-analyzer about a function that no longer exists would make it panic.
                     (None, Inst::Fn(f, a))
-                        if e.code.get().is_none()
+                        if e.code().is_none()
                             && !diff.gone.contains(&InferBodyId::from(*f))
                             && self.returns_opaque(*f) =>
                     {
@@ -1141,19 +1141,19 @@ impl<'db> Machine<'db> {
             }
             let hit = matches!(i, Inst::Fn(f, _) if diff.changed.contains(&InferBodyId::from(*f)));
             if hit || r.wide && self.inst_mentions(i, &workspace) {
-                if let Some(c) = e.code.replace(None) {
+                if let Some(c) = e.withdraw() {
                     c.retire();
                     if hit {
                         again.push(*e);
                     }
                 }
             } else if r.wide
-                && let Some(c) = e.code.get()
+                && let Some(c) = e.code()
             {
                 c.forget_targets();
                 // The machine code contains its virtual targets: the next calls will have a new one.
                 if c.heads.len() + c.addr.get() != 0 && c.ops.iter().any(|o| matches!(o, Op::CallDyn(_))) {
-                    e.code.set(None);
+                    e.withdraw();
                     c.retire();
                 }
             }
@@ -1163,7 +1163,7 @@ impl<'db> Machine<'db> {
             let Some(e) = entries.remove(&i) else { continue };
             old.insert(i, e);
             if let Inst::Poll(c, ..) = i
-                && e.code.get().is_some()
+                && e.code().is_some()
                 && diff.changed.contains(&self.body_of(&c))
             {
                 r.warnings.push(format!(
@@ -1175,12 +1175,12 @@ impl<'db> Machine<'db> {
             {
                 renewed.push(i);
             }
-            match e.code.get() {
+            match e.code() {
                 Some(c) => c.retire(),
                 // Never translated, and its source no longer exists: the old code can still call it.
-                None if matches!(i, Inst::Fn(f, _) if diff.gone.contains(&InferBodyId::from(f))) => e
-                    .code
-                    .set(Some(Box::leak(Box::new(Code::trap("{removed function}".into(), "removed function".into()))))),
+                None if matches!(i, Inst::Fn(f, _) if diff.gone.contains(&InferBodyId::from(f))) => {
+                    e.publish(Box::leak(Box::new(Code::trap("{removed function}".into(), "removed function".into()))));
+                }
                 // Translated now, it would believe that the future has its new layout.
                 None if !diff.dead.is_empty()
                     && (e.gives.get().is_some()
@@ -1188,7 +1188,7 @@ impl<'db> Machine<'db> {
                         || self.inst_mentions(&i, &ended)
                         || matches!(i, Inst::Fn(f, _) if self.returns_opaque(f))) =>
                 {
-                    e.code.set(Some(self.outdated(e)));
+                    e.publish(self.outdated(e));
                 }
                 None => {}
             }
@@ -1264,7 +1264,7 @@ impl<'db> Machine<'db> {
             }
             return self.switch_crates(&kept.difference(&lost).copied().collect());
         };
-        let had = self.entries.borrow().values().filter(|e| e.code.get().is_some()).count();
+        let had = self.entries.borrow().values().filter(|e| e.code().is_some()).count();
         self.bodies.borrow_mut().retain(|k, _| v.body(self, self.owner(k)));
         self.locations.retain(|o| v.owner(self, o));
         self.unlocate();
@@ -1274,11 +1274,11 @@ impl<'db> Machine<'db> {
             }
             // The functions that call it keep the address of its slot: only the code goes away. Optimized code contains
             // that of other functions.
-            if let Some(c) = e.code.get()
+            if let Some(c) = e.code()
                 && !(v.code(self, i) && c.inlined.iter().all(|e| v.code(self, &e.inst)))
             {
                 c.retire();
-                e.code.set(None);
+                e.withdraw();
                 e.gives.set(None);
             }
             true
@@ -1293,11 +1293,11 @@ impl<'db> Machine<'db> {
         self.cx.coroutines.borrow_mut().retain(|k, _| v.body(self, k.0.loc(self.cx.db).owner));
         self.cx.futures.borrow_mut().retain(|t, _| v.ty(self, *t));
         self.changes.unseen.set(true);
-        (self.entries.borrow().values().filter(|e| e.code.get().is_some()).count(), had)
+        (self.entries.borrow().values().filter(|e| e.code().is_some()).count(), had)
     }
     /// Without notes, only the crates decide.
     fn switch_crates(&self, kept: &HashSet<base_db::Crate>) -> (usize, usize) {
-        let had = self.entries.borrow().values().filter(|e| e.code.get().is_some()).count();
+        let had = self.entries.borrow().values().filter(|e| e.code().is_some()).count();
         // The crate comes from the source file. Asking its module would not do: that of a block belongs to a body that
         // rust-analyzer may be about to compute again, and it refuses to replace what has just been read.
         let files: RefCell<HashMap<HirFileId, bool>> = Default::default();
@@ -1336,7 +1336,7 @@ impl<'db> Machine<'db> {
             .futures
             .borrow_mut()
             .retain(|t, f| !self.mentions(*t, &lost) && !f.iter().any(|f| self.mentions(*f, &lost)));
-        (self.entries.borrow().values().filter(|e| e.code.get().is_some()).count(), had)
+        (self.entries.borrow().values().filter(|e| e.code().is_some()).count(), had)
     }
     /// Changes project for the C libraries.
     pub fn set_libs(&mut self, project: Option<&std::path::Path>) {
@@ -1381,7 +1381,7 @@ impl<'db> Machine<'db> {
             return e;
         }
         let e: &'db Entry<'db> = Box::leak(Box::new(Entry::new(i)));
-        e.code.set(Some(self.outdated(e)));
+        e.publish(self.outdated(e));
         e
     }
     fn returns_opaque(&self, f: FunctionId) -> bool {

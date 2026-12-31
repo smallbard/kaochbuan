@@ -75,7 +75,7 @@ impl<'db> Machine<'db> {
     /// Like `code`, optimizing the functions that are often called.
     #[inline(always)]
     pub fn warm(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
-        let Some(c) = e.code.get() else { return self.first(e) };
+        let Some(c) = e.code() else { return self.first(e) };
         if c.opt.is_some() {
             if self.tiers.jit_after != u32::MAX
                 && c.hits.tick() > self.tiers.jit_after
@@ -135,8 +135,9 @@ impl<'db> Machine<'db> {
             }
         }
         let n: &'db Code<'db> = Box::leak(Box::new(n));
+        n.home.expect("machine code").set(n as *const Code<'db> as usize);
         self.tiers.compiled.set(self.tiers.compiled.get() + 1);
-        e.code.set(Some(n));
+        e.publish(n);
         // In this order: whoever sees `settled` also sees the code.
         c.machine.set(Some(n));
         c.settled.set(true);
@@ -154,7 +155,7 @@ impl<'db> Machine<'db> {
             b.ask(self, e);
         }
         // Already done, by a call or from another frame.
-        if let Some(n) = e.code.get()
+        if let Some(n) = e.code()
             && n.opt.is_some()
         {
             return n;
@@ -164,7 +165,7 @@ impl<'db> Machine<'db> {
         self.tiers.busy.borrow_mut().push(e);
         let mut ir = opt::build(c);
         for f in ir.calls() {
-            let Some(k) = f.code.get() else { continue };
+            let Some(k) = f.code() else { continue };
             if k.opt.is_none() && k.ops.len() < 400 && !self.tiers.busy.borrow().iter().any(|b| std::ptr::eq(*b, f)) {
                 self.speed_up(f, k);
             }
@@ -203,7 +204,7 @@ impl<'db> Machine<'db> {
         }
         n.entry.set(Some(e));
         n.origin.set(Some(c));
-        e.code.set(Some(n));
+        e.publish(n);
         n
     }
 }

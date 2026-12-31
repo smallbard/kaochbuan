@@ -5,10 +5,13 @@
 //! to date, hands over to the interpreter for that instruction, and then resumes through another entry. If
 //! direct calls are in progress, each leaves a record (`sync::Rec`) as it withdraws, and the interpreter finds
 //! the stack it would have had. Panics and reloading therefore have a single implementation.
+mod calls;
 mod floats;
 mod numbers;
 mod parts;
 mod vectors;
+
+use calls::{After, Part, Who};
 
 use std::{
     cell::RefCell,
@@ -41,6 +44,7 @@ use crate::{
         bytecode::*,
         ops::pure,
         opt::{A, accesses, at, base_reads, is_end, lp_of, targets},
+        shared::Shared,
         values::{Enc, Kind, Num, Tag, trunc},
     },
     il::{Bin, Un},
@@ -161,8 +165,16 @@ extern "C" fn pure_op(op: *const Op<'static>, base: *mut u8) {
     unsafe { pure(&*op, base) }
 }
 /// A direct callee hands over before its end: the interpreter will resume its frame.
-extern "C" fn suspend(t: *const Thread, code: *const (), pc: u32, base: *mut u8, sp: usize, out: *mut u8) {
-    unsafe { (*t).recs.borrow_mut().push(Rec { code, pc, base, sp, out }) }
+extern "C" fn suspend(t: *const Thread, home: *const Shared<usize>, pc: u32, base: *mut u8, out: *mut u8) {
+    unsafe {
+        let code = (*home).get() as *const Code<'static>;
+        let mut recs = (*t).recs.borrow_mut();
+        // The deepest one is where the program is: the stack ends with its frame.
+        if recs.is_empty() {
+            (*t).stacks.sp.set(base as usize + (*code).frame);
+        }
+        recs.push(Rec { code: code.cast(), pc, base, sp: base as usize, out });
+    }
 }
 extern "C" fn copy(d: *mut u8, s: *const u8, n: usize) {
     unsafe { std::ptr::copy(s, d, n) }
@@ -212,11 +224,16 @@ struct Gen<'a, 'db> {
     blocks: Vec<ir::Block>,
     /// Blocks where the interpreter can arrive: their entry instruction, created on demand.
     doors: BTreeMap<u32, usize>,
-}
-/// Function to call: known, or read at run time and with a shape to check.
-enum Who<'db> {
-    Known(&'db Entry<'db>),
-    Read(Value),
+    /// Where the frames of the callees start, if there are any.
+    sp: Option<Value>,
+    /// See `Code::home`.
+    home: &'static Shared<usize>,
+    /// Size of the frame and of the result, arguments that arrive in registers with their value.
+    frame: usize,
+    ret: usize,
+    given: Vec<(Part, Value)>,
+    /// Blocks where the program never arrives.
+    never: Vec<bool>,
 }
 
 impl<'db> Gen<'_, 'db> {
@@ -612,7 +629,8 @@ impl<'db> Gen<'_, 'db> {
                         (Add, true) => self.b.ins().sadd_overflow(x, y),
                         (Add, _) => self.b.ins().uadd_overflow(x, y),
                         (Sub, true) => self.b.ins().ssub_overflow(x, y),
-                        (Sub, _) => self.b.ins().usub_overflow(x, y),
+                        // Two instructions, against four with the flag of the subtraction.
+                        (Sub, _) => (self.b.ins().isub(x, y), self.b.ins().icmp(IntCC::UnsignedLessThan, x, y)),
                         (_, true) => self.b.ins().smul_overflow(x, y),
                         _ => self.b.ins().umul_overflow(x, y),
                     };
@@ -1045,97 +1063,6 @@ impl<'db> Gen<'_, 'db> {
         self.b.ins().brif(x, slow, &[], go, &[]);
         self.b.switch_to_block(go);
     }
-    /// Direct call of a compiled function. `slow`: leave everything to the interpreter, `pc` being the call.
-    fn direct(
-        &mut self,
-        who: Who<'db>,
-        args: &[(u32, usize)],
-        ret: usize,
-        fill: &dyn Fn(&mut Self, Value),
-        d: Option<&Lp>,
-        next: ir::Block,
-        live: &[u32],
-        pc: usize,
-        slow: ir::Block,
-    ) {
-        use std::mem::offset_of;
-        let e = match who {
-            Who::Known(e) => self.c(e as *const Entry<'db> as i64),
-            Who::Read(e) => e,
-        };
-        let code = self.b.ins().load(I64, MEM, e, offset_of!(Entry<'db>, code) as i32);
-        let none = self.b.ins().icmp_imm_u(IntCC::Equal, code, 0);
-        self.unless(none, slow);
-        let f = self.b.ins().load(I64, MEM, code, offset_of!(Code<'db>, addr) as i32);
-        let none = self.b.ins().icmp_imm_u(IntCC::Equal, f, 0);
-        self.unless(none, slow);
-        if let Who::Read(_) = who {
-            let s = self.b.ins().load(I64, MEM, e, offset_of!(Entry<'db>, digest) as i32);
-            let want = self.c(shape(args, ret) as i64);
-            let other = self.b.ins().icmp(IntCC::NotEqual, s, want);
-            self.unless(other, slow);
-        }
-        // Place of the new frame, and everything that needs the interpreter first.
-        let t = self.ctx;
-        let sp = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.sp) as i32);
-        let up = self.addi(sp, 15);
-        let at = self.b.ins().band_imm_s(up, -16);
-        let size = self.b.ins().load(I64, MEM, code, offset_of!(Code<'db>, frame) as i32);
-        let end = self.b.ins().iadd(at, size);
-        let max = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.end) as i32);
-        let full = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, max);
-        let low = self.b.ins().load(I64, MEM, t, offset_of!(Thread, stacks.low) as i32);
-        let host = self.b.ins().get_stack_pointer(I64);
-        let deep = self.b.ins().icmp(IntCC::UnsignedLessThan, host, low);
-        let a = self.c(self.waiting as i64);
-        let w = self.b.ins().load(I64, MEM, a, 0);
-        let w = self.b.ins().icmp_imm_u(IntCC::NotEqual, w, 0);
-        let x = self.b.ins().bor(full, deep);
-        let x = self.b.ins().bor(x, w);
-        self.unless(x, slow);
-        // The result goes to an address computed before the call.
-        let out = d.filter(|d| !d.steps.is_empty()).map(|d| self.addr(d).0);
-        fill(self, at);
-        self.b.ins().store(MEM, end, t, offset_of!(Thread, stacks.sp) as i32);
-        let mut s = ir::Signature::new(CallConv::SystemV);
-        s.params.extend([AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I64)]);
-        s.returns.push(AbiParam::new(I32));
-        let s = self.b.import_signature(s);
-        let zero = self.b.ins().iconst(I32, 0);
-        let i = self.b.ins().call_indirect(s, f, &[at, zero, t]);
-        let r = self.b.inst_results(i)[0];
-        let (done, held) = (self.b.create_block(), self.b.create_block());
-        let ok = self.b.ins().icmp_imm_u(IntCC::Equal, r, DONE as i64);
-        self.b.ins().brif(ok, done, &[], held, &[]);
-        self.b.set_cold_block(held);
-        self.b.switch_to_block(held);
-        let to = match (out, d) {
-            (Some(a), _) => a,
-            (None, Some(d)) => {
-                let b = self.base;
-                self.addi(b, d.base as usize)
-            }
-            _ => self.base,
-        };
-        self.call(suspend as *const () as usize, &[t, code, r, at, sp, to], None);
-        self.leave(live, pc);
-        self.b.switch_to_block(done);
-        self.b.ins().store(MEM, sp, t, offset_of!(Thread, stacks.sp) as i32);
-        if let Some(d) = d {
-            self.copy_in(out.map_or(Ok(d.base), Err), at, ret);
-        }
-        self.b.ins().jump(next, &[]);
-    }
-    /// Writes the arguments of a call in the new frame; the missing ones are zero.
-    fn pass(&mut self, vals: &[Val], args: &[(u32, usize)], at: Value) {
-        for (v, (o, n)) in vals.iter().zip(args) {
-            self.copy_out(at, *o, v, *n);
-        }
-        for (o, _) in args.iter().skip(vals.len()) {
-            let z = self.c(0);
-            self.b.ins().store(MEM, z, at, *o as i32);
-        }
-    }
     /// Function of the machine behind a code pointer; `slow` if it is native code.
     fn decode(&mut self, p: Value, slow: ir::Block) -> Value {
         let [base, size, half, entry] = crate::runtime::ffi::decoder();
@@ -1149,51 +1076,33 @@ impl<'db> Gen<'_, 'db> {
     }
     /// Tries a direct call; the current block is always terminated, at worst by a jump to `slow`.
     fn try_direct(&mut self, op: &Op<'db>, live: &[u32], pc: usize, slow: ir::Block) {
+        let to = |next| After { next, live, pc, slow };
         match op {
             Op::Call { e, args, d, ret, next: n, .. }
-                if let Some(c) = e.code.get()
+                if let Some(c) = e.code()
                     && c.ret == *ret
                     && e.shape.get().is_none_or(|s| s == c.shape()) =>
             {
                 // This shape is from now on the only one this function can publish.
                 e.fix(c);
-                self.direct(
-                    Who::Known(e),
-                    &c.args,
-                    *ret,
-                    &|g, at| g.pass(args, &c.args, at),
-                    Some(d),
-                    self.blocks[*n as usize],
-                    live,
-                    pc,
-                    slow,
-                );
+                let next = self.blocks[*n as usize];
+                self.direct(Who::Known(e), &c.args, *ret, args, Some(d), &to(next));
             }
             Op::CallPtr { f, args, d, ret, next: n, seen, .. }
-                if let Some(c) = seen.get().and_then(|e| e.code.get())
+                if let Some(c) = seen.get().and_then(|e| e.code())
                     && c.ret == *ret =>
             {
                 let p = self.val(f, 8);
                 let e = self.decode(p, slow);
-                self.direct(
-                    Who::Read(e),
-                    &c.args,
-                    *ret,
-                    &|g, at| g.pass(args, &c.args, at),
-                    Some(d),
-                    self.blocks[*n as usize],
-                    live,
-                    pc,
-                    slow,
-                );
+                let next = self.blocks[*n as usize];
+                self.direct(Who::Read(e), &c.args, *ret, args, Some(d), &to(next));
             }
             Op::CallDyn(y) => {
                 let known: Vec<_> = y
                     .seen
                     .iter()
                     .filter_map(|(vt, e)| {
-                        e.code
-                            .get()
+                        e.code()
                             .filter(|c| c.ret == y.ret && e.shape.get().is_none_or(|s| s == c.shape()))
                             .map(|c| (vt, e, c))
                     })
@@ -1221,17 +1130,8 @@ impl<'db> Gen<'_, 'db> {
                     self.b.ins().brif(hit, yes, &[], no, &[]);
                     self.b.switch_to_block(yes);
                     e.fix(c);
-                    self.direct(
-                        Who::Known(e),
-                        &c.args,
-                        y.ret,
-                        &|g, at| g.pass(&y.args, &c.args, at),
-                        Some(&y.d),
-                        self.blocks[y.next as usize],
-                        live,
-                        pc,
-                        slow,
-                    );
+                    let next = self.blocks[y.next as usize];
+                    self.direct(Who::Known(e), &c.args, y.ret, &y.args, Some(&y.d), &to(next));
                     self.b.switch_to_block(no);
                 }
                 self.b.ins().jump(slow, &[]);
@@ -1239,7 +1139,7 @@ impl<'db> Gen<'_, 'db> {
             Op::DropAt { e, p, next: n, .. } => {
                 let c = match e {
                     Some(e) => {
-                        let Some(c) = e.code.get().filter(|c| {
+                        let Some(c) = e.code().filter(|c| {
                             c.args.len() == 1 && c.ret == 0 && e.shape.get().is_none_or(|s| s == c.shape())
                         }) else {
                             self.b.ins().jump(slow, &[]);
@@ -1262,23 +1162,10 @@ impl<'db> Gen<'_, 'db> {
                     }
                 };
                 let args = c.unwrap_or_else(|| vec![(0, 8)]);
-                let (o, wide) = (args[0].0 as i32, args[0].1 == 16);
-                self.direct(
-                    who,
-                    &args,
-                    0,
-                    &|g, at| {
-                        g.b.ins().store(MEM, a, at, o);
-                        if wide {
-                            g.b.ins().store(MEM, m, at, o + 8);
-                        }
-                    },
-                    None,
-                    self.blocks[*n as usize],
-                    live,
-                    pc,
-                    slow,
-                );
+                let next = self.blocks[*n as usize];
+                // The address, then the metadata.
+                let piece = |_: &mut Self, _, p: Option<Part>| Some(if p?.inside == 0 { a } else { m });
+                self.start(who, &args, 0, &to(next), piece, None);
             }
             _ => {
                 self.b.ins().jump(slow, &[]);
@@ -1287,11 +1174,18 @@ impl<'db> Gen<'_, 'db> {
     }
     /// Hands over to the interpreter, which will run the instruction `pc`.
     fn leave(&mut self, live: &[u32], pc: usize) {
+        // The stack may have stayed where a callee left it.
+        self.settle_stack();
+        self.hand_over(live, pc);
+    }
+    /// The same, when the stack already holds the frames of pending callees.
+    fn hand_over(&mut self, live: &[u32], pc: usize) {
         for at in live {
             self.spill(*at);
         }
         let pc = self.b.ins().iconst(I32, pc as i64);
-        self.b.ins().return_(&[pc]);
+        let home = self.c(self.home as *const _ as i64);
+        self.b.ins().return_(&[pc, home]);
     }
 }
 
@@ -1438,7 +1332,8 @@ impl<'db> Gen<'_, 'db> {
                     self.spill(at);
                 }
                 let r = self.b.ins().iconst(I32, DONE as i64);
-                self.b.ins().return_(&[r]);
+                let v = self.result();
+                self.b.ins().return_(&[r, v]);
             }
             op if is_end(op) => self.call_op(op, before),
             Op::Yield => {
@@ -1476,6 +1371,7 @@ impl<'db> Gen<'_, 'db> {
     }
     /// Native function without a translation of its own.
     fn native(&mut self, op: &Op<'db>) {
+        self.settle_stack();
         let failed = self.helped(op, native_op as *const () as usize, Some(I8)).unwrap();
         let (ok, bad) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(failed, bad, &[], ok, &[]);
@@ -1493,7 +1389,11 @@ impl<'db> Gen<'_, 'db> {
         self.ops.push(Op::Unreachable);
         let l = self.alive(before);
         let slow = self.b.create_block();
-        self.try_direct(&op, &l, pc, slow);
+        if self.returns(&op) {
+            self.try_direct(&op, &l, pc, slow);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         self.leave(&l, pc);
@@ -1510,9 +1410,12 @@ impl<'db> Gen<'_, 'db> {
         }
         let never = self.b.create_block();
         self.b.switch_to_block(door);
-        // A direct call always arrives through the first one.
-        let (start, others) = (landing[0], self.b.create_block());
-        self.b.ins().brif(which, others, &[], start, &[]);
+        // The machine code arrives by an entry of its own, the interpreter by all the others.
+        let (direct, others) = (self.b.create_block(), self.b.create_block());
+        let ours = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, which, 0);
+        self.b.ins().brif(ours, direct, &[], others, &[]);
+        self.b.switch_to_block(direct);
+        self.arrive(&entries[0]);
         self.b.switch_to_block(others);
         s.emit(&mut self.b, which, never);
         self.b.switch_to_block(never);
@@ -1551,24 +1454,24 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     }
 
     let mut func = ir::Function::new();
-    func.signature = ir::Signature::new(CallConv::SystemV);
-    func.signature.params.extend([AbiParam::new(I64), AbiParam::new(I32), AbiParam::new(I64)]);
-    func.signature.returns.push(AbiParam::new(I32));
+    func.signature = calls::signature(&old.args);
     let mut fcx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut func, &mut fcx);
     let first = b.create_block();
     b.append_block_params_for_function_params(first);
     b.switch_to_block(first);
     let (base, which, ctx) = (b.block_params(first)[0], b.block_params(first)[1], b.block_params(first)[2]);
+    let given = calls::parts(&old.args).into_iter().zip(b.block_params(first)[3..].to_vec()).collect();
+    let home: &'static Shared<usize> = Box::leak(Box::default());
     let mut vars = BTreeMap::new();
     for (at, n) in slots {
         let v = b.declare_var(if floats.contains(&at) { floats::of(n) } else { reg(n as usize)? });
         vars.insert(at, (n, v));
     }
     let door = b.create_block();
-    b.ins().jump(door, &[]);
     let blocks: Vec<ir::Block> = rank.iter().map(|_| b.create_block()).collect();
     let mut code = std::mem::take(&mut ir.blocks);
+    let never: Vec<bool> = code.iter().map(|b| matches!(b[..], [Op::Unreachable])).collect();
     let roots = std::mem::take(&mut ir.roots);
     let mut g = Gen {
         b,
@@ -1585,7 +1488,15 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         live,
         blocks,
         doors: BTreeMap::new(),
+        sp: None,
+        home,
+        frame: old.frame,
+        ret: old.ret,
+        given,
+        never,
     };
+    g.find_stack(&code);
+    g.b.ins().jump(door, &[]);
     // A call arrives by the first instruction.
     g.enter(0);
     g.ops.push(Op::Unreachable);
@@ -1626,7 +1537,8 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         opt: old.opt.clone(),
         osr,
         heads,
-        settled: crate::codegen::shared::Shared::new(true),
+        home: Some(home),
+        settled: Shared::new(true),
         inlined: old.inlined.clone(),
         ..Default::default()
     };
@@ -1676,7 +1588,8 @@ mod tests {
         let Op::Jit { f, .. } = done.ops[0] else { panic!("entry expected") };
         unsafe {
             let f: extern "C" fn(*mut u8, u32, usize) -> u32 = std::mem::transmute(f);
-            f(frame.as_mut_ptr().cast(), 0, 0) == DONE
+            let mut thread = [0u64; 64];
+            f(frame.as_mut_ptr().cast(), 0, thread.as_mut_ptr() as usize) == DONE
         }
     }
 

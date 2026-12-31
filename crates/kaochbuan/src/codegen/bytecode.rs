@@ -460,6 +460,8 @@ pub struct Code<'db> {
     pub osr: Vec<(u32, u32)>,
     /// Where to resume a loop of the optimized code, in the machine code.
     pub heads: Vec<(u32, u32)>,
+    /// This code, for its own machine code, which gives this address when it hands over to the interpreter.
+    pub home: Option<&'static Shared<usize>>,
     /// Machine code that other compiled functions can call directly, or 0.
     pub addr: Shared<usize>,
     pub jit: RefCell<Jit<'db>>,
@@ -533,10 +535,19 @@ pub fn shape(args: &[(u32, usize)], ret: usize) -> u64 {
     h.finish()
 }
 
+/// Returned by the machine code when it did nothing: the interpreter must make this call.
+pub const REFUSED: u32 = u32::MAX - 1;
+/// Takes the place of the machine code of a function that has none.
+pub extern "C" fn refuse() -> u32 {
+    REFUSED
+}
+
 /// Slot of the function table: the caller keeps the address, the code behind it can change.
 pub struct Entry<'db> {
     pub inst: Inst<'db>,
-    pub code: Shared<Option<&'db Code<'db>>>,
+    code: Shared<Option<&'db Code<'db>>>,
+    /// Where the machine code calls this function: its own machine code, or `refuse`, but always something.
+    pub door: Shared<usize>,
     /// Place of the arguments and the result, assumed fixed by the machine code of its callers.
     pub shape: Cell<Option<u64>>,
     /// The same, read by the machine code; 0 if unknown.
@@ -546,7 +557,29 @@ pub struct Entry<'db> {
 }
 impl<'db> Entry<'db> {
     pub fn new(inst: Inst<'db>) -> Self {
-        Entry { inst, code: Default::default(), shape: Cell::new(None), digest: Cell::new(0), gives: Cell::new(None) }
+        Entry {
+            inst,
+            code: Default::default(),
+            door: Shared::new(refuse as *const () as usize),
+            shape: Cell::new(None),
+            digest: Cell::new(0),
+            gives: Cell::new(None),
+        }
+    }
+    #[inline(always)]
+    pub fn code(&self) -> Option<&'db Code<'db>> {
+        self.code.get()
+    }
+    /// Publishes this code, for the interpreter and for the machine code.
+    pub fn publish(&self, c: &'db Code<'db>) {
+        self.code.set(Some(c));
+        let at = c.addr.get();
+        self.door.set(if at == 0 { refuse as *const () as usize } else { at });
+    }
+    /// The next call will translate the function again.
+    pub fn withdraw(&self) -> Option<&'db Code<'db>> {
+        self.door.set(refuse as *const () as usize);
+        self.code.replace(None)
     }
     /// Records the shape of `c`.
     pub fn fix(&self, c: &Code<'_>) {
@@ -723,7 +756,7 @@ impl std::fmt::Debug for Op<'_> {
             Op::Switch { a, cases, other, .. } => write!(o, "switch {a:?} {cases:?} else {other}"),
             Op::Assert { a, expected, fail } => write!(o, "check {a:?} == {expected} else {fail}"),
             Op::Call { e, args, d, next, unwind, .. } => {
-                write!(o, "{d:?} = call {} {args:?} -> {next}{}", e.code.get().map_or("?", |c| &c.name), u(unwind))
+                write!(o, "{d:?} = call {} {args:?} -> {next}{}", e.code().map_or("?", |c| &c.name), u(unwind))
             }
             Op::CallPtr { f, args, d, next, unwind, .. } => {
                 write!(o, "{d:?} = call *{f:?} {args:?} -> {next}{}", u(unwind))

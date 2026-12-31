@@ -140,7 +140,8 @@ impl Ways {
             for op in &self.fast {
                 if let Op::Fast { f, k } = op { f(p[1], k) } else { pure(op, p[1]) }
             }
-            assert_eq!((self.jit)(p[2], 0, std::ptr::null()), jit::DONE);
+            // A thread without a stack: nothing here calls.
+            assert_eq!((self.jit)(p[2], 0, [0u64; 64].as_ptr().cast()), jit::DONE);
         }
         all
     }

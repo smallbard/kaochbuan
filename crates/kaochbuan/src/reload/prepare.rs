@@ -321,7 +321,7 @@ impl<'db> Machine<'db> {
                 .entries
                 .borrow()
                 .values()
-                .filter(|e| e.code.get().is_some_and(&which))
+                .filter(|e| e.code().is_some_and(&which))
                 .map(|e| self.known_print(&e.inst).unwrap_or_else(|| p.inst(&e.inst)))
                 .collect();
             v.sort();
@@ -338,7 +338,7 @@ impl<'db> Machine<'db> {
             let all: Vec<&'db Entry<'db>> = self.entries.borrow().values().copied().collect();
             let mut done = true;
             for e in all {
-                let Some(c) = e.code.get().filter(|c| !is_machine(c) && !c.settled.get()) else { continue };
+                let Some(c) = e.code().filter(|c| !is_machine(c) && !c.settled.get()) else { continue };
                 if !wanted.contains(&p.inst(&e.inst)) {
                     continue;
                 }
@@ -441,7 +441,7 @@ impl<'db> Machine<'db> {
                         .borrow()
                         .values()
                         .copied()
-                        .filter(|e| e.code.get().is_none() && !tried.contains(&(*e as *const _ as usize)))
+                        .filter(|e| e.code().is_none() && !tried.contains(&(*e as *const _ as usize)))
                         .collect()
                 };
                 let mut todo: Vec<&'db Entry<'db>> = next(tried);

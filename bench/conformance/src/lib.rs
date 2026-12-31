@@ -888,6 +888,24 @@ cases! {
             // Infinities, zeros and conversions between the two kinds of registers.
             let mut x = bb(1.0f64); let mut n = 0u64; while x.is_finite() { x *= -1e30; n = n * 3 + x.to_bits() % 7; } t.p(n); t.p(x.to_bits()); let mut z = bb(-0.0f32); for i in 0..5 { z = -z * i as f32; t.p(z.to_bits() as u64); } t.p((bb(3e9f64) as i32) as u64); t.p((bb(-1.0f32) as u8) as u64);
         }
+        call_shapes => |t| {
+            // Recursive, hence never copied into their callers. The arguments go through registers or not, whole or in pieces.
+            #[derive(Clone, Copy, Debug, PartialEq)] struct Three(u8, u8, u8);
+            #[derive(Clone, Copy)] struct Big([u64; 5], u8);
+            fn small(n: u8, a: i16, b: bool, c: char) -> i8 { if n == 0 { (a as i8) ^ b as i8 ^ c as u32 as i8 } else { small(n - 1, a.wrapping_mul(-3), !b, char::from_u32(c as u32 + 1).unwrap()).wrapping_add(n as i8) } }
+            fn slices<'a>(n: usize, a: &'a [u32], b: &'a str) -> &'a str { if n == 0 { &b[a.len().min(b.len())..] } else if a[0] % 3 == 0 { slices(n - 1, &a[1..], b) } else { slices(n - 1, a, &b[1..]) } }
+            fn floats(n: u32, x: f32, y: f64, z: f32) -> f32 { if n == 0 { x - y as f32 } else { z + floats(n - 1, x * 1.25, y / 3.0, z - x) } }
+            fn structs(n: u64, s: Three, b: Big) -> (Three, u128) { if n == 0 { (s, b.0[4] as u128 * b.1 as u128) } else { let (r, x) = structs(n - 1, Three(s.1, s.2, s.0 ^ n as u8), Big([b.0[4], b.0[0] ^ n, b.0[1], b.0[2], b.0[3]], b.1 + 1)); (Three(r.2, r.0, r.1), x << 1 | n as u128 & 1) } }
+            fn wide(n: u32, x: u128, y: i128) -> Option<i128> { if n == 0 { y.checked_sub(x as i128) } else { wide(n - 1, x.rotate_left(7) ^ n as u128, y ^ x as i128).map(|r| r ^ n as i128) } }
+            fn through(n: u32, f: &dyn Fn(u32) -> u32, g: fn(u32, u32, u32, u32) -> u32) -> u32 { if n == 0 { f(1) } else { g(n, f(n), through(n - 1, &|x| f(x) ^ n, g), 7) } }
+            fn four(a: u32, b: u32, c: u32, d: u32) -> u32 { if a == 0 { b.wrapping_mul(c) ^ d } else { four(a / 2, c, d, b.wrapping_add(a)) } }
+            for n in [0, 1, 5, 40] { t.p(small(n, 300 + n as i16, n % 3 == 0, 'é') as u64); t.p(floats(n as u32, 0.7, 1e3, -0.3).to_bits() as u64); t.p(through(n as u32, &|x| x * 5 + 1, four) as u64);
+                let (s, x) = structs(n as u64, Three(1, 2, 3), Big([9, 8, 7, 6, 5], n)); t.p(u32::from_le_bytes([s.0, s.1, s.2, 0]) as u64); t.p(x as u64); t.p((x >> 64) as u64); let w = wide(n as u32, 3 << 100, -5 << 90); t.p(w.map_or(77, |w| (w >> 64) as u64 ^ w as u64)); }
+            let v: Vec<u32> = (0..12).collect(); for n in [0, 3, 9, 11] { let s = slices(n, &v, "abcdefghijklmnopqrstuvwxyz"); t.p(s.len() as u64 * 1000 + s.bytes().next().unwrap_or(0) as u64); }
+            // Panics at all depths, with values to drop on the way, then the same calls again.
+            fn deep<'a>(t: &'a T, n: u64, stop: u64, s: &[u64]) -> D<'a> { let d = D(t, n); if n == stop { return D(t, s[n as usize]); } let r = deep(t, n + 1, stop, &s[..s.len() - 1]); if r.1 % 2 == 0 { D(t, d.1 + r.1) } else { D(t, 100 + d.1) } }
+            let s: Vec<u64> = (0..20).map(|i| i * 3).collect(); for stop in [0, 4, 9, 10, 15] { t.p(caught(|| { let r = deep(t, 0, stop, &s); t.p(r.1); }) as u64); }
+        }
         byte_search => |t| {
             let mut s: Vec<u8> = (0..700u32).map(|i| b'a' + (i * i % 23) as u8).collect(); s[333] = b'\n'; s[699] = b'!';
             for from in [0, 1, 7, 333, 334, 690] { let s = &s[from..]; for b in [b'\n', b'!', b'z', b'e'] { t.p(memchr::memchr(b, s).map_or(999, |i| i as u64) * 1000 + memchr::memrchr(b, s).map_or(999, |i| i as u64)); } }

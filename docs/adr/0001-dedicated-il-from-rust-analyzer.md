@@ -274,8 +274,12 @@ Completed on 2026-12-23; direct calls and parallel threads added on 2026-12-24.
 - **Innermost loops,** of a single block: what does not change from one turn to the next is computed before the loop,
   and an element of a local array always found at the same place, such as `r[i][j]` in a loop on `k`, stays in a
   register. Arrays reached through a pointer, such as those of a `Vec`, do not benefit from it.
-- **Inlining:** functions of up to 200 operations are copied into their callers, against 50 before. A direct call costs
-  about 2.5 ns, and calls took nearly half the time of the text program. Not counting the paths that lead to a panic in
+- **Direct calls:** the first three arguments and the result go through registers. The caller reads a single address,
+  which always leads somewhere: without machine code, to a function that refuses the call and leaves it to the
+  interpreter. The function called checks the stack and the requests to stop itself, and a function that calls nothing
+  checks nothing. Before, the caller did all of this, with eight reads of the memory.
+- **Inlining:** functions of up to 200 operations are copied into their callers, against 50 before. A direct call cost
+  about 2.5 ns then, and calls took nearly half the time of the text program. Not counting the paths that lead to a panic in
   this size was tried: no gain, for twice the time spent optimizing. The new limit has a price when a program warms up:
   in ripgrep, 0.14 s more on the first search and 0.07 s on the next nine together, for no gain once warm.
 - **Threads:** already translated code runs in parallel, without locks. Translating, optimizing and querying
@@ -350,6 +354,10 @@ of the fifteen programs went from 3.5 to 2.8 × release.
 
 Floating-point registers, limits and innermost loops then took the matrices from 10.0 to 3.6 µs (8 × release) and the
 sieve from 14.7 to 13.0 µs, for a geometric mean of 2.6 × release.
+
+The new direct calls took recursive calls from 55.5 to 41.5 µs (3 × release), virtual calls from 53 to 37 µs
+(1.5 × release) and the tree of `Box`es from 399 to 351 µs, for a geometric mean of 2.4 × release. The sieve went back
+from 13.0 to 14.6 µs, although the instructions of its inner loop are the same: only their place in memory changed.
 
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive

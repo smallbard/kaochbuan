@@ -12,7 +12,7 @@ use crate::{
 mod bounds;
 mod loops;
 
-/// Size of the largest function copied into its callers: a call costs about 2.5 ns, as much as ten or so simple
+/// Size of the largest function copied into its callers: a call costs about 2 ns, as much as ten or so simple
 /// instructions. Beyond 200, warming up takes longer for gains that depend on the program.
 const SMALL: usize = 200;
 const GROWTH: usize = 1500;
@@ -264,7 +264,7 @@ impl<'db> Ir<'db> {
             if keep(e) {
                 continue;
             }
-            let Some(code) = e.code.get() else { continue };
+            let Some(code) = e.code() else { continue };
             let Some(sub) = &code.opt else { continue };
             let n = sub.weight;
             let off = self.frame.next_multiple_of(16);

@@ -257,11 +257,11 @@ impl<'db> Machine<'db> {
         !f.krate(self.cx.db).data(self.cx.db).origin.is_local()
     }
     pub fn code(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
-        if let Some(c) = e.code.get() {
+        if let Some(c) = e.code() {
             return Ok(c);
         }
         // Another thread may have translated it while waiting for the lock.
-        self.locked(|| e.code.get().map_or_else(|| self.translate(e), Ok))
+        self.locked(|| e.code().map_or_else(|| self.translate(e), Ok))
     }
     fn translate(&self, e: &'db Entry<'db>) -> Res<&'db Code<'db>> {
         let (r, raw) = self.cx.rec.during(|| self.translate_alone(e));
@@ -314,7 +314,7 @@ impl<'db> Machine<'db> {
         c.shrink();
         let c: &'db Code<'db> = Box::leak(Box::new(c));
         c.entry.set(Some(e));
-        e.code.set(Some(c));
+        e.publish(c);
         Ok(c)
     }
     /// First call: in a reloadable program, a function that cannot be translated panics.
@@ -328,7 +328,7 @@ impl<'db> Machine<'db> {
             Err(m) if self.live && !self.preparation.is_active() => {
                 let c: &'db Code<'db> = Box::leak(Box::new(Code::trap(self.name(&e.inst), m)));
                 c.entry.set(Some(e));
-                e.code.set(Some(c));
+                e.publish(c);
                 Ok(c)
             }
             r => {
@@ -336,7 +336,7 @@ impl<'db> Machine<'db> {
                     && r.is_ok()
                 {
                     b.reuse(self, e);
-                    return Ok(e.code.get().unwrap());
+                    return Ok(e.code().unwrap());
                 }
                 r
             }

@@ -18,6 +18,9 @@ const NEXT: usize = 1 << 30;
 /// Stack of the host given when little of the current one remains.
 const HOST: usize = 16 << 20;
 const PAGE: usize = 4096;
+/// Room left after the frames: a direct call writes its arguments before the function that receives them looks at what
+/// remains. The arguments of these calls take less.
+pub const MARGIN: usize = 64 << 10;
 
 /// Memory that only exists once used.
 struct Area {
@@ -60,7 +63,7 @@ pub struct Stacks {
     pub sp: Cell<usize>,
     pub start: Cell<usize>,
     pub end: Cell<usize>,
-    /// Below this, the machine code no longer calls directly: too little stack would remain for the host.
+    /// Below this, the machine code refuses direct calls: too little stack would remain for the host.
     pub low: Cell<usize>,
     /// What the program sees as the stack pointer when no frame is in the stack.
     top: Cell<usize>,
@@ -75,7 +78,7 @@ impl Stacks {
         Stacks {
             sp: Cell::new(own.start),
             start: Cell::new(own.start),
-            end: Cell::new(own.start + own.size),
+            end: Cell::new(own.start + own.size - MARGIN),
             // A quarter remains for translation. Unknown stack: never a direct call.
             low: Cell::new(if size == 0 { usize::MAX } else { host + size / 4 }),
             top: Cell::new(host + size.min(own.size)),
@@ -87,7 +90,7 @@ impl Stacks {
     pub fn of_main(&self) {
         let (host, size) = host();
         self.top.set(host + size.min(LEAST));
-        self.end.set(self.start.get() + LEAST);
+        self.end.set(self.start.get() + LEAST - MARGIN);
     }
     /// The stack pointer that the program would have: it goes down as its frames take place.
     fn pointer(&self) -> usize {
@@ -152,7 +155,7 @@ extern "C" fn on_stack(a: usize, b: usize, f: Callback, sp: usize) {
     let old = [&s.sp, &s.start, &s.end, &s.top, &s.low].map(|c| (c, c.get()));
     s.sp.set(next.start);
     s.start.set(next.start);
-    s.end.set(next.start + next.size);
+    s.end.set(next.start + next.size - MARGIN);
     s.top.set(sp);
     match &more {
         Some(h) => unsafe {

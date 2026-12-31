@@ -884,7 +884,7 @@ impl<'db> Bridge<'db> {
             ..Default::default()
         }));
         c.retire();
-        e.code.set(Some(n));
+        e.publish(n);
         self.installed.set(self.installed.get() + 1);
         if std::env::var_os("KAO_BRIDGE_LOG").is_some() {
             eprintln!("[kaochbuan] {} is now native", c.name);
