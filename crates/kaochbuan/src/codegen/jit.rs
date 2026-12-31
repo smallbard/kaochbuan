@@ -5,13 +5,14 @@
 //! to date, hands over to the interpreter for that instruction, and then resumes through another entry. If
 //! direct calls are in progress, each leaves a record (`sync::Rec`) as it withdraws, and the interpreter finds
 //! the stack it would have had. Panics and reloading therefore have a single implementation.
+mod floats;
 mod numbers;
 mod parts;
 mod vectors;
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         OnceLock,
         atomic::{
@@ -195,6 +196,8 @@ struct Gen<'a, 'db> {
     ops: Vec<Op<'db>>,
     /// Registers kept in variables: position → size, variable. The rest is in memory.
     vars: BTreeMap<u32, (u32, Variable)>,
+    /// Those that hold a floating-point number.
+    floats: BTreeSet<u32>,
     /// Entries of the compiled code: block, and the variables to read again.
     entries: Vec<(ir::Block, Vec<u32>)>,
     waiting: usize,
@@ -263,7 +266,8 @@ impl<'db> Gen<'_, 'db> {
     }
     fn fill(&mut self, at: u32) {
         let (n, var) = self.vars[&at];
-        let v = self.b.ins().load(reg(n as usize).unwrap(), MEM, self.base, at as i32);
+        let t = self.piece(Some(at), n).unwrap();
+        let v = self.b.ins().load(t, MEM, self.base, at as i32);
         self.b.def_var(var, v);
     }
     fn flush(&mut self, at: u32, n: u32) {
@@ -280,7 +284,8 @@ impl<'db> Gen<'_, 'db> {
         if let Some((m, v)) = self.vars.get(&at)
             && *m == n
         {
-            return self.b.use_var(*v);
+            let v = self.b.use_var(*v);
+            return self.bits(v);
         }
         if let Some(v) = self.get_part(at, n) {
             return v;
@@ -293,6 +298,7 @@ impl<'db> Gen<'_, 'db> {
             && *m == n
         {
             let v = *v;
+            let x = if self.is_float(at) { self.float(x) } else { self.bits(x) };
             self.b.def_var(v, x);
             return;
         }
@@ -305,6 +311,7 @@ impl<'db> Gen<'_, 'db> {
                 self.spill(o);
             }
         }
+        let x = self.raw(x);
         self.b.ins().store(MEM, x, self.base, at as i32);
         self.reload(at, n);
     }
@@ -391,6 +398,7 @@ impl<'db> Gen<'_, 'db> {
             return self.set(p.base, n, x);
         }
         let a = self.addr(p).0;
+        let x = self.raw(x);
         self.b.ins().store(MEM, x, a, 0);
     }
     fn val(&mut self, v: &Val, n: u32) -> Value {
@@ -476,8 +484,11 @@ impl<'db> Gen<'_, 'db> {
             .map(|(o, k)| {
                 let t = reg(*k as usize).unwrap();
                 match (s, src) {
+                    (Val::P(_) | Val::M(_), Some(a)) => {
+                        let t = self.piece(to.map(|b| b + o), *k).unwrap();
+                        self.b.ins().load(t, MEM, a, *o as i32)
+                    }
                     (Val::C(c), _) => self.k(t, c.get() >> (o * 8)),
-                    (_, Some(a)) => self.b.ins().load(t, MEM, a, *o as i32),
                     _ => self.get(from.unwrap() + o, *k),
                 }
             })
@@ -486,6 +497,7 @@ impl<'db> Gen<'_, 'db> {
         for ((o, k), v) in parts.into_iter().zip(vals) {
             match dst {
                 Some(a) => {
+                    let v = self.raw(v);
                     self.b.ins().store(MEM, v, a, o as i32);
                 }
                 None => self.set(to.unwrap() + o, k, v),
@@ -511,15 +523,6 @@ impl<'db> Gen<'_, 'db> {
             self.b.ins().uextend(t, x)
         }
     }
-    fn float(&mut self, x: Value) -> Value {
-        let t = if self.b.func.dfg.value_type(x) == I32 { F32 } else { F64 };
-        self.b.ins().bitcast(t, MemFlagsData::new(), x)
-    }
-    fn bits(&mut self, x: Value) -> Value {
-        let t = if self.b.func.dfg.value_type(x) == F32 { I32 } else { I64 };
-        self.b.ins().bitcast(t, MemFlagsData::new(), x)
-    }
-
     /// Result and overflow; `None`: left to the interpreter.
     fn arith(&mut self, op: Bin, t: Num, u: Num, a: &Val, b: &Val, checked: bool) -> Option<(Value, Option<Value>)> {
         use Bin::*;
@@ -531,9 +534,8 @@ impl<'db> Gen<'_, 'db> {
         {
             return None;
         }
-        let (x, y) = (self.val(a, t.size as u32), self.val(b, u.size as u32));
         if t.kind == Kind::F {
-            let (x, y) = (self.float(x), self.float(y));
+            let (x, y) = (self.operand(a, t.size as u32), self.operand(b, u.size as u32));
             let cc = match op {
                 Eq => FloatCC::Equal,
                 Ne => FloatCC::NotEqual,
@@ -553,6 +555,7 @@ impl<'db> Gen<'_, 'db> {
             };
             return Some((self.b.ins().fcmp(cc, x, y), None));
         }
+        let (x, y) = (self.val(a, t.size as u32), self.val(b, u.size as u32));
         let signed = t.kind == Kind::I;
         let cc = match (op, signed) {
             (Eq, _) => IntCC::Equal,
@@ -1540,6 +1543,8 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let live = ir.liveness(&tr, old.ret);
     let (_, order) = ir.preds();
     let slots = ir.slots(&tr);
+    let mut floats = ir.floats();
+    floats.retain(|at| slots.iter().any(|(o, n)| o == at && matches!(n, 4 | 8)));
     let mut rank = vec![usize::MAX; ir.blocks.len()];
     for (i, b) in order.iter().enumerate() {
         rank[*b as usize] = i;
@@ -1557,7 +1562,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let (base, which, ctx) = (b.block_params(first)[0], b.block_params(first)[1], b.block_params(first)[2]);
     let mut vars = BTreeMap::new();
     for (at, n) in slots {
-        let v = b.declare_var(reg(n as usize)?);
+        let v = b.declare_var(if floats.contains(&at) { floats::of(n) } else { reg(n as usize)? });
         vars.insert(at, (n, v));
     }
     let door = b.create_block();
@@ -1570,6 +1575,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         base,
         ops: vec![],
         vars,
+        floats,
         entries: vec![],
         waiting,
         epoch,
@@ -1692,10 +1698,15 @@ mod tests {
                 let mut place = |n: u32| reg(next((64 - n) / step + 1) * step);
                 let (d, s) = (place(n), place(n));
                 let t = Num { kind: Kind::U, size: n as u8 };
-                ops.push(match next(6) {
+                ops.push(match next(8) {
                     0 if n <= 16 => Op::Copy { d, s: Val::c(0x0123_4567_89ab_cdef_1122_3344_5566_7788), n: n as usize },
                     1 if int(n as usize).is_some() => {
                         Op::Bin { op: Bin::Add, t, u: t, d, a: Val::P(s), b: Val::c(0x0101_0101_0101_0101) }
+                    }
+                    4 | 5 if matches!(n, 4 | 8) => {
+                        let t = Num { kind: Kind::F, size: n as u8 };
+                        let c = if n == 4 { 1.5f32.to_bits() as u128 } else { 1.5f64.to_bits() as u128 };
+                        Op::Bin { op: Bin::Mul, t, u: t, d, a: Val::P(s), b: Val::c(c) }
                     }
                     // The optimizer never makes the source and the destination overlap.
                     2 if n <= 4 && (s.base + n <= d.base.min(48) || s.base >= d.base.min(48) + 16) => {

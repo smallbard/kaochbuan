@@ -874,6 +874,20 @@ cases! {
                 let mut w: [u64; 2] = std::mem::transmute(acc); w[1] ^= 5; let mut v: __m128i = std::mem::transmute(w); v = _mm_add_epi64(v, acc); mix(&h, v); w = std::mem::transmute(v); w[0] = 9; h.p(w[0] ^ w[1]); t.p(h.0.get());
             }
         }
+        array_loops => |t| {
+            use std::hint::black_box as bb;
+            fn product<const N: usize>(a: &[[f64; N]; N], n: usize) -> [[f64; N]; N] { let mut r = [[0f64; N]; N]; for i in 0..n { for j in 0..n { let mut k = 0; while k < n { r[i][j] += a[i][k] * a[k][j]; k += 1; } } } r }
+            let mut a = [[0f64; 6]; 6]; for i in 0..36 { a[i / 6][i % 6] = 1.0 / (i as f64 + 0.5) - 0.3; }
+            for n in [0, 1, 5, 6] { for l in product(&a, bb(n)) { for x in l { t.p(x.to_bits()); } } }
+            // What was written before the panic remains, in the array and in the registers.
+            for (i, end) in [(0, 9), (3, 12), (7, 3), (9, 5), (2, 8)] { let (mut r, mut turns, mut s) = ([[1u32; 4]; 8], 0u64, 1.5f32);
+                let bad = caught(|| { let i = bb(i); let mut k = 0; while k < bb(end) { r[i][k % 4] = r[i][k % 4] * 3 + r[k][1]; s = s * 0.75 + r[i][2] as f32; turns += 1; k += 1; } });
+                t.p(bad as u64); t.p(turns); t.p(s.to_bits() as u64); for l in r { for x in l { t.p(x as u64); } } }
+            // The sum is also seen through a reference.
+            let mut v = [[0u64; 4]; 3]; for i in 0..3 { let mut k = 0; while k < 40 { v[i][1] += k; let w = bb(&v); if k % 16 == 5 { t.p(w[i][1]); } v[(i + 1) % 3][k as usize & 3] ^= k; k += 1; } } for l in v { for x in l { t.p(x); } }
+            // Infinities, zeros and conversions between the two kinds of registers.
+            let mut x = bb(1.0f64); let mut n = 0u64; while x.is_finite() { x *= -1e30; n = n * 3 + x.to_bits() % 7; } t.p(n); t.p(x.to_bits()); let mut z = bb(-0.0f32); for i in 0..5 { z = -z * i as f32; t.p(z.to_bits() as u64); } t.p((bb(3e9f64) as i32) as u64); t.p((bb(-1.0f32) as u8) as u64);
+        }
         byte_search => |t| {
             let mut s: Vec<u8> = (0..700u32).map(|i| b'a' + (i * i % 23) as u8).collect(); s[333] = b'\n'; s[699] = b'!';
             for from in [0, 1, 7, 333, 334, 690] { let s = &s[from..]; for b in [b'\n', b'!', b'z', b'e'] { t.p(memchr::memchr(b, s).map_or(999, |i| i as u64) * 1000 + memchr::memrchr(b, s).map_or(999, |i| i as u64)); } }

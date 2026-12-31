@@ -9,10 +9,15 @@ use crate::{
     il::{Bin, Un},
 };
 
+mod bounds;
+mod loops;
+
 /// Size of the largest function copied into its callers: a call costs about 2.5 ns, as much as ten or so simple
 /// instructions. Beyond 200, warming up takes longer for gains that depend on the program.
 const SMALL: usize = 200;
 const GROWTH: usize = 1500;
+/// Rounds during which small tests are copied: most functions need fewer than this in all.
+const MAX_COPIES: usize = 6;
 const MAX_FRAME: usize = 32 << 10;
 /// Beyond this, a register is not tracked byte by byte.
 const MAX_LOCAL: u32 = 256;
@@ -494,7 +499,9 @@ impl<'db> Ir<'db> {
         // Absent: not reached yet, hence without influence. We start from there and remove facts.
         let mut input: Vec<Option<Vec<Fact>>> = blank.iter().map(|b| b.then(Vec::new)).collect();
         let mut dirty = vec![true; n];
-        for _ in 0..12 {
+        let limits = self.limits();
+        let top = limits.last().copied().unwrap_or(0);
+        for _ in 0..16 {
             let mut again = false;
             for &b in order {
                 let b = b as usize;
@@ -502,7 +509,7 @@ impl<'db> Ir<'db> {
                     continue;
                 }
                 let Some(v) = input[b].clone() else { continue };
-                let mut st = Facts { v };
+                let mut st = Facts { v, top };
                 let mut last = None;
                 for op in &self.blocks[b] {
                     let mut op = op.clone();
@@ -511,28 +518,19 @@ impl<'db> Ir<'db> {
                     self.learn(&mut op, &mut st, tr);
                     last = Some(op);
                 }
-                let mut next = vec![];
-                if let Some(op) = &mut last {
-                    targets(op, |t, u| {
-                        if !u {
-                            next.push(*t as usize);
-                        }
-                    });
-                }
-                for t in next {
+                let next = last.as_mut().map_or(vec![], |op| st.after(op));
+                for (t, v) in &next {
+                    let (t, v) = (*t, v.as_ref().unwrap_or(&st.v));
                     if blank[t] {
                         continue;
                     }
                     let changed = match &mut input[t] {
                         None => {
-                            input[t] = Some(st.v.clone());
+                            // The jump has already used the comparisons.
+                            input[t] = Some(v.iter().filter(|f| !matches!(f.src, Src::Test { .. })).cloned().collect());
                             true
                         }
-                        Some(old) => {
-                            let n = old.len();
-                            old.retain(|f| st.v.contains(f));
-                            old.len() != n
-                        }
+                        Some(old) => bounds::meet(old, v, &limits),
                     };
                     if changed {
                         dirty[t] = true;
@@ -552,9 +550,10 @@ impl<'db> Ir<'db> {
         let tr = self.tracked();
         let (_, order) = self.preds();
         let mut input = self.facts(&tr, &order);
+        let top = self.limits().last().copied().unwrap_or(0);
         let mut changed = false;
         for b in order {
-            let mut st = Facts { v: std::mem::take(&mut input[b as usize]) };
+            let mut st = Facts { v: std::mem::take(&mut input[b as usize]), top };
             let ops = std::mem::take(&mut self.blocks[b as usize]);
             let mut out = Vec::with_capacity(ops.len());
             for mut op in ops {
@@ -707,6 +706,7 @@ impl<'db> Ir<'db> {
             Op::Bin { op, t, u, d, a: Val::C(x), b: Val::C(y) } if t.kind != Kind::Fat => {
                 bits(d, arith(op, t, x.get(), y.get(), u).0, if op.is_cmp() { 1 } else { t.size as usize })
             }
+            Op::Bin { op, t, d, a, b, .. } if let Some(yes) = st.settled(op, t, &a, &b) => bits(d, yes as u128, 1),
             Op::Bin { op, t, u, d, a, b } if matches!(t.kind, Kind::U | Kind::I) => match simpler(op, t, u, &a, &b) {
                 Some(s) => Op::Copy { d, s, n: if op.is_cmp() { 1 } else { t.size as usize } },
                 None => Op::Bin { op, t, u, d, a, b },
@@ -815,6 +815,8 @@ impl<'db> Ir<'db> {
         {
             *op = Op::Addr { d: d.clone(), p, fat: false };
         }
+        let limit = self.limit(op, st);
+        let safe = matches!(&*op, Op::Checked { op, t, u, a, b, .. } if st.fits(*op, *t, *u, a, b));
         let mut moved = vec![];
         if let Op::Copy { d, s: Val::P(s), n } = &*op
             && d.steps.is_empty()
@@ -883,7 +885,7 @@ impl<'db> Ir<'db> {
                 {
                     st.add(d.base, t.size as u32, Src::C(trunc(r, t.size)));
                 }
-                let over = known.map(|k| k.1).or_else(|| fits(*op, *t, *u, b).then_some(false));
+                let over = known.map(|k| k.1).or(safe.then_some(false));
                 if let Some(o) = over
                     && f.steps.is_empty()
                     && self.is_tracked(tr, f.base)
@@ -893,6 +895,7 @@ impl<'db> Ir<'db> {
             }
             _ => {}
         }
+        self.bound(op, limit, st, tr);
     }
 
     /// Bytes alive at the entry of each block.
@@ -1102,18 +1105,30 @@ impl<'db> Ir<'db> {
         None
     }
 
-    pub fn optimize(&mut self, ret: usize) {
-        self.cfg();
-        let mut budget = 200 + self.size() / 2;
-        for _ in 0..32 {
+    /// Repeats the passes until nothing changes. `budget`: instructions that `split_joins` can still copy.
+    fn settle(&mut self, ret: usize, mut budget: Option<&mut usize>) {
+        for round in 0..32 {
+            // Each copy can unroll one more turn of a small loop, and calls for another look at the whole function.
+            if round == MAX_COPIES {
+                budget = None;
+            }
             let a = self.forward();
             self.cfg();
             let b = self.backward(ret);
-            let c = self.split_joins(&mut budget);
+            let c = budget.as_deref_mut().is_some_and(|n| self.split_joins(n));
             self.cfg();
             if !a && !b && !c {
                 break;
             }
+        }
+    }
+    pub fn optimize(&mut self, ret: usize) {
+        self.cfg();
+        let mut budget = 200 + self.size() / 2;
+        self.settle(ret, Some(&mut budget));
+        if self.loops(ret) {
+            self.cfg();
+            self.settle(ret, None);
         }
         self.compact();
         self.weight = self.size();
@@ -1248,6 +1263,15 @@ enum Src {
     M(*const u8),
     Addr(Lp),
     Zext(u32, u8),
+    /// Unsigned integer less than this.
+    Below(u128),
+    /// Boolean: are the `n` bytes at `of` less than `k`? Its opposite if `yes` is false.
+    Test {
+        of: u32,
+        n: u32,
+        k: u128,
+        yes: bool,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
 struct Fact {
@@ -1257,6 +1281,8 @@ struct Fact {
 }
 struct Facts {
     v: Vec<Fact>,
+    /// Largest limit worth remembering: beyond, no comparison of the function would use it.
+    top: u128,
 }
 
 /// Bytes of the frame on which this origin depends.
@@ -1264,6 +1290,7 @@ fn base_of(s: &Src) -> Box<dyn Iterator<Item = (u32, u32)> + '_> {
     match s {
         Src::Addr(p) => Box::new(base_reads(p)),
         Src::Zext(s, n) => Box::new(std::iter::once((*s, *n as u32))),
+        Src::Test { of, n, .. } => Box::new(std::iter::once((*of, *n))),
         _ => Box::new(std::iter::empty()),
     }
 }
@@ -1285,7 +1312,7 @@ impl Facts {
         for f in self.v.iter().rev().filter(|f| f.at <= at && at + n <= f.at + f.n) {
             match Self::part(f, at, n) {
                 Some(Src::Slot(s)) => best = best.or(Some(Src::Slot(s))),
-                None => {}
+                None | Some(Src::Below(_) | Src::Test { .. }) => {}
                 s => return s,
             }
         }
@@ -1425,7 +1452,7 @@ mod tests {
 
     #[test]
     fn part_of_a_fact() {
-        let mut f = Facts { v: vec![] };
+        let mut f = Facts { v: vec![], top: 0 };
         f.add(8, 8, Src::C(0x8877_6655_4433_2211));
         assert_eq!(
             (f.find(8, 8), f.find(10, 2), f.find(15, 1)),
@@ -1445,7 +1472,7 @@ mod tests {
     #[test]
     fn forgotten_bytes() {
         let known = |src: Src, at: u32, n: u32| {
-            let mut f = Facts { v: vec![] };
+            let mut f = Facts { v: vec![], top: 0 };
             f.add(8, 8, src);
             f.forget(at, n);
             f

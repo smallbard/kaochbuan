@@ -266,6 +266,14 @@ Completed on 2026-12-23; direct calls and parallel threads added on 2026-12-24.
   saturating arithmetic and comparisons of memory, which took 30% of the time of a text program.
 - **Registers read in another size** than they were written stay in the processor, thanks to shifts. Through the memory,
   a large read waits for the end of the small writes before it.
+- **Floating-point numbers** stay in the registers of their own. Going through an integer register before and after each
+  computation took a third of the time of the matrices.
+- **Limits:** the optimizer remembers that an unsigned integer is less than a constant, after a test, a mask, a remainder
+  or a conversion. The bounds checks and overflow checks already guaranteed disappear. This makes optimizing the text
+  program 25% longer.
+- **Innermost loops,** of a single block: what does not change from one turn to the next is computed before the loop,
+  and an element of a local array always found at the same place, such as `r[i][j]` in a loop on `k`, stays in a
+  register. Arrays reached through a pointer, such as those of a `Vec`, do not benefit from it.
 - **Inlining:** functions of up to 200 operations are copied into their callers, against 50 before. A direct call costs
   about 2.5 ns, and calls took nearly half the time of the text program. Not counting the paths that lead to a panic in
   this size was tried: no gain, for twice the time spent optimizing. The new limit has a price when a program warms up:
@@ -339,6 +347,9 @@ Later the same day, with the other intrinsics, the operations on constants simpl
 of three runs, idle machine): text reading went from 9.1 to 4.2 µs (4 × release), the search from 5.3 to 1.9 µs
 (3 × release), `Vec` from 9.8 to 6.4 µs (3 × release), the sort from 24.5 to 20.1 µs (3 × release). The geometric mean
 of the fifteen programs went from 3.5 to 2.8 × release.
+
+Floating-point registers, limits and innermost loops then took the matrices from 10.0 to 3.6 µs (8 × release) and the
+sieve from 14.7 to 13.0 µs, for a geometric mean of 2.6 × release.
 
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive
