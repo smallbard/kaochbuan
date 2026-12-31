@@ -39,14 +39,15 @@ of 10 modifications, and each figure the median of three runs.
 | Modification in `main.rs` | **22 ms** | 428 ms |
 | Modification in the `searcher` crate | **17 ms** | 798 ms |
 | Very first reload | **51 ms** | 426 ms |
-| One search, once the code is hot (native release: 2.3 ms) | 77 ms | **12 ms** |
+| One search, once the code is hot (native release: 2.3 ms) | **10 ms** | 12 ms |
 | Very first search | 1,794 ms | **14 ms** |
 | Memory, tool and program | 656 MB | **225 MB** |
 
 - **Best case for both:** the modification changes one constant in a small function. Renames, type changes and large
   projects were not compared.
-- **Search is a weak point of the VM**, like all text processing: do not generalize the ratio of 6 with Subsecond, which
-  runs native debug code. See the table of [ADR 0001](../docs/adr/0001-dedicated-il-from-rust-analyzer.md).
+- **Search spends most of its time in vectors**, which the VM compiles since 2026-12-31: that row was measured again on
+  that day for kaochbuan only, on a machine shared with other programs. It took 77 ms before. Do not generalize the
+  comparison with Subsecond, which runs native debug code. See the table of [ADR 0001](../docs/adr/0001-dedicated-il-from-rust-analyzer.md).
 - **Variations:** over the three runs, the memory of kaochbuan went from 649 to 661 MB, and its very first search from 1,661
   to 1,911 ms.
 - **Inner crates:** the documentation of Subsecond 0.7.10 says that only the crate of `main.rs` is patched. `dx` 0.7.12
@@ -55,7 +56,7 @@ of 10 modifications, and each figure the median of three runs.
 
 ## Correctness test
 
-    $X exact conformance                 # the whole corpus (231 cases) on the kaochbuan VM
+    $X exact conformance                 # the whole corpus (256 cases) on the kaochbuan VM
     $X exact conformance drops:: --il    # filter by name, with our IL
     $X exact conformance drops:: --ra    # rust-analyzer's MIR interpreter; --mir prints its MIR
     KAO_TRACE=1 $X exact conformance drops::boxed_dyn   # call trace on stderr

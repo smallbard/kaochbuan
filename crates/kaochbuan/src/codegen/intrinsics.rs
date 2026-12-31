@@ -37,7 +37,13 @@ use crate::{
 };
 
 /// For the allocator, the size and the alignment are valid: the standard library made sure of it.
-pub fn direct<'db>(cx: &Cx<'db>, name: &str, ga: GenericArgs<'db>) -> Res<Option<Direct>> {
+pub fn direct<'db>(
+    cx: &Cx<'db>,
+    name: &str,
+    ga: GenericArgs<'db>,
+    tys: &[Ty<'db>],
+    ret: Ty<'db>,
+) -> Res<Option<Direct>> {
     use std::alloc::Layout;
     unsafe extern "C" fn alloc(n: usize, a: usize) -> *mut u8 {
         unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(n, a)) }
@@ -64,7 +70,7 @@ pub fn direct<'db>(cx: &Cx<'db>, name: &str, ga: GenericArgs<'db>) -> Res<Option
         "__rust_dealloc" => Direct::Call(dealloc as *const () as usize, false),
         "__rust_realloc" => Direct::Call(realloc as *const () as usize, true),
         "__rust_no_alloc_shim_is_unstable_v2" => Direct::Nop,
-        _ => return Ok(None),
+        _ => return simd::direct(cx, name, tys, ret),
     }))
 }
 

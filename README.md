@@ -30,7 +30,7 @@ sources. When you save a file, it replaces the modified functions in the running
 ripgrep, a modified function body is live in 20 to 38 ms.
 
 **The price is execution speed.** Once hot, code takes about 3 times as long as in a release build on small programs, and
-over 30 times on a ripgrep search. The first run of any code is slower still, and the program uses more memory. See
+about 4 times on a ripgrep search. The first run of any code is slower still, and the program uses more memory. See
 [Performance](#performance).
 
 - **No changes to your code**: no macro, no attribute, no special entry point.
@@ -200,14 +200,14 @@ the first run of the new code.
 | Modification in `main.rs` | **22 ms** | 428 ms |
 | Modification in the `searcher` crate | **17 ms** | 798 ms |
 | Very first reload | **51 ms** | 426 ms |
-| One search, once the code is hot (native release: 2.3 ms) | 77 ms | **12 ms** |
+| One search, once the code is hot (native release: 2.3 ms) | **10 ms** | 12 ms |
 | Very first search | 1,794 ms | **14 ms** |
 | Memory, tool and program | 656 MB | **225 MB** |
 
 kaochbuan trades memory, the first launch and some execution speed for fast reloads.
 
-- **Execution speed:** on 14 small programs, the geometric mean is 0.5 times the duration of a native debug build, and
-  3 times that of a release build. Text processing and floating-point matrices are the weak points: 12 and 22 times
+- **Execution speed:** on 15 small programs, the geometric mean is 0.4 times the duration of a native debug build, and
+  3 times that of a release build. Parsing text and floating-point matrices are the weak points: 10 and 21 times
   release.
 - **Large projects:** on the web server of a backend project, a modified page is visible in 1.6 to 1.9 s, and the server
   is ready in 50 s without the service.

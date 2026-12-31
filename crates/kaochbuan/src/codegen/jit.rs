@@ -5,6 +5,8 @@
 //! to date, hands over to the interpreter for that instruction, and then resumes through another entry. If
 //! direct calls are in progress, each leaves a record (`sync::Rec`) as it withdraws, and the interpreter finds
 //! the stack it would have had. Panics and reloading therefore have a single implementation.
+mod vectors;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -178,6 +180,10 @@ fn int(n: usize) -> Option<Type> {
         _ => return None,
     })
 }
+/// Type of a register: also a vector, whose lanes are bytes outside the operations.
+fn reg(n: usize) -> Option<Type> {
+    if n == 16 { Some(I8X16) } else { int(n) }
+}
 const MEM: MemFlagsData = MemFlagsData::new().with_notrap();
 
 /// Exit to the interpreter, then possible continuation in the same block.
@@ -213,6 +219,10 @@ impl<'db> Gen<'_, 'db> {
         self.b.ins().iconst(I64, n)
     }
     fn k(&mut self, t: Type, c: u128) -> Value {
+        if t == I8X16 {
+            let c = self.b.func.dfg.constants.insert(c.to_le_bytes().to_vec().into());
+            return self.b.ins().vconst(t, c);
+        }
         let c = c as u64 as i64;
         let s = 64 - t.bits();
         self.b.ins().iconst(t, if t == I64 { c } else { ((c << s) as u64 >> s) as i64 })
@@ -251,7 +261,7 @@ impl<'db> Gen<'_, 'db> {
     }
     fn fill(&mut self, at: u32) {
         let (n, var) = self.vars[&at];
-        let v = self.b.ins().load(int(n as usize).unwrap(), MEM, self.base, at as i32);
+        let v = self.b.ins().load(reg(n as usize).unwrap(), MEM, self.base, at as i32);
         self.b.def_var(var, v);
     }
     fn flush(&mut self, at: u32, n: u32) {
@@ -270,8 +280,11 @@ impl<'db> Gen<'_, 'db> {
         {
             return self.b.use_var(*v);
         }
+        if let Some(v) = self.get_part(at, n) {
+            return v;
+        }
         self.flush(at, n);
-        self.b.ins().load(int(n as usize).unwrap(), MEM, self.base, at as i32)
+        self.b.ins().load(reg(n as usize).unwrap(), MEM, self.base, at as i32)
     }
     fn set(&mut self, at: u32, n: u32, x: Value) {
         if let Some((m, v)) = self.vars.get(&at)
@@ -279,6 +292,9 @@ impl<'db> Gen<'_, 'db> {
         {
             let v = *v;
             self.b.def_var(v, x);
+            return;
+        }
+        if self.set_part(at, n, x) {
             return;
         }
         // Partial write of a variable: the memory must first have the rest.
@@ -366,7 +382,7 @@ impl<'db> Gen<'_, 'db> {
             return self.get(p.base + off as u32, n);
         }
         let a = self.addr(p).0;
-        self.b.ins().load(int(n as usize).unwrap(), MEM, a, off as i32)
+        self.b.ins().load(reg(n as usize).unwrap(), MEM, a, off as i32)
     }
     fn write(&mut self, p: &Lp, n: u32, x: Value) {
         if p.steps.is_empty() {
@@ -376,7 +392,7 @@ impl<'db> Gen<'_, 'db> {
         self.b.ins().store(MEM, x, a, 0);
     }
     fn val(&mut self, v: &Val, n: u32) -> Value {
-        let t = int(n as usize).unwrap();
+        let t = reg(n as usize).unwrap();
         match v {
             Val::C(c) => self.k(t, c.get()),
             Val::P(p) => self.read(p, 0, n),
@@ -456,7 +472,7 @@ impl<'db> Gen<'_, 'db> {
         let vals: Vec<Value> = parts
             .iter()
             .map(|(o, k)| {
-                let t = int(*k as usize).unwrap();
+                let t = reg(*k as usize).unwrap();
                 match (s, src) {
                     (Val::C(c), _) => self.k(t, c.get() >> (o * 8)),
                     (_, Some(a)) => self.b.ins().load(t, MEM, a, *o as i32),
@@ -849,13 +865,14 @@ impl<'db> Gen<'_, 'db> {
         }
         let (s, d) = (self.val(&args[0], 8), self.val(&args[1], 8));
         if let Val::C(c) = &args[2]
-            && let Some(n) = (c.get() as usize).checked_mul(n)
+            && let (size, Some(n)) = (n, (c.get() as usize).checked_mul(n))
             && n <= 64
         {
-            let parts = self.pieces(None, n as u32);
+            // Sixteen small elements: a vector, read whole by what follows. Two words are rather a wide pointer.
+            let parts = if n == 16 && size < 8 { vec![(0, 16)] } else { self.pieces(None, n as u32) };
             // Everything is read before writing.
             let vals: Vec<Value> =
-                parts.iter().map(|(o, k)| self.b.ins().load(int(*k as usize).unwrap(), MEM, s, *o as i32)).collect();
+                parts.iter().map(|(o, k)| self.b.ins().load(reg(*k as usize).unwrap(), MEM, s, *o as i32)).collect();
             for ((o, _), v) in parts.into_iter().zip(vals) {
                 self.b.ins().store(MEM, v, d, o as i32);
             }
@@ -949,7 +966,7 @@ impl<'db> Gen<'_, 'db> {
             _ => None,
         };
         for (o, k) in self.pieces(slot, n as u32) {
-            let t = int(k as usize).unwrap();
+            let t = reg(k as usize).unwrap();
             let v = match (s, src) {
                 (Val::C(c), _) => self.k(t, c.get() >> (o * 8)),
                 (_, Some(a)) => self.b.ins().load(t, MEM, a, o as i32),
@@ -981,7 +998,7 @@ impl<'db> Gen<'_, 'db> {
             return;
         }
         for (o, k) in self.pieces(d.ok(), n as u32) {
-            let v = self.b.ins().load(int(k as usize).unwrap(), MEM, s, o as i32);
+            let v = self.b.ins().load(reg(k as usize).unwrap(), MEM, s, o as i32);
             match d {
                 Ok(at) => self.set(at + o, k, v),
                 Err(a) => {
@@ -1267,13 +1284,14 @@ impl<'db> Gen<'_, 'db> {
 impl<'db> Ir<'db> {
     /// Registers worth a variable: for each one, the most used split.
     fn slots(&mut self, tr: &crate::codegen::opt::Tracked) -> Vec<(u32, u32)> {
+        let vectors = self.vectors();
         let mut uses: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         for b in &mut self.blocks {
             for op in b {
                 let wide = matches!(op, Op::Copy { n, .. } if *n > 8);
                 for a in accesses(op) {
                     let mut hit = |at: u32, n: u32, w: usize| {
-                        if matches!(n, 1 | 2 | 4 | 8) {
+                        if matches!(n, 1 | 2 | 4 | 8) || n == 16 && vectors.contains(&at) {
                             *uses.entry((at, n)).or_default() += w;
                         } else if wide && n % 8 == 0 && n <= 64 {
                             for i in 0..n / 8 {
@@ -1307,7 +1325,7 @@ impl<'db> Ir<'db> {
         v.sort_by_key(|(k, n)| (std::cmp::Reverse(*n), *k));
         let mut out: BTreeMap<u32, u32> = BTreeMap::new();
         for ((at, n), _) in v {
-            if !out.range(at.saturating_sub(8)..at + n).any(|(o, m)| o + m > at) {
+            if !out.range(at.saturating_sub(16)..at + n).any(|(o, m)| o + m > at) {
                 out.insert(at, n);
             }
         }
@@ -1396,6 +1414,8 @@ impl<'db> Gen<'_, 'db> {
             }
             Op::Native { direct: Some(Direct::Copy(n)), args, .. } => self.copy_many(args, *n),
             Op::Native { direct: Some(Direct::Select(n)), args, d, .. } => self.select(args, *n, d),
+            Op::Native { direct: Some(Direct::Simd(s, t)), args, sizes, d, ret, .. }
+                if self.simd(*s, *t, args, sizes, d, *ret) => {}
             Op::Native { .. } => self.native(op),
             Op::Return => {
                 for at in self.alive(before) {
@@ -1524,7 +1544,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let (base, which, ctx) = (b.block_params(first)[0], b.block_params(first)[1], b.block_params(first)[2]);
     let mut vars = BTreeMap::new();
     for (at, n) in slots {
-        let v = b.declare_var(int(n as usize)?);
+        let v = b.declare_var(reg(n as usize)?);
         vars.insert(at, (n, v));
     }
     let door = b.create_block();

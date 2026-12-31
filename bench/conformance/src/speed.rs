@@ -116,6 +116,16 @@ pub fn text() -> u64 {
     }
     s
 }
+/// Search for a byte with the vectors of `memchr`.
+pub fn search() -> u64 {
+    let mut a = [b'x'; 8192];
+    let mut i = 60;
+    while i < a.len() {
+        a[i] = b'\n';
+        i += 61;
+    }
+    memchr::memchr_iter(b'\n', bb(&a)).map(|i| i as u64).sum()
+}
 
 /// One box per iteration, freed at once.
 pub fn alloc_box() -> u64 {
@@ -168,4 +178,4 @@ pub fn alloc_vecs() -> u64 {
 }
 
 macro_rules! all { ($($n:ident)*) => { pub const ALL: &[(&str, fn() -> u64)] = &[$((stringify!($n), $n)),*]; } }
-all! { arith calls range iterators sieve matrix vec sort dynamic text alloc_box alloc_tree alloc_text alloc_vecs }
+all! { arith calls range iterators sieve matrix vec sort dynamic text search alloc_box alloc_tree alloc_text alloc_vecs }

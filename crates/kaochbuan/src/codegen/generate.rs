@@ -937,7 +937,7 @@ impl<'db> Gen<'_, 'db> {
                                     sizes,
                                     d,
                                     ret,
-                                    direct: intrinsics::direct(self.cx, &n, ga)?,
+                                    direct: intrinsics::direct(self.cx, &n, ga, &tys, dt)?,
                                 });
                                 Op::Jump(next)
                             }

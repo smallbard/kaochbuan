@@ -1,4 +1,4 @@
-//! SIMD intrinsics, element by element.
+//! SIMD intrinsics, element by element. The machine code does the most common ones itself (`jit::vectors`).
 use std::rc::Rc;
 
 use hir_ty::next_solver::{Ty, TyKind};
@@ -8,7 +8,7 @@ use rustc_type_ir::inherent::IntoKind;
 use crate::{
     Res, bail,
     codegen::{
-        bytecode::NativeFn,
+        bytecode::{Direct, NativeFn, Simd},
         values::{Kind, Num, arith, convert, load, sext, trunc, wr},
     },
     il::{Bin, ty::Cx},
@@ -235,6 +235,61 @@ pub fn native<'db>(cx: &Cx<'db>, name: &str, tys: &[Ty<'db>], ret: Ty<'db>) -> R
         }
         _ => return Ok(None),
     }))
+}
+
+/// The operations that the machine code does itself, on vectors of 16 bytes only.
+pub fn direct<'db>(cx: &Cx<'db>, name: &str, tys: &[Ty<'db>], ret: Ty<'db>) -> Res<Option<Direct>> {
+    let Some(op) = name.strip_prefix("simd_") else { return Ok(None) };
+    let op = match op {
+        "splat" => Simd::Splat,
+        "add" => Simd::Bin(Bin::Add),
+        "sub" => Simd::Bin(Bin::Sub),
+        "mul" => Simd::Bin(Bin::Mul),
+        "div" => Simd::Bin(Bin::Div),
+        "shl" => Simd::Bin(Bin::Shl),
+        "shr" => Simd::Bin(Bin::Shr),
+        "and" => Simd::Bin(Bin::And),
+        "or" => Simd::Bin(Bin::Or),
+        "xor" => Simd::Bin(Bin::Xor),
+        "eq" => Simd::Bin(Bin::Eq),
+        "ne" => Simd::Bin(Bin::Ne),
+        "lt" => Simd::Bin(Bin::Lt),
+        "le" => Simd::Bin(Bin::Le),
+        "gt" => Simd::Bin(Bin::Gt),
+        "ge" => Simd::Bin(Bin::Ge),
+        "saturating_add" => Simd::Saturating(Bin::Add),
+        "saturating_sub" => Simd::Saturating(Bin::Sub),
+        "neg" => Simd::Neg,
+        "bitmask" => Simd::Bitmask,
+        "select" => Simd::Select,
+        "shuffle" => Simd::Shuffle,
+        "extract" | "extract_dyn" => Simd::Extract,
+        "insert" | "insert_dyn" => Simd::Insert,
+        "reduce_any" => Simd::Any,
+        "reduce_all" => Simd::All,
+        "cast" | "as" => Simd::Same,
+        _ => return Ok(None),
+    };
+    // The lanes of the result, where the operands do not give them.
+    let (t, n) = lanes(cx, if matches!(op, Simd::Splat | Simd::Select) { ret } else { tys[0] })?;
+    let (int, size) = (matches!(t.kind, Kind::U | Kind::I), t.size);
+    let known = matches!(size, 1 | 2 | 4 | 8)
+        && size as usize * n == 16
+        && match op {
+            // The processor does not multiply bytes, nor shift them.
+            Simd::Bin(Bin::Mul | Bin::Shl | Bin::Shr) if int => size != 1,
+            Simd::Bin(Bin::Div) => !int,
+            Simd::Bin(Bin::Add | Bin::Sub | Bin::Mul) => true,
+            Simd::Bin(_) | Simd::Any | Simd::All | Simd::Bitmask => int,
+            Simd::Saturating(_) => int && size <= 2,
+            Simd::Select => lanes(cx, tys[0])?.0.size == size,
+            Simd::Same => {
+                let (r, m) = lanes(cx, ret)?;
+                int && matches!(r.kind, Kind::U | Kind::I) && r.size == size && m == n
+            }
+            _ => true,
+        };
+    Ok(known.then_some(Direct::Simd(op, t)))
 }
 
 /// SSE instructions that `core::arch` cannot describe otherwise: the VM's binary has them too.

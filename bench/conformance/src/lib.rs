@@ -841,6 +841,45 @@ cases! {
             for v in [_mm_cvtss_si32(x) as i64, _mm_cvttss_si32(x) as i64, _mm_cvtss_si64(x), _mm_cvttss_si64(x), _mm_cvtsd_si32(p) as i64, _mm_cvttsd_si32(p) as i64, _mm_cvtsd_si64(q), _mm_cvttsd_si64(q)] { add(&mut h, v as u64); } t.p(h);
             _mm_sfence(); _mm_lfence(); _mm_mfence(); _mm_pause();
         } }
+        vectors => |t| { use std::arch::x86_64::*;
+            fn mix(h: &H, v: __m128i) { let r: [u64; 2] = unsafe { std::mem::transmute(v) }; h.p(r[0]); h.p(r[1]); }
+            let ints = [[0u64, u64::MAX], [0x8000_7fff_0001_ff80, 0x7f80_00ff_8000_0000], [0x0102_0304_0506_0708, 0x8070_6050_4030_2010], [0xffff_0000_8000_7fff, 0x0000_0001_ffff_fffe], [0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000]];
+            let all: Vec<__m128i> = ints.iter().map(|x| unsafe { _mm_loadu_si128(x.as_ptr().cast()) }).collect();
+            unsafe {
+                // Lane by lane: each family of instructions has its digest.
+                let run = |f: &dyn Fn(&H, __m128i, __m128i)| { let h = H(Cell::new(1)); for a in &all { for b in &all { f(&h, *a, *b); } } t.p(h.0.get()); };
+                run(&|h, a, b| for v in [_mm_and_si128(a, b), _mm_or_si128(a, b), _mm_xor_si128(a, b), _mm_andnot_si128(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_add_epi8(a, b), _mm_add_epi16(a, b), _mm_add_epi32(a, b), _mm_add_epi64(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_sub_epi8(a, b), _mm_sub_epi16(a, b), _mm_sub_epi32(a, b), _mm_sub_epi64(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_adds_epi8(a, b), _mm_adds_epi16(a, b), _mm_adds_epu8(a, b), _mm_adds_epu16(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_subs_epi8(a, b), _mm_subs_epi16(a, b), _mm_subs_epu8(a, b), _mm_subs_epu16(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_cmpeq_epi8(a, b), _mm_cmpeq_epi16(a, b), _mm_cmpeq_epi32(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_cmpgt_epi8(a, b), _mm_cmpgt_epi16(a, b), _mm_cmpgt_epi32(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_cmplt_epi8(a, b), _mm_cmplt_epi16(a, b), _mm_cmplt_epi32(a, b)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_max_epu8(a, b), _mm_min_epu8(a, b), _mm_max_epi16(a, b), _mm_min_epi16(a, b), _mm_mullo_epi16(a, b), _mm_mul_epu32(a, b)] { mix(h, v) });
+                run(&|h, a, _| for v in [_mm_movemask_epi8(a), _mm_movemask_ps(_mm_castsi128_ps(a)), _mm_movemask_pd(_mm_castsi128_pd(a)), _mm_movemask_epi8(_mm_cmpeq_epi8(a, _mm_setzero_si128()))] { h.p(v as u64) });
+                run(&|h, a, _| for v in [_mm_slli_epi16::<3>(a), _mm_slli_epi32::<9>(a), _mm_slli_epi64::<33>(a), _mm_srli_epi16::<5>(a), _mm_srli_epi32::<31>(a), _mm_srli_epi64::<1>(a), _mm_srai_epi16::<15>(a), _mm_srai_epi32::<7>(a), _mm_srai_epi16::<20>(a), _mm_slli_epi32::<40>(a)] { mix(h, v) });
+                run(&|h, a, b| for v in [_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b), _mm_unpacklo_epi16(a, b), _mm_unpackhi_epi32(a, b), _mm_unpacklo_epi64(a, b), _mm_shuffle_epi32::<0b01_11_00_10>(a), _mm_shufflehi_epi16::<0b00_01_10_11>(a), _mm_srli_si128::<5>(a), _mm_slli_si128::<11>(a)] { mix(h, v) });
+                run(&|h, a, _| { for v in [_mm_extract_epi16::<0>(a), _mm_extract_epi16::<7>(a), _mm_cvtsi128_si32(a)] { h.p(v as u64) } h.p(_mm_cvtsi128_si64(a) as u64); mix(h, _mm_insert_epi16::<3>(a, 0x1234)); mix(h, _mm_insert_epi16::<6>(a, -2)); });
+                run(&|h, a, _| { let x = a; mix(h, _mm_set1_epi8(_mm_cvtsi128_si32(x) as i8)); mix(h, _mm_set1_epi16(_mm_extract_epi16::<2>(x) as i16)); mix(h, _mm_set1_epi32(_mm_cvtsi128_si32(x))); mix(h, _mm_set1_epi64x(_mm_cvtsi128_si64(x))); });
+                let (p, q) = (_mm_setr_ps(1.5, -2.5, 3.0, -0.0), _mm_setr_ps(1.5, 7.25, -3.0, 0.0));
+                let (r, s) = (_mm_setr_pd(2.5, -1e300), _mm_setr_pd(f64::INFINITY, -1e300));
+                let h = H(Cell::new(1));
+                for v in [_mm_add_ps(p, q), _mm_sub_ps(p, q), _mm_mul_ps(p, q), _mm_div_ps(q, _mm_set1_ps(3.0)), _mm_xor_ps(p, q), _mm_and_ps(p, q), _mm_shuffle_ps::<0b00_11_01_10>(p, q), _mm_sqrt_ps(_mm_set1_ps(2.0))] { mix(&h, _mm_castps_si128(v)) }
+                for v in [_mm_add_pd(r, s), _mm_sub_pd(r, _mm_set1_pd(0.5)), _mm_mul_pd(r, r), _mm_div_pd(r, r), _mm_unpackhi_pd(r, s)] { mix(&h, _mm_castpd_si128(v)) }
+                t.p(h.0.get());
+                // Vectors that live across calls, blocks and halves written on their own.
+                let (mut acc, h) = (_mm_setzero_si128(), H(Cell::new(1)));
+                for i in 0..200u64 { let v = all[i as usize % 5]; acc = _mm_add_epi8(acc, _mm_xor_si128(v, _mm_set1_epi8(i as i8))); if i % 7 == 0 { mix(&h, acc); acc = _mm_max_epu8(acc, v); } }
+                let mut w: [u64; 2] = std::mem::transmute(acc); w[1] ^= 5; let mut v: __m128i = std::mem::transmute(w); v = _mm_add_epi64(v, acc); mix(&h, v); w = std::mem::transmute(v); w[0] = 9; h.p(w[0] ^ w[1]); t.p(h.0.get());
+            }
+        }
+        byte_search => |t| {
+            let mut s: Vec<u8> = (0..700u32).map(|i| b'a' + (i * i % 23) as u8).collect(); s[333] = b'\n'; s[699] = b'!';
+            for from in [0, 1, 7, 333, 334, 690] { let s = &s[from..]; for b in [b'\n', b'!', b'z', b'e'] { t.p(memchr::memchr(b, s).map_or(999, |i| i as u64) * 1000 + memchr::memrchr(b, s).map_or(999, |i| i as u64)); } }
+            t.p(memchr::memchr_iter(b'e', &s).count() as u64); t.p(memchr::memchr3(b'\n', b'!', b'?', &s).unwrap() as u64);
+            t.p(memchr::memmem::find(&s, &s[401..430]).unwrap() as u64); t.p(memchr::memmem::find(&s, b"kaochbuan").is_none() as u64);
+        }
         lock_asm => |t| { let mut x = 5u64; unsafe { std::arch::asm!("lock not qword ptr [{0}]", in(reg) &raw mut x, options(nostack, preserves_flags)); } t.p(x); }
         empty_asm => |t| { let mut x = 5u64; unsafe { std::arch::asm!("# {}", in(reg) &x, options(readonly, nostack)); std::arch::asm!("/* {0} */", inout(reg) x); } t.p(x); }
         alias_captures => |t| {

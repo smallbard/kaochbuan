@@ -582,6 +582,29 @@ pub enum Direct {
     Copy(usize),
     /// Choice between two values of this size: 1, 2, 4, 8 or 16.
     Select(usize),
+    /// Operation on vectors of 16 bytes.
+    Simd(Simd, Num),
+}
+/// Operations on vectors that the processor has too. The number that goes with them describes the lanes.
+#[derive(Clone, Copy, Debug)]
+pub enum Simd {
+    Splat,
+    Bin(Bin),
+    /// Addition or subtraction that stops at the bounds of the type.
+    Saturating(Bin),
+    Neg,
+    /// The sign of each lane, as an integer.
+    Bitmask,
+    /// Lane by lane, according to a mask of lanes of the same size.
+    Select,
+    Shuffle,
+    Extract,
+    Insert,
+    /// Is one lane, or each lane, not zero?
+    Any,
+    All,
+    /// The same bits, under another type.
+    Same,
 }
 
 /// A function being optimized, as blocks (see `opt`).

@@ -259,6 +259,9 @@ Completed on 2026-12-23; direct calls and parallel threads added on 2026-12-24.
 - **`std` intrinsics:** reading or assembling a wide pointer (`len`, slicing) is a copy that
   the optimizer understands. Machine code itself performs `copy`, `copy_nonoverlapping`, `select_unpredictable` and
   `[x; n]`: in place up to 64 bytes of known size, otherwise through `memmove` or `memset`.
+- **Vectors:** machine code itself performs the common operations on 16 bytes, and keeps them in vector registers. Each
+  one went through a helper function, lane by lane: 87% of the time of a ripgrep search, which went from 74 to 8 ms.
+  The others (conversions, reductions, instructions known only by their `link_name`) still do.
 - **Threads:** already translated code runs in parallel, without locks. Translating, optimizing and querying
   rust-analyzer remain reserved for one thread at a time. A reload waits for each thread to reach a
   checkpoint (call or loop iteration); with 8 threads busy computing, it took 7 ms on a small program.
@@ -320,6 +323,9 @@ runs on 2026-12-24, lightly loaded machine.
 | **Geometric mean** | **0.5** | **3** |
 
 Without the four allocation programs, added afterwards, the means are 0.4 and 4.
+
+A fifteenth program, the search for a byte with `memchr`, was added on 2026-12-31: 0.1 × debug and 8 × release, against
+6 and 335 before the machine code knew vectors. The times of the others did not change.
 
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive
