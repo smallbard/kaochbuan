@@ -4,9 +4,14 @@
 //! registers. A register is tracked only if its address is never taken; everything else (heap, exposed
 //! registers) is left as is. The result keeps the place of the original registers, so a loop in progress
 //! can move to the new code at its next turn (`Ir::roots`).
-use crate::codegen::{bytecode::*, fast, values::*};
+use crate::{
+    codegen::{bytecode::*, fast, values::*},
+    il::{Bin, Un},
+};
 
-const SMALL: usize = 50;
+/// Size of the largest function copied into its callers: a call costs about 2.5 ns, as much as ten or so simple
+/// instructions. Beyond 200, warming up takes longer for gains that depend on the program.
+const SMALL: usize = 200;
 const GROWTH: usize = 1500;
 const MAX_FRAME: usize = 32 << 10;
 /// Beyond this, a register is not tracked byte by byte.
@@ -702,6 +707,32 @@ impl<'db> Ir<'db> {
             Op::Bin { op, t, u, d, a: Val::C(x), b: Val::C(y) } if t.kind != Kind::Fat => {
                 bits(d, arith(op, t, x.get(), y.get(), u).0, if op.is_cmp() { 1 } else { t.size as usize })
             }
+            Op::Bin { op, t, u, d, a, b } if matches!(t.kind, Kind::U | Kind::I) => match simpler(op, t, u, &a, &b) {
+                Some(s) => Op::Copy { d, s, n: if op.is_cmp() { 1 } else { t.size as usize } },
+                None => Op::Bin { op, t, u, d, a, b },
+            },
+            Op::Un { op, t, d, a: Val::C(x) } => {
+                let (x, n) = (x.get(), t.size.max(1));
+                let v = match (op, t.kind, t.size) {
+                    (_, _, 0) => x ^ 1,
+                    (Un::Not, ..) => !x,
+                    (Un::Neg, Kind::F, n) => x ^ 1 << (n as u32 * 8 - 1),
+                    (Un::Neg, ..) => x.wrapping_neg(),
+                };
+                bits(d, v, n as usize)
+            }
+            // Computed once and for all, by the closure itself.
+            Op::Native { ref f, ref args, ref d, ret, direct: Some(Direct::Int(..)), .. }
+                if ret <= 16 && args.iter().all(|a| matches!(a, Val::C(_))) =>
+            {
+                let (d, mut r) = (d.clone(), 0u128);
+                let mut vals: Vec<u128> = args.iter().map(|a| if let Val::C(c) = a { c.get() } else { 0 }).collect();
+                let at: Vec<*mut u8> = vals.iter_mut().map(|v| (v as *mut u128).cast()).collect();
+                match f(&at, (&raw mut r).cast()) {
+                    Ok(()) => bits(d, r, ret),
+                    Err(_) => op,
+                }
+            }
             Op::Conv { from, to, d, a: Val::C(x) } => bits(d, convert(from, to, x.get()), to.size as usize),
             Op::Conv { from, to, d, a } if from.kind != Kind::F && to.kind != Kind::F && from.size >= to.size => {
                 Op::Copy { d, s: a, n: to.size as usize }
@@ -839,6 +870,26 @@ impl<'db> Ir<'db> {
                     && clear(s.base, from.size as u32, d.base, to.size as u32) =>
             {
                 st.add(d.base, to.size as u32, Src::Zext(s.base, from.size));
+            }
+            // Overflow known: once its test is gone, only an ordinary operation remains.
+            Op::Checked { op, t, u, d, f, a, b } if t.kind != Kind::Fat => {
+                let known = match (a, b) {
+                    (Val::C(x), Val::C(y)) => Some(arith(*op, *t, trunc(x.get(), t.size), trunc(y.get(), u.size), *u)),
+                    _ => None,
+                };
+                if let Some((r, _)) = known
+                    && d.steps.is_empty()
+                    && self.is_tracked(tr, d.base)
+                {
+                    st.add(d.base, t.size as u32, Src::C(trunc(r, t.size)));
+                }
+                let over = known.map(|k| k.1).or_else(|| fits(*op, *t, *u, b).then_some(false));
+                if let Some(o) = over
+                    && f.steps.is_empty()
+                    && self.is_tracked(tr, f.base)
+                {
+                    st.add(f.base, 1, Src::C(o as u128));
+                }
             }
             _ => {}
         }
@@ -1289,6 +1340,32 @@ impl Facts {
     }
 }
 
+/// Result of an operation on integers that a constant operand makes trivial.
+fn simpler(op: Bin, t: Num, u: Num, a: &Val, b: &Val) -> Option<Val> {
+    use Bin::*;
+    let known = |v: &Val, n: u8| if let Val::C(c) = v { Some(trunc(c.get(), n)) } else { None };
+    let (x, y) = (known(a, t.size), known(b, u.size));
+    match (op, x, y) {
+        (Add | Sub | Or | Xor | Shl | Shr, _, Some(0)) | (Mul | Div, _, Some(1)) => Some(a.clone()),
+        (Add | Or | Xor, Some(0), _) | (Mul, Some(1), _) => Some(b.clone()),
+        (And | Mul, Some(0), _) | (And | Mul, _, Some(0)) => Some(Val::c(0)),
+        (Lt, _, Some(0)) | (Gt, Some(0), _) if t.kind == Kind::U => Some(Val::c(0)),
+        (Ge, _, Some(0)) | (Le, Some(0), _) if t.kind == Kind::U => Some(Val::c(1)),
+        _ => None,
+    }
+}
+/// Does this constant exclude any overflow, whatever the first operand is?
+fn fits(op: Bin, t: Num, u: Num, b: &Val) -> bool {
+    let Val::C(c) = b else { return false };
+    let y = trunc(c.get(), u.size);
+    match op {
+        Bin::Add | Bin::Sub => y == 0,
+        Bin::Mul => y <= 1,
+        Bin::Shl | Bin::Shr => y < t.size as u128 * 8,
+        _ => false,
+    }
+}
+
 pub fn at(d: &Lp, o: usize) -> Lp {
     let mut d = d.clone();
     if d.steps.is_empty() {
@@ -1308,7 +1385,6 @@ pub fn at(d: &Lp, o: usize) -> Lp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::il::Bin;
 
     fn reg(base: u32) -> Lp {
         Lp { base, steps: [].into() }
@@ -1445,5 +1521,53 @@ mod tests {
             })
             .collect();
         assert_eq!((ends, i.roots), (vec![vec![3, 1], vec![], vec![1], vec![2]], vec![(77, 2)]));
+    }
+
+    #[test]
+    fn trivial_operations() {
+        let t = |kind, size| Num { kind, size };
+        let (x, c) = (Val::P(reg(8)), |c: i128| Val::c(c as u128));
+        let go =
+            |op, t, a: &Val, b: &Val| simpler(op, t, t, a, b).map(|v| if let Val::C(c) = v { c.get() } else { 99 });
+        for t in [t(Kind::U, 4), t(Kind::I, 4)] {
+            assert_eq!(go(Bin::Mul, t, &x, &c(1)), Some(99));
+            assert_eq!(go(Bin::Sub, t, &x, &c(0)), Some(99));
+            assert_eq!(go(Bin::Sub, t, &c(0), &x), None);
+            assert_eq!(go(Bin::Shl, t, &c(0), &x), None);
+            assert_eq!(go(Bin::And, t, &c(0), &x), Some(0));
+            // Only the bytes of the type count.
+            assert_eq!(go(Bin::Add, t, &x, &c(1 << 32)), Some(99));
+        }
+        assert_eq!(go(Bin::Lt, t(Kind::U, 4), &x, &c(0)), Some(0));
+        assert_eq!(go(Bin::Lt, t(Kind::I, 4), &x, &c(0)), None);
+        assert!(
+            fits(Bin::Shl, t(Kind::U, 4), t(Kind::U, 4), &c(31))
+                && !fits(Bin::Shl, t(Kind::U, 4), t(Kind::U, 4), &c(32))
+        );
+        assert!(
+            !fits(Bin::Shr, t(Kind::U, 4), t(Kind::I, 4), &c(-1))
+                && !fits(Bin::Mul, t(Kind::I, 1), t(Kind::I, 1), &c(-1))
+        );
+    }
+    /// The test of an overflow between constants disappears, and with it all the computation.
+    #[test]
+    fn known_overflow() {
+        let t = Num { kind: Kind::U, size: 8 };
+        let go = |x: u128| {
+            let mut ir = ir(vec![
+                vec![
+                    Op::Checked { op: Bin::Mul, t, u: t, d: reg(8), f: reg(16), a: Val::c(x), b: Val::c(2) },
+                    Op::Assert { a: Val::P(reg(16)), expected: false, fail: 1 },
+                    Op::Copy { d: reg(0), s: Val::P(reg(8)), n: 8 },
+                    Op::Return,
+                ],
+                vec![Op::Unreachable],
+            ]);
+            ir.optimize(8);
+            ir.blocks.remove(0)
+        };
+        let done = go(8);
+        assert!(matches!(&done[..], [Op::Copy { s: Val::C(c), .. }, Op::Return] if c.get() == 16), "{done:?}");
+        assert!(go(1 << 63).iter().any(|o| matches!(o, Op::Assert { .. })));
     }
 }

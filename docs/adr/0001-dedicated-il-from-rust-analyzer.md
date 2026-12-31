@@ -262,6 +262,14 @@ Completed on 2026-12-23; direct calls and parallel threads added on 2026-12-24.
 - **Vectors:** machine code itself performs the common operations on 16 bytes, and keeps them in vector registers. Each
   one went through a helper function, lane by lane: 87% of the time of a ripgrep search, which went from 74 to 8 ms.
   The others (conversions, reductions, instructions known only by their `link_name`) still do.
+- **Integers and memory:** the same goes for the intrinsics on bits (`count_ones`, `leading_zeros`, `rotate_left`…),
+  saturating arithmetic and comparisons of memory, which took 30% of the time of a text program.
+- **Registers read in another size** than they were written stay in the processor, thanks to shifts. Through the memory,
+  a large read waits for the end of the small writes before it.
+- **Inlining:** functions of up to 200 operations are copied into their callers, against 50 before. A direct call costs
+  about 2.5 ns, and calls took nearly half the time of the text program. Not counting the paths that lead to a panic in
+  this size was tried: no gain, for twice the time spent optimizing. The new limit has a price when a program warms up:
+  in ripgrep, 0.14 s more on the first search and 0.07 s on the next nine together, for no gain once warm.
 - **Threads:** already translated code runs in parallel, without locks. Translating, optimizing and querying
   rust-analyzer remain reserved for one thread at a time. A reload waits for each thread to reach a
   checkpoint (call or loop iteration); with 8 threads busy computing, it took 7 ms on a small program.
@@ -326,6 +334,11 @@ Without the four allocation programs, added afterwards, the means are 0.4 and 4.
 
 A fifteenth program, the search for a byte with `memchr`, was added on 2026-12-31: 0.1 × debug and 8 × release, against
 6 and 335 before the machine code knew vectors. The times of the others did not change.
+
+Later the same day, with the other intrinsics, the operations on constants simplified and more inlining (median
+of three runs, idle machine): text reading went from 9.1 to 4.2 µs (4 × release), the search from 5.3 to 1.9 µs
+(3 × release), `Vec` from 9.8 to 6.4 µs (3 × release), the sort from 24.5 to 20.1 µs (3 × release). The geometric mean
+of the fifteen programs went from 3.5 to 2.8 × release.
 
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive

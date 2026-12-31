@@ -27,10 +27,10 @@ use rustc_type_ir::inherent::IntoKind;
 use crate::{
     Res,
     codegen::{
-        bytecode::{Direct, Lp, NativeFn, Op, Step, Val},
+        bytecode::{Direct, Int, Lp, NativeFn, Op, Step, Val},
         generate::num,
         simd,
-        values::wr,
+        values::{Kind, wr},
     },
     il::{Bin, ty::Cx},
     runtime::machine::Machine,
@@ -58,7 +58,26 @@ pub fn direct<'db>(
         unsafe { std::alloc::realloc(p, Layout::from_size_align_unchecked(n, a), new) }
     }
     let size = || cx.size(ga.as_slice().iter().find_map(|a| a.ty()).ok_or("type expected")?);
+    let int = |op: Int| -> Res<Option<Direct>> {
+        let t = num(cx, tys[0])?;
+        Ok((matches!(t.kind, Kind::U | Kind::I) && matches!(t.size, 1 | 2 | 4 | 8)).then_some(Direct::Int(op, t)))
+    };
     Ok(Some(match name {
+        "ctpop" => return int(Int::Ones),
+        "ctlz" | "ctlz_nonzero" => return int(Int::LeadingZeros),
+        "cttz" | "cttz_nonzero" => return int(Int::TrailingZeros),
+        "bswap" => return int(Int::SwapBytes),
+        "bitreverse" => return int(Int::ReverseBits),
+        "rotate_left" => return int(Int::RotateLeft),
+        "rotate_right" => return int(Int::RotateRight),
+        "saturating_add" => return int(Int::Saturating(Bin::Add)),
+        "saturating_sub" => return int(Int::Saturating(Bin::Sub)),
+        "three_way_compare" => return int(Int::Order),
+        "ptr_mask" => return int(Int::And),
+        "ptr_offset_from" | "ptr_offset_from_unsigned" => Direct::Distance(size()?.max(1)),
+        "compare_bytes" => Direct::Order,
+        "raw_eq" => Direct::Equal(size()?),
+        "write_bytes" => Direct::Fill(size()?),
         "copy" | "copy_nonoverlapping" => Direct::Copy(size()?),
         "select_unpredictable" => match size()? {
             0 => Direct::Nop,

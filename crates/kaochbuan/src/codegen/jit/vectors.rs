@@ -1,4 +1,4 @@
-//! Vectors of 16 bytes: the registers that hold them, and the operations done without leaving the machine code.
+//! Vectors of 16 bytes: which registers hold them, and the operations done without leaving the machine code.
 use std::collections::BTreeSet;
 
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Type, Value, condcodes::IntCC, types::*};
@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Vector of 16 bytes made of these lanes.
-fn lanes(t: Type) -> Type {
+pub(super) fn lanes(t: Type) -> Type {
     t.by(128 / t.bits()).expect("lanes of a vector")
 }
 
@@ -55,56 +55,13 @@ impl Ir<'_> {
 
 impl<'db> Gen<'_, 'db> {
     /// The same 16 bytes, seen as other lanes.
-    fn view(&mut self, x: Value, t: Type) -> Value {
+    pub(super) fn view(&mut self, x: Value, t: Type) -> Value {
         if self.b.func.dfg.value_type(x) == t {
             x
         } else {
             self.b.ins().bitcast(t, MemFlagsData::new().with_endianness(Endianness::Little), x)
         }
     }
-    /// Variable of 16 bytes that contains `n` aligned bytes at `at`, and their lane.
-    fn around(&self, at: u32, n: u32) -> Option<(u32, Type, u8)> {
-        let t = int(n as usize)?;
-        let (o, (m, _)) = self.vars.range(at.saturating_sub(15)..=at).next_back()?;
-        (*m == 16 && at - o < 16 && (at - o).is_multiple_of(n)).then(|| (*o, lanes(t), ((at - o) / n) as u8))
-    }
-    /// Does a variable hold each half of these 16 bytes?
-    fn halves(&self, at: u32, n: u32) -> bool {
-        n == 16 && [at, at + 8].iter().all(|o| self.vars.get(o).is_some_and(|v| v.0 == 8))
-    }
-    /// Reads a lane of a vector, or a vector from its two halves, without going through the memory: the processor
-    /// would wait for the end of the writes.
-    pub(super) fn get_part(&mut self, at: u32, n: u32) -> Option<Value> {
-        if self.halves(at, n) {
-            let (lo, hi) = (self.get(at, 8), self.get(at + 8, 8));
-            let v = self.b.ins().scalar_to_vector(I64X2, lo);
-            let v = self.b.ins().insertlane(v, hi, 1);
-            return Some(self.view(v, I8X16));
-        }
-        let (o, t, i) = self.around(at, n)?;
-        let v = self.get(o, 16);
-        let v = self.view(v, t);
-        Some(self.b.ins().extractlane(v, i))
-    }
-    /// The opposite; false if there is nothing of the kind here.
-    pub(super) fn set_part(&mut self, at: u32, n: u32, x: Value) -> bool {
-        if self.halves(at, n) {
-            let v = self.view(x, I64X2);
-            for i in 0..2 {
-                let x = self.b.ins().extractlane(v, i);
-                self.set(at + i as u32 * 8, 8, x);
-            }
-            return true;
-        }
-        let Some((o, t, i)) = self.around(at, n) else { return false };
-        let v = self.get(o, 16);
-        let v = self.view(v, t);
-        let v = self.b.ins().insertlane(v, x, i);
-        let v = self.view(v, I8X16);
-        self.set(o, 16, v);
-        true
-    }
-
     /// False, before any instruction: the operation is left to the helper function.
     pub(super) fn simd(&mut self, op: Simd, t: Num, args: &[Val], sizes: &[u32], d: &Lp, ret: usize) -> bool {
         let Some(lane) = int(t.size as usize) else { return false };
@@ -252,62 +209,18 @@ fn floats(t: Num) -> Type {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-
     use super::*;
     use crate::codegen::{
-        jit,
+        jit::tests,
         values::{arith, trunc},
     };
 
     const X: u128 = 0x7fff_8000_0001_ff80_7f80_00ff_8001_0203;
     const Y: u128 = 0x7fff_0003_ffff_ff80_0102_8001_7f05_0003;
 
-    /// Runs an operation in machine code; `None` if it was left to the helper function.
+    /// `None` if the operation was left to the helper function.
     fn run(op: Simd, t: Num, args: &[(Val, u32)], ret: usize) -> Option<u128> {
-        let reg = |base| Lp { base, steps: [].into() };
-        // The first operands are registers, the result too.
-        let mut ops = vec![];
-        let mut vals = vec![];
-        for (i, (v, n)) in args.iter().enumerate() {
-            if *n == 4 {
-                vals.push(v.clone());
-            } else if let Val::M(_) = v {
-                vals.push(v.clone());
-            } else {
-                let r = reg(16 + 16 * i as u32);
-                ops.push(Op::Copy { d: r.clone(), s: v.clone(), n: *n as usize });
-                vals.push(Val::P(r));
-            }
-        }
-        ops.push(Op::Native {
-            f: Rc::new(|_, _| Err("helper function".into())),
-            args: vals.into(),
-            sizes: args.iter().map(|a| a.1).collect(),
-            d: reg(0),
-            ret,
-            direct: Some(Direct::Simd(op, t)),
-        });
-        ops.push(Op::Return);
-        let ir = Ir {
-            blocks: vec![ops],
-            locals: (0..4).map(|i| (i * 16, 16)).collect(),
-            frame: 64,
-            roots: vec![],
-            inlined: vec![],
-            weight: 0,
-        };
-        let code = Code { opt: Some(Box::new(ir)), frame: 64, align: 16, ret, ..Default::default() };
-        let quiet = 0u64;
-        let at = &raw const quiet as usize;
-        let done = jit::build(&code, at, at).expect("translated").take(true).expect("compiled");
-        let Op::Jit { f, .. } = done.ops[0] else { panic!("entry expected") };
-        let mut frame = [0u128; 4];
-        let r = unsafe {
-            let f: extern "C" fn(*mut u8, u32, usize) -> u32 = std::mem::transmute(f);
-            f(frame.as_mut_ptr().cast(), 0, 0)
-        };
-        (r == jit::DONE).then(|| trunc(frame[0], ret as u8))
+        tests::run(Direct::Simd(op, t), args, ret)
     }
     fn lane(v: u128, t: Num, i: usize) -> u128 {
         trunc(v >> (i * t.size as usize * 8), t.size)
@@ -367,7 +280,6 @@ mod tests {
             assert_eq!(run(Simd::Same, t, &[v(X)], 16), Some(X));
             for i in [0, n - 1] {
                 let k = (Val::c(i as u128), 4);
-                // Four bytes are constants in `run`.
                 assert_eq!(run(Simd::Extract, t, &[v(X), k.clone()], t.size as usize), Some(lane(X, t, i)));
                 let want = join(t, |j| if i == j { 0x42 } else { lane(X, t, j) });
                 assert_eq!(run(Simd::Insert, t, &[v(X), k, (Val::c(0x42), t.size as u32)], 16), Some(want));

@@ -5,6 +5,8 @@
 //! to date, hands over to the interpreter for that instruction, and then resumes through another entry. If
 //! direct calls are in progress, each leaves a record (`sync::Rec`) as it withdraws, and the interpreter finds
 //! the stack it would have had. Panics and reloading therefore have a single implementation.
+mod numbers;
+mod parts;
 mod vectors;
 
 use std::{
@@ -791,6 +793,15 @@ impl<'db> Gen<'_, 'db> {
                 let r = self.call(same as *const () as usize, &[x, nx, y, ny], Some(I8)).unwrap();
                 self.write(d, 1, r);
             }
+            // A whole register, written at once.
+            Op::Repeat { d, s, n: n @ (1 | 2 | 4), count } if matches!(n * count, 2 | 4 | 8) => {
+                let v = self.val(s, *n as u32);
+                let v = self.wide(v, false);
+                let ones = self.c((0..*count).map(|i| 1 << (i * n * 8)).sum());
+                let v = self.b.ins().imul(v, ones);
+                let v = self.fit(v, int(n * count).unwrap());
+                self.write(d, (n * count) as u32, v);
+            }
             Op::Repeat { d, s, n, count } if int(*n).is_some() && *count <= 16 && d.steps.is_empty() => {
                 let v = self.val(s, *n as u32);
                 for i in 0..*count {
@@ -1416,6 +1427,8 @@ impl<'db> Gen<'_, 'db> {
             Op::Native { direct: Some(Direct::Select(n)), args, d, .. } => self.select(args, *n, d),
             Op::Native { direct: Some(Direct::Simd(s, t)), args, sizes, d, ret, .. }
                 if self.simd(*s, *t, args, sizes, d, *ret) => {}
+            Op::Native { direct: Some(direct), args, sizes, d, ret, .. }
+                if self.number(*direct, args, sizes, d, *ret) => {}
             Op::Native { .. } => self.native(op),
             Op::Return => {
                 for at in self.alive(before) {
@@ -1612,4 +1625,111 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         ..Default::default()
     };
     Some(Pending { slot: submit(func), code: RefCell::new(Some(code)) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+
+    /// Runs a native function in machine code; `None` if it was left to the closure. The constants of four bytes and the
+    /// addresses are given as they are, the other arguments through registers.
+    pub fn run(direct: Direct, args: &[(Val, u32)], ret: usize) -> Option<u128> {
+        let reg = |base| Lp { base, steps: [].into() };
+        let mut ops = vec![];
+        let mut vals = vec![];
+        for (i, (v, n)) in args.iter().enumerate() {
+            if *n == 4 || matches!(v, Val::M(_)) {
+                vals.push(v.clone());
+            } else {
+                let r = reg(16 + 16 * i as u32);
+                ops.push(Op::Copy { d: r.clone(), s: v.clone(), n: *n as usize });
+                vals.push(Val::P(r));
+            }
+        }
+        ops.push(Op::Native {
+            f: Rc::new(|_, _| Err("closure".into())),
+            args: vals.into(),
+            sizes: args.iter().map(|a| a.1).collect(),
+            d: reg(0),
+            ret,
+            direct: Some(direct),
+        });
+        ops.push(Op::Return);
+        let mut frame = [0u128; 4];
+        go(ops, (0..4).map(|i| (i * 16, 16)).collect(), ret, &mut frame).then(|| trunc(frame[0], ret as u8))
+    }
+    /// Compiles and runs these instructions; false if they gave way to the interpreter.
+    fn go(ops: Vec<Op<'static>>, locals: Vec<(u32, u32)>, ret: usize, frame: &mut [u128; 4]) -> bool {
+        let ir = Ir { blocks: vec![ops], locals, frame: 64, roots: vec![], inlined: vec![], weight: 0 };
+        let code = Code { opt: Some(Box::new(ir)), frame: 64, align: 16, ret, ..Default::default() };
+        let quiet = 0u64;
+        let at = &raw const quiet as usize;
+        let done = build(&code, at, at).expect("translated").take(true).expect("compiled");
+        let Op::Jit { f, .. } = done.ops[0] else { panic!("entry expected") };
+        unsafe {
+            let f: extern "C" fn(*mut u8, u32, usize) -> u32 = std::mem::transmute(f);
+            f(frame.as_mut_ptr().cast(), 0, 0) == DONE
+        }
+    }
+
+    /// Reads and writes of all sizes that overlap: the same bytes as in the interpreter.
+    #[test]
+    fn overlapping_registers() {
+        let mut seed = 1u64;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32 % n
+        };
+        let reg = |base| Lp { base, steps: [].into() };
+        for round in 0..1000 {
+            let mut ops: Vec<Op<'static>> = vec![];
+            for _ in 0..12 {
+                let n = [1, 2, 4, 8, 8, 16, 3, 12, 24][next(9) as usize];
+                // Rarely unaligned, as in a `packed` structure.
+                let step = if next(8) == 0 { 1 } else { n.min(8) };
+                let mut place = |n: u32| reg(next((64 - n) / step + 1) * step);
+                let (d, s) = (place(n), place(n));
+                let t = Num { kind: Kind::U, size: n as u8 };
+                ops.push(match next(6) {
+                    0 if n <= 16 => Op::Copy { d, s: Val::c(0x0123_4567_89ab_cdef_1122_3344_5566_7788), n: n as usize },
+                    1 if int(n as usize).is_some() => {
+                        Op::Bin { op: Bin::Add, t, u: t, d, a: Val::P(s), b: Val::c(0x0101_0101_0101_0101) }
+                    }
+                    // The optimizer never makes the source and the destination overlap.
+                    2 if n <= 4 && (s.base + n <= d.base.min(48) || s.base >= d.base.min(48) + 16) => {
+                        Op::Repeat { d: reg(d.base.min(48)), s: Val::P(s), n: n as usize, count: 4 }
+                    }
+                    3 if n == 16 => Op::Native {
+                        f: Rc::new(|a, d| unsafe {
+                            std::ptr::copy(a[0], d, 16);
+                            Ok(())
+                        }),
+                        args: [Val::P(s)].into(),
+                        sizes: [16].into(),
+                        d,
+                        ret: 16,
+                        direct: Some(Direct::Simd(Simd::Same, Num { kind: Kind::U, size: 1 })),
+                    },
+                    _ => Op::Copy { d, s: Val::P(s), n: n as usize },
+                });
+            }
+            let start: [u128; 4] =
+                std::array::from_fn(|_| (0..4).fold(0, |x, _| x << 32 | (next(1 << 30) as u128) << 1));
+            let mut want = start;
+            for op in &ops {
+                let base = want.as_mut_ptr().cast();
+                match op {
+                    Op::Native { f, args, d, .. } => unsafe { crate::codegen::ops::native(f, args, d, base) }.unwrap(),
+                    op => unsafe { pure(op, base) },
+                }
+            }
+            let text = format!("{ops:#?}");
+            ops.push(Op::Return);
+            let mut got = start;
+            assert!(go(ops, vec![(0, 64)], 64, &mut got));
+            assert_eq!(got, want, "round {round}: {text}");
+        }
+    }
 }

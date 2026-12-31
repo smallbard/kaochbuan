@@ -584,6 +584,32 @@ pub enum Direct {
     Select(usize),
     /// Operation on vectors of 16 bytes.
     Simd(Simd, Num),
+    /// Computation on integers of this type, without any other effect.
+    Int(Int, Num),
+    /// Number of elements of this size between two pointers.
+    Distance(usize),
+    /// Order of two areas of memory, as an `i32`.
+    Order,
+    /// Equality of two areas of this size.
+    Equal(usize),
+    /// The same byte in all the elements of this size.
+    Fill(usize),
+}
+/// Operations on integers that the processor has too.
+#[derive(Clone, Copy, Debug)]
+pub enum Int {
+    Ones,
+    LeadingZeros,
+    TrailingZeros,
+    SwapBytes,
+    ReverseBits,
+    RotateLeft,
+    RotateRight,
+    /// Addition or subtraction that stops at the bounds of the type.
+    Saturating(Bin),
+    /// -1, 0 or 1.
+    Order,
+    And,
 }
 /// Operations on vectors that the processor has too. The number that goes with them describes the lanes.
 #[derive(Clone, Copy, Debug)]
