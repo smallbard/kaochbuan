@@ -370,8 +370,10 @@ from 13.0 to 14.6 µs, although the instructions of its inner loop are the same:
 Two programs on iterators were then added. Five usual loops on slices, one after the other, went from 219 to 17.4 µs
 (3 × release) and filling vectors from 13.8 to 9.4 µs (3 × release); the sort gained 29%, `Vec` 13% and the text 10%. The
 geometric mean of the 17 programs went from 2.9 to 2.35 × release, and that of the first 15 from 2.4 to 2.3. Allocating
-`Box`es takes 11% longer. In ripgrep, the optimizer works 0.14 s more, for about 0.05 s on the first search and 0.03 s on
-the next nine together; once warm, a search takes 3% less time.
+`Box`es takes about 10% longer in the bench, but only because of the place of the native code in memory: adding an
+unused function to the previous version slows it down almost as much, and the `kaochbuan` command shows no difference.
+In ripgrep, the optimizer works 0.14 s more, for about 0.05 s on the first search and 0.03 s on the next nine
+together; once warm, a search takes 3% less time.
 
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive
