@@ -1,5 +1,7 @@
 //! What the tests, the masks and the conversions teach about the size of unsigned integers. A loop has often already
 //! checked an index before it is used.
+use std::collections::HashSet;
+
 use super::{Fact, Facts, Ir, Src, Tracked, fits, trunc};
 use crate::{
     codegen::{bytecode::*, values::*},
@@ -37,6 +39,13 @@ fn below<'a>(op: Bin, t: Num, a: &'a Val, b: &'a Val) -> Option<(&'a Lp, u128, b
     })
 }
 
+/// Facts on one side of a jump.
+pub(super) enum More {
+    /// In addition to those of the block: copying them all would take longer than the rest.
+    Add(Vec<Fact>),
+    All(Vec<Fact>),
+}
+
 impl Facts {
     /// Smallest `k` known such that these bytes are less than `k`.
     fn limit(&self, at: u32, n: u32) -> Option<u128> {
@@ -65,6 +74,11 @@ impl Facts {
             self.add(at, n, Src::Below(k));
         }
     }
+    /// Is this value known to be impossible?
+    pub(super) fn excludes(&self, at: u32, n: u32, c: u128) -> bool {
+        self.v.iter().any(|f| f.at == at && f.n == n && f.src == Src::Not(c))
+            || self.limit(at, n).is_some_and(|k| k <= c)
+    }
     /// The boolean `at` is `yes`: what its computation says.
     pub(super) fn assume(&mut self, at: u32, yes: bool) {
         let test = self.v.iter().find_map(|f| match f.src {
@@ -77,12 +91,12 @@ impl Facts {
             self.limited(of, n, k);
         }
     }
-    /// Facts at the arrival of each normal jump of a block that ends with `op`; `None`: the same ones as here.
-    pub(super) fn after(&self, op: &mut Op<'_>) -> Vec<(usize, Option<Vec<Fact>>)> {
+    /// Facts at the arrival of each normal jump of a block that ends with `op`, compared with those here.
+    pub(super) fn after(&self, op: &mut Op<'_>, asked: &HashSet<u32>) -> Vec<(usize, More)> {
         let mut out = vec![];
         super::targets(op, |t, u| {
             if !u {
-                out.push((*t as usize, None));
+                out.push((*t as usize, More::Add(vec![])));
             }
         });
         // The jump follows a comparison: it tells on which side we are.
@@ -94,9 +108,24 @@ impl Facts {
             let side = |yes| {
                 let mut st = Facts { v: self.v.clone(), top: self.top };
                 st.assume(p.base, yes);
-                Some(st.v)
+                More::All(st.v)
             };
-            out = vec![(*to as usize, side(*c != 0)), (*other as usize, side(*c == 0))];
+            return vec![(*to as usize, side(*c != 0)), (*other as usize, side(*c == 0))];
+        }
+        // Each side of a test of a value knows something about it.
+        if let Op::Switch { a: Val::P(p), t, cases, other } = op
+            && p.steps.is_empty()
+            && matches!(t.size, 1 | 2 | 4 | 8)
+            && asked.contains(&p.base)
+            && let [(c, to)] = &cases[..]
+            && to != other
+        {
+            let (c, n) = (trunc(*c, t.size), t.size as u32);
+            let side = |src: Src| {
+                let copies = self.v.iter().filter(|f| f.n == n && f.src == Src::Slot(p.base)).map(|f| f.at);
+                More::Add(copies.chain([p.base]).map(|at| Fact { at, n, src: src.clone() }).collect())
+            };
+            return vec![(*to as usize, side(Src::C(c))), (*other as usize, side(Src::Not(c)))];
         }
         out
     }

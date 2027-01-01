@@ -30,6 +30,26 @@ pub fn range() -> u64 {
 pub fn iterators() -> u64 {
     (0..bb(20_000u64)).map(|x| x * 3).filter(|x| x % 2 == 0).fold(0, |a, x| a ^ x)
 }
+/// Usual iterators on slices.
+pub fn slices() -> u64 {
+    let v: Vec<u64> = (0..bb(5_000u64)).map(|x| x * 7 % 4096).collect();
+    let (v, mut s) = (bb(&v[..]), 0);
+    for (i, x) in v.iter().enumerate() {
+        s += i as u64 ^ x;
+    }
+    for (a, b) in v.iter().zip(&v[1..]) {
+        s ^= a + b;
+    }
+    s += v.windows(2).filter(|w| w[0] < w[1]).count() as u64;
+    s + v.iter().position(|x| *x == 5_000).unwrap_or(1) as u64 + v.iter().max().unwrap()
+}
+/// Vectors filled by iterators.
+pub fn collect() -> u64 {
+    let v: Vec<u64> = (0..bb(5_000u64)).collect();
+    let w: Vec<u64> = bb(&v).iter().map(|x| x * 3 + 1).collect();
+    let even: Vec<u64> = bb(&w).iter().copied().filter(|x| x % 2 == 0).collect();
+    even.len() as u64 + even[even.len() / 2]
+}
 /// Indexed accesses with bounds checks.
 pub fn sieve() -> u64 {
     let mut a = [true; 10_000];
@@ -178,4 +198,4 @@ pub fn alloc_vecs() -> u64 {
 }
 
 macro_rules! all { ($($n:ident)*) => { pub const ALL: &[(&str, fn() -> u64)] = &[$((stringify!($n), $n)),*]; } }
-all! { arith calls range iterators sieve matrix vec sort dynamic text search alloc_box alloc_tree alloc_text alloc_vecs }
+all! { arith calls range iterators slices collect sieve matrix vec sort dynamic text search alloc_box alloc_tree alloc_text alloc_vecs }

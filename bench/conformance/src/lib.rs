@@ -906,6 +906,36 @@ cases! {
             fn deep<'a>(t: &'a T, n: u64, stop: u64, s: &[u64]) -> D<'a> { let d = D(t, n); if n == stop { return D(t, s[n as usize]); } let r = deep(t, n + 1, stop, &s[..s.len() - 1]); if r.1 % 2 == 0 { D(t, d.1 + r.1) } else { D(t, 100 + d.1) } }
             let s: Vec<u64> = (0..20).map(|i| i * 3).collect(); for stop in [0, 4, 9, 10, 15] { t.p(caught(|| { let r = deep(t, 0, stop, &s); t.p(r.1); }) as u64); }
         }
+        iterator_shapes => |t| {
+            // Hot loops over slices, whose `Option<&T>` are tested at each turn.
+            let v: Vec<u64> = (0..3000u64).map(|i| i * i % 1009).collect(); let none: &[u64] = &[];
+            for s in [&v[..], &v[..1], &v[7..2900], none] {
+                let mut e = 0; for (i, x) in s.iter().enumerate() { e = e * 3 % 100_003 + (i as u64 ^ x); } t.p(e);
+                t.p(s.iter().zip(s.iter().skip(1)).filter(|(a, b)| a < b).count() as u64); t.p(s.iter().max().copied().unwrap_or(7)); t.p(s.iter().position(|x| *x == 1008).map_or(9999, |i| i as u64));
+                t.p(s.windows(3).filter(|w| w[0] + w[2] > w[1]).count() as u64); t.p(s.chunks(7).map(|c| c.iter().sum::<u64>() ^ c.len() as u64).fold(0, |a, x| a * 5 % 1_000_003 + x));
+                let w: Vec<u64> = s.iter().copied().filter(|x| x % 3 == 0).collect(); t.p(w.len() as u64); t.p(w.iter().rev().step_by(3).sum());
+                let mut m = s.to_vec(); for x in m.iter_mut().rev() { *x += 3; } t.p(m.iter().chain(s).sum()); t.p(s.iter().take_while(|x| **x < 1000).skip(2).count() as u64);
+            }
+            // Options with other niches, and the same question asked several times.
+            use std::{cmp::Ordering, num::NonZeroU8}; fn twice(x: Option<&u64>, o: Option<Ordering>, n: Option<NonZeroU8>) -> u64 { let a = match x { Some(v) => *v, None => 1 }; let b = if x.is_some() { 10 } else { 20 }; let c = match (o, x) { (Some(Ordering::Less), Some(_)) => 100, (None, None) => 200, (None, _) => 300, (Some(_), _) => 400 }; a + b + c + n.map_or(1000, |n| n.get() as u64 * 2000) + n.is_none() as u64 }
+            let mut r = 0; for i in 0..2000usize { r = r * 7 % 1_000_003 + twice(v.get(i * 2), [None, Some(Ordering::Less), Some(Ordering::Equal), Some(Ordering::Greater)][i % 4], NonZeroU8::new((i % 5) as u8)); } t.p(r);
+        }
+        drops_after_loops => |t| {
+            // Each guard counts in registers during the loop; its `drop` must see the last value, panics included.
+            struct Count<'a>(&'a Cell<u64>, u64); impl Drop for Count<'_> { fn drop(&mut self) { self.0.set(self.0.get() * 10 + self.1); self.1 = 5; } }
+            let seen = Cell::new(0); let v: Vec<u64> = (0..900).collect();
+            fn go(seen: &Cell<u64>, v: &[u64], stop: u64) -> u64 { let mut c = Count(seen, 0); let mut out = Vec::new(); for x in v { c.1 += 1; if *x == stop { panic!("stop"); } if x % 3 == 0 { out.push(*x + c.1); } } out.iter().sum() }
+            for stop in [0, 1, 500, 899, 2000] { seen.set(0); let mut r = 0; t.p(caught(|| r = go(&seen, &v, stop)) as u64); t.p(r); t.p(seen.get()); }
+            // A new guard at each turn, moved or not.
+            seen.set(0); for i in 0..600u64 { let mut c = Count(&seen, i); while c.1 % 4 != 0 { c.1 += 1; } if i % 2 == 0 { drop(c); } seen.set(seen.get() % 1_000_003); } t.p(seen.get());
+            // Unsafe code can read what `drop` left.
+            let mut m = std::mem::ManuallyDrop::new(Count(&seen, 1)); for i in 0..700 { m.1 += i; } unsafe { std::mem::ManuallyDrop::drop(&mut m); } t.p(m.1); t.p(seen.get());
+            let mut u = std::mem::MaybeUninit::new(Count(&seen, 2)); unsafe { for _ in 0..50 { u.assume_init_mut().1 += 1; } std::ptr::drop_in_place(u.as_mut_ptr()); t.p(u.assume_init_ref().1); }
+        }
+        large_frames => |t| {
+            // Small functions are copied into one that has a large array.
+            let mut a = [1u64; 5000]; for (i, x) in a.iter_mut().enumerate() { *x += i as u64 * 3; } t.p(a.iter().sum()); t.p(a.iter().rev().take(9).sum());
+        }
         byte_search => |t| {
             let mut s: Vec<u8> = (0..700u32).map(|i| b'a' + (i * i % 23) as u8).collect(); s[333] = b'\n'; s[699] = b'!';
             for from in [0, 1, 7, 333, 334, 690] { let s = &s[from..]; for b in [b'\n', b'!', b'z', b'e'] { t.p(memchr::memchr(b, s).map_or(999, |i| i as u64) * 1000 + memchr::memrchr(b, s).map_or(999, |i| i as u64)); } }

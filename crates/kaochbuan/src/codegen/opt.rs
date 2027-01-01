@@ -4,17 +4,20 @@
 //! registers. A register is tracked only if its address is never taken; everything else (heap, exposed
 //! registers) is left as is. The result keeps the place of the original registers, so a loop in progress
 //! can move to the new code at its next turn (`Ir::roots`).
+use std::collections::HashSet;
+
 use crate::{
     codegen::{bytecode::*, fast, values::*},
     il::{Bin, Un},
 };
 
 mod bounds;
+mod drops;
 mod loops;
 
 /// Size of the largest function copied into its callers: a call costs about 2 ns, as much as ten or so simple
 /// instructions. Beyond 200, warming up takes longer for gains that depend on the program.
-const SMALL: usize = 200;
+pub const SMALL: usize = 200;
 const GROWTH: usize = 1500;
 /// Rounds during which small tests are copied: most functions need fewer than this in all.
 const MAX_COPIES: usize = 6;
@@ -258,6 +261,8 @@ impl<'db> Ir<'db> {
     /// Replaces the calls to small functions already translated by their body.
     pub fn inline(&mut self, keep: &dyn Fn(&Entry<'db>) -> bool) {
         let mut budget = GROWTH;
+        // A function with a large array can also take in small ones.
+        let room = MAX_FRAME.max(self.frame + MAX_FRAME / 2);
         for b in 0..self.blocks.len() {
             let Some(Op::Call { e, .. }) = self.blocks[b].last() else { continue };
             let e = *e;
@@ -268,7 +273,7 @@ impl<'db> Ir<'db> {
             let Some(sub) = &code.opt else { continue };
             let n = sub.weight;
             let off = self.frame.next_multiple_of(16);
-            if n > SMALL || n > budget || code.align > 16 || off + sub.frame > MAX_FRAME {
+            if n > SMALL || n > budget || code.align > 16 || off + sub.frame > room {
                 continue;
             }
             budget -= n;
@@ -444,10 +449,17 @@ impl<'db> Ir<'db> {
 
     /// Tracked registers: their position in the byte sets, or `NONE`.
     pub fn tracked(&mut self) -> Tracked {
+        self.tracked_but(false)
+    }
+    /// `drops`: as if no `drop` received an address.
+    fn tracked_but(&mut self, drops: bool) -> Tracked {
         let mut ok: Vec<bool> = self.locals.iter().map(|l| l.1 <= MAX_LOCAL).collect();
         let mut bad = vec![];
         for b in &mut self.blocks {
             for op in b {
+                if drops && matches!(op, Op::DropAt { p, .. } if p.steps.is_empty()) {
+                    continue;
+                }
                 for a in accesses(op) {
                     let Some(p) = lp_of(&a) else { continue };
                     if !via_pointer(p) && (!p.steps.is_empty() || matches!(a, A::Escape(_))) {
@@ -478,6 +490,22 @@ impl<'db> Ir<'db> {
         Tracked { at, words: (n as usize).div_ceil(64) }
     }
 
+    /// Places tested several times, or copied and tested: only there does a test teach something useful.
+    fn asked(&mut self) -> HashSet<u32> {
+        let (mut once, mut out) = (HashSet::new(), HashSet::new());
+        for op in self.blocks.iter().flatten() {
+            let at = match op {
+                Op::Switch { a: Val::P(p), .. } if p.steps.is_empty() => p.base,
+                Op::Variant { p, tag, .. } if p.steps.is_empty() => p.base + tag.off as u32,
+                Op::Copy { s: Val::P(p), n: 1..=8, .. } if p.steps.is_empty() => p.base,
+                _ => continue,
+            };
+            if !once.insert(at) {
+                out.insert(at);
+            }
+        }
+        out
+    }
     /// Facts known at the entry of each block: those that all arrivals share.
     fn facts(&mut self, tr: &Tracked, order: &[u32]) -> Vec<Vec<Fact>> {
         let n = self.blocks.len();
@@ -501,6 +529,7 @@ impl<'db> Ir<'db> {
         let mut dirty = vec![true; n];
         let limits = self.limits();
         let top = limits.last().copied().unwrap_or(0);
+        let asked = self.asked();
         for _ in 0..16 {
             let mut again = false;
             for &b in order {
@@ -518,12 +547,20 @@ impl<'db> Ir<'db> {
                     self.learn(&mut op, &mut st, tr);
                     last = Some(op);
                 }
-                let next = last.as_mut().map_or(vec![], |op| st.after(op));
-                for (t, v) in &next {
-                    let (t, v) = (*t, v.as_ref().unwrap_or(&st.v));
+                let next = last.as_mut().map_or(vec![], |op| st.after(op, &asked));
+                let common = st.v.len();
+                for (t, more) in next {
                     if blank[t] {
                         continue;
                     }
+                    let v = match &more {
+                        bounds::More::All(v) => v,
+                        bounds::More::Add(v) => {
+                            st.v.truncate(common);
+                            st.v.extend_from_slice(v);
+                            &st.v
+                        }
+                    };
                     let changed = match &mut input[t] {
                         None => {
                             // The jump has already used the comparisons.
@@ -762,7 +799,19 @@ impl<'db> Ir<'db> {
                             b.extend_from_slice(&c.to_le_bytes());
                             Some(unsafe { get_variant(b.as_ptr(), &tag) })
                         }
-                        _ => None,
+                        _ => match &tag.enc {
+                            Enc::Niche { untagged, first, last, start }
+                                if first == last
+                                    && st.excludes(
+                                        p.base + tag.off as u32,
+                                        tag.size as u32,
+                                        trunc(*start, tag.size),
+                                    ) =>
+                            {
+                                Some(*untagged)
+                            }
+                            _ => None,
+                        },
                     },
                     _ => None,
                 };
@@ -788,9 +837,28 @@ impl<'db> Ir<'db> {
                 if cases.iter().all(|c| c.1 == other) {
                     return Some(Op::Jump(other));
                 }
-                if p.steps.is_empty()
-                    && let Some(Src::Zext(s, n)) = st.find(p.base, t.size as u32)
-                {
+                let from = if p.steps.is_empty() { st.find(p.base, t.size as u32) } else { None };
+                // Reading what gives the discriminant is enough.
+                if let Some(Src::Niche { of, n, start, yes, no }) = from {
+                    let to = |v| cases.iter().find(|c| trunc(c.0, t.size) == trunc(v, t.size)).map_or(other, |c| c.1);
+                    return Some(Op::Switch {
+                        a: Val::P(Lp { base: of, steps: [].into() }),
+                        t: Num { kind: Kind::U, size: n },
+                        cases: vec![(start, to(yes))].into(),
+                        other: to(no),
+                    });
+                }
+                // Cases already excluded by another test.
+                let out = |c: u128| p.steps.is_empty() && st.excludes(p.base, t.size as u32, trunc(c, t.size));
+                if cases.iter().any(|c| out(c.0)) {
+                    let cases: Box<[_]> = cases.iter().filter(|c| !out(c.0)).copied().collect();
+                    return Some(if cases.is_empty() {
+                        Op::Jump(other)
+                    } else {
+                        Op::Switch { a: Val::P(p), t, cases, other }
+                    });
+                }
+                if let Some(Src::Zext(s, n)) = from {
                     let cases = cases.iter().filter(|c| trunc(c.0, t.size) == trunc(c.0, n)).copied().collect();
                     return Some(Op::Switch {
                         a: Val::P(Lp { base: s, steps: [].into() }),
@@ -872,6 +940,21 @@ impl<'db> Ir<'db> {
                     && clear(s.base, from.size as u32, d.base, to.size as u32) =>
             {
                 st.add(d.base, to.size as u32, Src::Zext(s.base, from.size));
+            }
+            Op::Variant { d, p, tag, discr, size }
+                if let Enc::Niche { untagged, first, last, start } = &tag.enc
+                    && first == last
+                    && tag.size <= 8
+                    && d.steps.is_empty()
+                    && p.steps.is_empty()
+                    && self.is_tracked(tr, d.base)
+                    && self.is_tracked(tr, p.base + tag.off as u32)
+                    && clear(p.base + tag.off as u32, tag.size as u32, d.base, *size as u32) =>
+            {
+                let name = |v: u32| discr.as_ref().map_or(v as u128, |t| t[v as usize]);
+                let (of, start) = (p.base + tag.off as u32, trunc(*start, tag.size));
+                let src = Src::Niche { of, n: tag.size, start, yes: name(*first), no: name(*untagged) };
+                st.add(d.base, *size as u32, src);
             }
             // Overflow known: once its test is gone, only an ordinary operation remains.
             Op::Checked { op, t, u, d, f, a, b } if t.kind != Kind::Fat => {
@@ -1126,6 +1209,9 @@ impl<'db> Ir<'db> {
         self.cfg();
         let mut budget = 200 + self.size() / 2;
         self.settle(ret, Some(&mut budget));
+        if self.detach(ret) {
+            self.settle(ret, None);
+        }
         if self.loops(ret) {
             self.cfg();
             self.settle(ret, None);
@@ -1265,6 +1351,16 @@ enum Src {
     Zext(u32, u8),
     /// Unsigned integer less than this.
     Below(u128),
+    /// Integer different from this.
+    Not(u128),
+    /// Discriminant of an `Option<&T>` or the like: `yes` if the `n` bytes at `of` are `start`, otherwise `no`.
+    Niche {
+        of: u32,
+        n: u8,
+        start: u128,
+        yes: u128,
+        no: u128,
+    },
     /// Boolean: are the `n` bytes at `of` less than `k`? Its opposite if `yes` is false.
     Test {
         of: u32,
@@ -1289,7 +1385,7 @@ struct Facts {
 fn base_of(s: &Src) -> Box<dyn Iterator<Item = (u32, u32)> + '_> {
     match s {
         Src::Addr(p) => Box::new(base_reads(p)),
-        Src::Zext(s, n) => Box::new(std::iter::once((*s, *n as u32))),
+        Src::Zext(s, n) | Src::Niche { of: s, n, .. } => Box::new(std::iter::once((*s, *n as u32))),
         Src::Test { of, n, .. } => Box::new(std::iter::once((*of, *n))),
         _ => Box::new(std::iter::empty()),
     }
@@ -1312,7 +1408,7 @@ impl Facts {
         for f in self.v.iter().rev().filter(|f| f.at <= at && at + n <= f.at + f.n) {
             match Self::part(f, at, n) {
                 Some(Src::Slot(s)) => best = best.or(Some(Src::Slot(s))),
-                None | Some(Src::Below(_) | Src::Test { .. }) => {}
+                None | Some(Src::Below(_) | Src::Not(_) | Src::Test { .. }) => {}
                 s => return s,
             }
         }
@@ -1596,5 +1692,47 @@ mod tests {
         let done = go(8);
         assert!(matches!(&done[..], [Op::Copy { s: Val::C(c), .. }, Op::Return] if c.get() == 16), "{done:?}");
         assert!(go(1 << 63).iter().any(|o| matches!(o, Op::Assert { .. })));
+    }
+    const U64: Num = Num { kind: Kind::U, size: 8 };
+    fn test(at: u32, cases: Vec<(u128, u32)>, other: u32) -> Op<'static> {
+        Op::Switch { a: Val::P(reg(at)), t: U64, cases: cases.into(), other }
+    }
+    /// The second test of the same value is already settled on each side.
+    #[test]
+    fn each_side_of_a_test_knows() {
+        let mut g = ir(vec![
+            vec![test(8, vec![(7, 1)], 2)],
+            vec![test(8, vec![(7, 3)], 4)],
+            vec![test(8, vec![(7, 3), (9, 4)], 5)],
+            vec![add(0, 16, 16), Op::Return],
+            vec![add(0, 24, 24), Op::Return],
+            vec![add(0, 32, 32), Op::Return],
+        ]);
+        g.forward();
+        assert!(matches!(g.blocks[1][..], [Op::Jump(3)]), "{:?}", g.blocks[1]);
+        // Only the case that is still possible remains.
+        let Op::Switch { cases, other: 5, .. } = &g.blocks[2][0] else { panic!("{:?}", g.blocks[2]) };
+        assert_eq!(cases[..], [(9, 4)]);
+    }
+    /// The test of an `Option<&T>` reads the pointer, whatever the numbers of the variants are.
+    #[test]
+    fn option_of_a_reference() {
+        for (none, some) in [(0, 1), (5, 3)] {
+            let enc = Enc::Niche { untagged: 1, first: 0, last: 0, start: 0 };
+            let tag = Box::new(Tag { off: 0, size: 8, enc });
+            let discr: Option<Box<[u128]>> = Some([none, some].into());
+            let mut g = ir(vec![
+                vec![
+                    Op::Variant { d: reg(16), p: reg(8), tag, discr, size: 8 },
+                    test(16, vec![(some, 1), (none, 2)], 3),
+                ],
+                vec![add(0, 8, 8), Op::Return],
+                vec![add(0, 24, 24), Op::Return],
+                vec![Op::Unreachable],
+            ]);
+            g.settle(8, None);
+            let [Op::Switch { a: Val::P(p), cases, other, .. }] = &g.blocks[0][..] else { panic!("{:?}", g.blocks[0]) };
+            assert_eq!((p.base, &cases[..], *other), (8, &[(0, 2)][..], 1));
+        }
     }
 }

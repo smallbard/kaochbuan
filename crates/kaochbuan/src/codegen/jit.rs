@@ -1286,22 +1286,40 @@ impl<'db> Gen<'_, 'db> {
             self.ir.back(&mut src[k], &mut l, &self.live, &self.tr, ret);
         }
         before[0] = l;
-        for (op, before) in src.iter().zip(&before) {
-            self.op(op, before, back)?;
+        // The pause comes before the comparison that the jump uses: they stay together, without a boolean between them.
+        let turns = src.last().is_some_and(|op| matches!(op, Op::Jump(_) | Op::Switch { .. }) && goes(op, back));
+        let pause = turns.then(|| self.test_of(&mut src));
+        for (k, (op, before)) in src.iter().zip(&before).enumerate() {
+            if pause == Some(k) {
+                let l = self.alive(before);
+                self.pause(l);
+            }
+            self.op(op, before)?;
         }
         Some(())
     }
-    /// `before`: registers alive before the instruction.
-    fn op(&mut self, op: &Op<'db>, before: &[u64], back: &dyn Fn(u32) -> bool) -> Option<()> {
-        match op {
-            Op::Jump(_) | Op::Switch { .. } => {
-                // The jump itself is replayed after the pause: its operands are still alive.
-                if goes(op, back) {
-                    let l = self.alive(before);
-                    self.pause(l);
-                }
-                self.jump(op)?;
+    /// Place of the comparison that the last jump uses, otherwise of this jump.
+    fn test_of(&self, ops: &mut [Op<'db>]) -> usize {
+        let end = ops.len() - 1;
+        let Op::Switch { a: Val::P(p), t, .. } = &ops[end] else { return end };
+        if !p.steps.is_empty() || t.size > 1 {
+            return end;
+        }
+        let at = p.base;
+        for k in (0..end).rev() {
+            let writes = accesses(&mut ops[k])
+                .iter()
+                .any(|a| matches!(a, A::Write(p, n) if p.steps.is_empty() && p.base <= at && at < p.base + *n as u32));
+            if writes {
+                return if matches!(&ops[k], Op::Bin { op, .. } if op.is_cmp()) { k } else { end };
             }
+        }
+        end
+    }
+    /// `before`: registers alive before the instruction.
+    fn op(&mut self, op: &Op<'db>, before: &[u64]) -> Option<()> {
+        match op {
+            Op::Jump(_) | Op::Switch { .. } => self.jump(op)?,
             Op::Assert { a, expected, fail } => {
                 let x = self.val(a, 1);
                 let ok = self.b.create_block();
@@ -1316,7 +1334,7 @@ impl<'db> Gen<'_, 'db> {
             Op::Native { direct: Some(Direct::Nop), .. } => {}
             Op::Native { direct: Some(Direct::Call(f, ret)), args, sizes, d, .. } if sizes.iter().all(|n| *n == 8) => {
                 let args: Vec<Value> = args.iter().map(|a| self.val(a, 8)).collect();
-                if let Some(r) = self.call(*f, &args, ret.then_some(I64)) {
+                if let Some(r) = self.aside(before, |g| g.call(*f, &args, ret.then_some(I64))) {
                     self.write(d, 8, r);
                 }
             }
@@ -1326,7 +1344,7 @@ impl<'db> Gen<'_, 'db> {
                 if self.simd(*s, *t, args, sizes, d, *ret) => {}
             Op::Native { direct: Some(direct), args, sizes, d, ret, .. }
                 if self.number(*direct, args, sizes, d, *ret) => {}
-            Op::Native { .. } => self.native(op),
+            Op::Native { .. } => self.aside(before, |g| g.native(op)),
             Op::Return => {
                 for at in self.alive(before) {
                     self.spill(at);
@@ -1368,6 +1386,20 @@ impl<'db> Gen<'_, 'db> {
             _ => return None,
         }
         Some(())
+    }
+    /// Does this while what is alive waits in the frame. In a register, it would need one of the few that a call
+    /// preserves; without one left, a loop that only allocates from time to time would work in the memory at each turn.
+    fn aside<T>(&mut self, before: &[u64], f: impl FnOnce(&mut Self) -> T) -> T {
+        // So few values find a place.
+        let l = Some(self.alive(before)).filter(|l| l.len() > 4).unwrap_or_default();
+        for at in &l {
+            self.spill(*at);
+        }
+        let r = f(self);
+        for at in l {
+            self.fill(at);
+        }
+        r
     }
     /// Native function without a translation of its own.
     fn native(&mut self, op: &Op<'db>) {

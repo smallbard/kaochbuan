@@ -788,6 +788,7 @@ impl<'db> Machine<'db> {
         }
     }
     unsafe fn reload_alone(&self, db: *mut RootDatabase, files: &[Edit]) -> Report {
+        self.tiers.reloading();
         let mut r = Report::default();
         let start = Instant::now();
         self.look_again(db);
@@ -1111,6 +1112,7 @@ impl<'db> Machine<'db> {
     }
     /// Withdraws the code that is no longer right. Returns the functions to translate again.
     fn replace_code(&self, diff: &Diff<'db>, r: &mut Report) -> Vec<&'db Entry<'db>> {
+        self.tiers.reloading();
         let polls: HashSet<_> = diff.dead.iter().filter_map(|t| crate::il::coroutine::of(*t)).collect();
         let polled = |i: &Inst<'db>| matches!(*i, Inst::Poll(c, m, a) if polls.contains(&(c, m, a)));
         // The existing closure values keep the old code: the new one takes new slots.
@@ -1227,6 +1229,7 @@ impl<'db> Machine<'db> {
         kept: &HashSet<base_db::Crate>,
         delta: &depend::Delta,
     ) -> (usize, usize) {
+        self.tiers.reloading();
         self.set_libs(Some(project));
         self.look_from(krate);
         self.changes.version.set(self.changes.version.get() + 1);

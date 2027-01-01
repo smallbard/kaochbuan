@@ -468,6 +468,8 @@ pub struct Code<'db> {
     /// Nothing more to expect from the compilation: the result is in `machine`, or there will never be one.
     pub settled: Shared<bool>,
     pub machine: Shared<Option<&'db Code<'db>>>,
+    /// Better form, whose machine code is being prepared, and the number of reloads when it was made.
+    pub next: Cell<Option<(&'db Code<'db>, u64)>>,
     /// Inlined functions: this code is outdated if one of them changes.
     pub inlined: Vec<&'db Entry<'db>>,
 }
@@ -554,6 +556,10 @@ pub struct Entry<'db> {
     pub digest: Cell<u64>,
     /// Type of the result, if it contains a future: the callers then depend on the body of that future.
     pub gives: Cell<Option<Ty<'db>>>,
+    /// A function that it calls became hot since it was optimized: optimizing it again is worth it.
+    pub again: Shared<bool>,
+    /// How many times it was optimized again.
+    pub rounds: Cell<u8>,
 }
 impl<'db> Entry<'db> {
     pub fn new(inst: Inst<'db>) -> Self {
@@ -564,6 +570,8 @@ impl<'db> Entry<'db> {
             shape: Cell::new(None),
             digest: Cell::new(0),
             gives: Cell::new(None),
+            again: Shared::new(false),
+            rounds: Cell::new(0),
         }
     }
     #[inline(always)]
@@ -572,6 +580,11 @@ impl<'db> Entry<'db> {
     }
     /// Publishes this code, for the interpreter and for the machine code.
     pub fn publish(&self, c: &'db Code<'db>) {
+        // A new body starts over.
+        if c.opt.is_none() {
+            self.again.set(false);
+            self.rounds.set(0);
+        }
         self.code.set(Some(c));
         let at = c.addr.get();
         self.door.set(if at == 0 { refuse as *const () as usize } else { at });

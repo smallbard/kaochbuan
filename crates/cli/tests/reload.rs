@@ -248,6 +248,49 @@ pub fn turn() -> String {{ format!("v{v} {{}}", tree(9, &[&A, &B])) }}
     }
 }
 
+/// The first loop makes the function hot before the others ever ran: it is optimized again later. All its forms, in
+/// progress in several threads, must give way to the new version.
+#[test]
+fn functions_optimized_twice_are_replaced() {
+    let main = r#"
+mod game;
+fn main() {
+    for _ in 0..2 { std::thread::spawn(|| loop { std::hint::black_box(game::turn()); }); }
+    loop { println!("{}", game::turn()); std::thread::sleep(std::time::Duration::from_millis(5)); }
+}
+"#;
+    let game = |k: u64| {
+        format!(
+            r#"
+fn leaf(n: u64) -> u64 {{ n % {k} }}
+pub fn turn() -> String {{
+    let v: Vec<u64> = (0..3000).collect();
+    let (mut a, mut b) = (0, 0);
+    for x in &v {{ a += leaf(*x); }}
+    for (x, y) in v.iter().zip(v.iter().rev()) {{ b += x ^ y; }}
+    for w in v.windows(2) {{ b += w[1] - w[0]; }}
+    for (i, c) in v.chunks(7).enumerate() {{ b += i as u64 * c.iter().map(|x| leaf(*x)).max().unwrap(); }}
+    format!("k{k} {{a}} {{b}}")
+}}
+"#
+        )
+    };
+    let wanted = |k: u64| {
+        let a: u64 = (0..3000).map(|n| n % k).sum();
+        let b: u64 = (0..3000).map(|n| n ^ (2999 - n)).sum::<u64>() + 2999;
+        let c: u64 = (0..429).map(|i| i * (i * 7..(i * 7 + 7).min(3000)).map(|n| n % k).max().unwrap()).sum();
+        format!("k{k} {a} {}", b + c)
+    };
+    let p = Live::start("twice", main, &game(3));
+    p.expect(&wanted(3));
+    for k in 4..12 {
+        // From the very first calls to the last form.
+        std::thread::sleep(Duration::from_millis((k - 4) * 40));
+        p.save(&game(k));
+        p.expect(&wanted(k));
+    }
+}
+
 /// A long-running task, and a new future at each turn.
 const ASYNC: &str = r#"
 mod game;

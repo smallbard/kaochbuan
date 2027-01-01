@@ -206,7 +206,7 @@ the first run of the new code.
 
 kaochbuan trades memory, the first launch and some execution speed for fast reloads.
 
-- **Execution speed:** on 15 small programs, the geometric mean is 0.4 times the duration of a native debug build, and
+- **Execution speed:** on 17 small programs, the geometric mean is 0.3 times the duration of a native debug build, and
   2.4 times that of a release build. Floating-point matrices are the weak point: 8 times release.
 - **Large projects:** on the web server of a backend project, a modified page is visible in 1.6 to 1.9 s, and the server
   is ready in 50 s without the service.
