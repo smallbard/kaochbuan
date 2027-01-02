@@ -8,7 +8,9 @@
 mod calls;
 mod floats;
 mod numbers;
+mod packets;
 mod parts;
+mod turns;
 mod vectors;
 
 use calls::{After, Part, Who};
@@ -543,7 +545,7 @@ impl<'db> Gen<'_, 'db> {
     /// Result and overflow; `None`: left to the interpreter.
     fn arith(&mut self, op: Bin, t: Num, u: Num, a: &Val, b: &Val, checked: bool) -> Option<(Value, Option<Value>)> {
         use Bin::*;
-        let ty = int(t.size as usize)?;
+        int(t.size as usize)?;
         int(u.size as usize)?;
         if t.kind == Kind::Fat
             || t.kind == Kind::F && matches!(op, Rem | And | Or | Xor | Shl | Shr)
@@ -573,6 +575,12 @@ impl<'db> Gen<'_, 'db> {
             return Some((self.b.ins().fcmp(cc, x, y), None));
         }
         let (x, y) = (self.val(a, t.size as u32), self.val(b, u.size as u32));
+        Some(self.integers(op, t, x, y, checked))
+    }
+    /// The same on integers already read, for the operations that it accepts.
+    fn integers(&mut self, op: Bin, t: Num, x: Value, y: Value, checked: bool) -> (Value, Option<Value>) {
+        use Bin::*;
+        let ty = self.b.func.dfg.value_type(x);
         let signed = t.kind == Kind::I;
         let cc = match (op, signed) {
             (Eq, _) => IntCC::Equal,
@@ -597,11 +605,11 @@ impl<'db> Gen<'_, 'db> {
                     _ => self.b.ins().ushr(x, by),
                 };
                 let max = self.c(bits);
-                return Some((r, checked.then(|| self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, max))));
+                return (r, checked.then(|| self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, n, max)));
             }
-            (And, _) => return Some((self.b.ins().band(x, y), checked.then(|| self.k(I8, 0)))),
-            (Or, _) => return Some((self.b.ins().bor(x, y), checked.then(|| self.k(I8, 0)))),
-            (Xor, _) => return Some((self.b.ins().bxor(x, y), checked.then(|| self.k(I8, 0)))),
+            (And, _) => return (self.b.ins().band(x, y), checked.then(|| self.k(I8, 0))),
+            (Or, _) => return (self.b.ins().bor(x, y), checked.then(|| self.k(I8, 0))),
+            (Xor, _) => return (self.b.ins().bxor(x, y), checked.then(|| self.k(I8, 0))),
             (Div | Rem, _) => {
                 // The interpreter returns 0 rather than faulting; the program has already checked the divisor.
                 let (x, y) = (self.wide(x, signed), self.wide(y, signed));
@@ -611,18 +619,18 @@ impl<'db> Gen<'_, 'db> {
                     (_, true) => self.b.ins().srem(x, y),
                     _ => self.b.ins().urem(x, y),
                 };
-                return Some((self.fit(r, ty), None));
+                return (self.fit(r, ty), None);
             }
             (Add | Sub | Mul, _) => {
                 if !checked {
-                    return Some((
+                    return (
                         match op {
                             Add => self.b.ins().iadd(x, y),
                             Sub => self.b.ins().isub(x, y),
                             _ => self.b.ins().imul(x, y),
                         },
                         None,
-                    ));
+                    );
                 }
                 if ty == I64 {
                     let (r, o) = match (op, signed) {
@@ -634,7 +642,7 @@ impl<'db> Gen<'_, 'db> {
                         (_, true) => self.b.ins().smul_overflow(x, y),
                         _ => self.b.ins().umul_overflow(x, y),
                     };
-                    return Some((r, Some(o)));
+                    return (r, Some(o));
                 }
                 let (x, y) = (self.wide(x, signed), self.wide(y, signed));
                 let full = match op {
@@ -644,10 +652,10 @@ impl<'db> Gen<'_, 'db> {
                 };
                 let r = self.b.ins().ireduce(ty, full);
                 let back = self.wide(r, signed);
-                return Some((r, Some(self.b.ins().icmp(IntCC::NotEqual, back, full))));
+                return (r, Some(self.b.ins().icmp(IntCC::NotEqual, back, full)));
             }
         };
-        Some((self.b.ins().icmp(cc, x, y), None))
+        (self.b.ins().icmp(cc, x, y), None)
     }
     fn convert(&mut self, from: Num, to: Num, a: &Val) -> Option<Value> {
         let t = int(to.size as usize)?;
@@ -1475,7 +1483,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
         return None;
     }
     let tr = ir.tracked();
-    let live = ir.liveness(&tr, old.ret);
+    let mut live = ir.liveness(&tr, old.ret);
     let (_, order) = ir.preds();
     let slots = ir.slots(&tr);
     let mut floats = ir.floats();
@@ -1483,6 +1491,13 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let mut rank = vec![usize::MAX; ir.blocks.len()];
     for (i, b) in order.iter().enumerate() {
         rank[*b as usize] = i;
+    }
+    // The turns of a loop done by packets come back to a block of their own, after the packets.
+    let plans = ir.packets(&tr, &live, &order, &rank);
+    let real = rank.len();
+    for h in plans.heads() {
+        live.push(live[h as usize].clone());
+        rank.push(rank[h as usize]);
     }
 
     let mut func = ir::Function::new();
@@ -1503,7 +1518,8 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
     let door = b.create_block();
     let blocks: Vec<ir::Block> = rank.iter().map(|_| b.create_block()).collect();
     let mut code = std::mem::take(&mut ir.blocks);
-    let never: Vec<bool> = code.iter().map(|b| matches!(b[..], [Op::Unreachable])).collect();
+    let mut never: Vec<bool> = code.iter().map(|b| matches!(b[..], [Op::Unreachable])).collect();
+    never.resize(rank.len(), false);
     let roots = std::mem::take(&mut ir.roots);
     let mut g = Gen {
         b,
@@ -1535,7 +1551,7 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
 
     let mut heads = vec![];
     for (i, &bi) in order.iter().enumerate() {
-        let src = std::mem::take(&mut code[bi as usize]);
+        let mut src = std::mem::take(&mut code[bi as usize]);
         for op in &src {
             targets(&mut op.clone(), |t, _| {
                 if rank[*t as usize] <= i && !heads.contains(t) {
@@ -1544,13 +1560,14 @@ pub fn build<'db>(old: &Code<'db>, waiting: usize, epoch: usize) -> Option<Pendi
             });
         }
         g.b.switch_to_block(g.blocks[bi as usize]);
+        g.packets(&plans, bi, &mut src);
         g.block(src, old.ret, &|t| rank[t as usize] <= i)?;
     }
     let osr = roots.into_iter().map(|(pc, b)| (pc, g.enter(b))).collect();
     let heads = heads.into_iter().map(|b| (b, g.enter(b))).collect();
     g.dispatch(door, which);
     // Blocks never reached.
-    for (i, r) in rank.iter().enumerate() {
+    for (i, r) in rank.iter().enumerate().take(real) {
         if *r == usize::MAX {
             g.b.switch_to_block(g.blocks[i]);
             g.b.ins().trap(ir::TrapCode::unwrap_user(1));
@@ -1608,20 +1625,34 @@ mod tests {
         });
         ops.push(Op::Return);
         let mut frame = [0u128; 4];
-        go(ops, (0..4).map(|i| (i * 16, 16)).collect(), ret, &mut frame).then(|| trunc(frame[0], ret as u8))
+        go(vec![ops], (0..4).map(|i| (i * 16, 16)).collect(), ret, &mut frame, false)
+            .then(|| trunc(frame[0], ret as u8))
     }
-    /// Compiles and runs these instructions; false if they gave way to the interpreter.
-    fn go(ops: Vec<Op<'static>>, locals: Vec<(u32, u32)>, ret: usize, frame: &mut [u128; 4]) -> bool {
-        let ir = Ir { blocks: vec![ops], locals, frame: 64, roots: vec![], inlined: vec![], weight: 0 };
-        let code = Code { opt: Some(Box::new(ir)), frame: 64, align: 16, ret, ..Default::default() };
-        let quiet = 0u64;
+    /// Compiles and runs these blocks; false if they gave way to the interpreter. `busy`: another thread always asks for
+    /// its turn, and the code pauses each time it can.
+    pub fn go(
+        blocks: Vec<Vec<Op<'static>>>,
+        locals: Vec<(u32, u32)>,
+        ret: usize,
+        frame: &mut [u128],
+        busy: bool,
+    ) -> bool {
+        let size = size_of_val(frame);
+        let ir = Ir { blocks, locals, frame: size, roots: vec![], inlined: vec![], weight: 0 };
+        let code = Code { opt: Some(Box::new(ir)), frame: size, align: 16, ret, ..Default::default() };
+        let quiet = busy as u64;
         let at = &raw const quiet as usize;
         let done = build(&code, at, at).expect("translated").take(true).expect("compiled");
-        let Op::Jit { f, .. } = done.ops[0] else { panic!("entry expected") };
-        unsafe {
-            let f: extern "C" fn(*mut u8, u32, usize) -> u32 = std::mem::transmute(f);
-            let mut thread = [0u64; 64];
-            f(frame.as_mut_ptr().cast(), 0, thread.as_mut_ptr() as usize) == DONE
+        let mut pc = 0;
+        let mut thread = [0u64; 64];
+        loop {
+            let Op::Jit { f, entry } = done.ops[pc] else { panic!("entry expected") };
+            let f: extern "C" fn(*mut u8, u32, usize) -> u32 = unsafe { std::mem::transmute(f) };
+            let at = f(frame.as_mut_ptr().cast(), entry, thread.as_mut_ptr() as usize);
+            if at == DONE || !matches!(done.ops[at as usize], Op::Yield) {
+                return at == DONE;
+            }
+            pc = at as usize + 1;
         }
     }
 
@@ -1684,7 +1715,7 @@ mod tests {
             let text = format!("{ops:#?}");
             ops.push(Op::Return);
             let mut got = start;
-            assert!(go(ops, vec![(0, 64)], 64, &mut got));
+            assert!(go(vec![ops], vec![(0, 64)], 64, &mut got, false));
             assert_eq!(got, want, "round {round}: {text}");
         }
     }

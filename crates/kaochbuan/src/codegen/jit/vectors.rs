@@ -156,7 +156,7 @@ impl<'db> Gen<'_, 'db> {
         self.view(x, t)
     }
     /// Only the operations and the lanes that `simd::direct` accepts.
-    fn lanewise(&mut self, op: Bin, t: Num, x: Value, y: Value) -> Value {
+    pub(super) fn lanewise(&mut self, op: Bin, t: Num, x: Value, y: Value) -> Value {
         if t.kind == Kind::F {
             let (x, y) = (self.view(x, floats(t)), self.view(y, floats(t)));
             return match op {

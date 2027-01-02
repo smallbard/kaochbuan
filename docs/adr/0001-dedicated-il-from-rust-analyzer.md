@@ -381,6 +381,15 @@ nothing names are no longer analyzed, and the analyses no longer build lists for
 eight runs), it went from 0.94 to 0.54 s, the first search from 1.75 to 1.50 s and the next nine together from 0.32 to
 0.22 s: less than before the work on iterators.
 
+The machine code then learned to do several turns of a loop at a time, on vectors of 16 bytes. Before an innermost loop,
+it computes how many turns are certain to be ordinary (no end, no overflow of a counter, no overlap between what is read
+and written) and does them by packets; the loop itself, unchanged, does the rest, and is the only one to leave, to panic
+and to pause. Nothing changes in the interpreter or in the optimizer. This covers sums, `filter` and `map` on ranges and
+slices, and filling a `Vec`; not searches, `max`, filtered `collect`s or sums of floating-point numbers, whose order
+matters. Chains of iterators went from 9.9 to 3.2 µs (1.7 × release), loops on slices from 17.4 to 8.6 µs (1.4 ×),
+filling vectors from 9.1 to 6.4 µs (2 ×) and the sum of a `Vec` from 5.9 to 4.3 µs (1.6 ×), for a geometric mean of the 17
+programs from 2.3 to 2.0 × release. The other programs did not change, nor did ripgrep, cold or warm.
+
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive
 calls), and 0.6 and 6 when the `std` intrinsics on pointers and memory went through a
