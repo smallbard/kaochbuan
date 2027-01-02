@@ -35,60 +35,101 @@ pub enum A<'a> {
     Write(&'a mut Lp, usize),
 }
 
-pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
+/// Gives each access of an instruction, without building a list: the analyses look at every instruction many times.
+pub fn each_access<'a>(op: &'a mut Op<'_>, mut f: impl FnMut(A<'a>)) {
     use A::*;
-    fn all<'a>(args: &'a mut [Val], sizes: &[u32]) -> impl Iterator<Item = A<'a>> {
-        args.iter_mut().zip(sizes.to_vec()).map(|(a, n)| Read(a, n as usize))
+    fn all<'a>(args: &'a mut [Val], sizes: &[u32], f: &mut impl FnMut(A<'a>)) {
+        args.iter_mut().zip(sizes).for_each(|(a, n)| f(Read(a, *n as usize)));
     }
     match op {
-        Op::Copy { d, s, n } => vec![Read(s, *n), Write(d, *n)],
-        Op::Addr { d, p, fat } => vec![Escape(p), Write(d, if *fat { 16 } else { 8 })],
-        Op::Bin { op, t, u, d, a, b } => vec![
-            Read(a, t.size as usize),
-            Read(b, u.size as usize),
-            Write(d, if op.is_cmp() { 1 } else { t.size as usize }),
-        ],
-        Op::Checked { t, u, d, f, a, b, .. } => {
-            vec![Read(a, t.size as usize), Read(b, u.size as usize), Write(d, t.size as usize), Write(f, 1)]
+        Op::Copy { d, s, n } => {
+            f(Read(s, *n));
+            f(Write(d, *n));
+        }
+        Op::Addr { d, p, fat } => {
+            f(Escape(p));
+            f(Write(d, if *fat { 16 } else { 8 }));
+        }
+        Op::Bin { op, t, u, d, a, b } => {
+            f(Read(a, t.size as usize));
+            f(Read(b, u.size as usize));
+            f(Write(d, if op.is_cmp() { 1 } else { t.size as usize }));
+        }
+        Op::Checked { t, u, d, f: over, a, b, .. } => {
+            f(Read(a, t.size as usize));
+            f(Read(b, u.size as usize));
+            f(Write(d, t.size as usize));
+            f(Write(over, 1));
         }
         Op::BytesEq { d, a, b, len } => {
             let n = if len.is_some() { 8 } else { 16 };
-            vec![Read(a, n), Read(b, n), Write(d, 1)]
+            f(Read(a, n));
+            f(Read(b, n));
+            f(Write(d, 1));
         }
         Op::Un { t, d, a, .. } => {
             let n = t.size.max(1) as usize;
-            vec![Read(a, n), Write(d, n)]
+            f(Read(a, n));
+            f(Write(d, n));
         }
-        Op::Conv { from, to, d, a } => vec![Read(a, from.size as usize), Write(d, to.size as usize)],
-        Op::Fatten { d, s, .. } => vec![Read(s, 8), Write(d, 16)],
-        Op::Repeat { d, s, n, count } => vec![Read(s, *n), Write(d, *n * *count)],
+        Op::Conv { from, to, d, a } => {
+            f(Read(a, from.size as usize));
+            f(Write(d, to.size as usize));
+        }
+        Op::Fatten { d, s, .. } => {
+            f(Read(s, 8));
+            f(Write(d, 16));
+        }
+        Op::Repeat { d, s, n, count } => {
+            f(Read(s, *n));
+            f(Write(d, *n * *count));
+        }
         Op::SetTag { .. } | Op::Loop(_) => unreachable!("removed by `simplify`"),
-        Op::Variant { d, p, tag, size, .. } => vec![ReadAt(p, tag.off, tag.size as usize), Write(d, *size as usize)],
-        Op::Len { d, p, .. } => vec![Meta(p), Write(d, 8)],
-        Op::Switch { a, t, .. } => vec![Read(a, t.size as usize)],
-        Op::Assert { a, .. } => vec![Read(a, 1)],
-        Op::Call { args, sizes, d, ret, .. } | Op::Native { args, sizes, d, ret, .. } => {
-            all(args, sizes).chain([Write(d, *ret)]).collect()
+        Op::Variant { d, p, tag, size, .. } => {
+            f(ReadAt(p, tag.off, tag.size as usize));
+            f(Write(d, *size as usize));
         }
-        Op::CallPtr { f, args, sizes, d, ret, .. } => {
-            std::iter::once(Read(f, 8)).chain(all(args, sizes)).chain([Write(d, *ret)]).collect()
+        Op::Len { d, p, .. } => {
+            f(Meta(p));
+            f(Write(d, 8));
+        }
+        Op::Switch { a, t, .. } => f(Read(a, t.size as usize)),
+        Op::Assert { a, .. } => f(Read(a, 1)),
+        Op::Call { args, sizes, d, ret, .. } | Op::Native { args, sizes, d, ret, .. } => {
+            all(args, sizes, &mut f);
+            f(Write(d, *ret));
+        }
+        Op::CallPtr { f: to, args, sizes, d, ret, .. } => {
+            f(Read(to, 8));
+            all(args, sizes, &mut f);
+            f(Write(d, *ret));
         }
         Op::CallDyn(y) => {
-            let (d, ret, by_value) = (&mut y.d, y.ret, y.by_value);
-            let mut v: Vec<A> = all(&mut y.args, &y.sizes).collect();
-            if by_value && let Read(Val::P(_), _) = &v[0] {
-                let Read(Val::P(p), _) = v.remove(0) else { unreachable!() };
-                v.insert(0, Escape(p));
+            for (i, (a, n)) in y.args.iter_mut().zip(&y.sizes).enumerate() {
+                if i == 0 && y.by_value && matches!(a, Val::P(_)) {
+                    let Val::P(p) = a else { unreachable!() };
+                    f(Escape(p));
+                } else {
+                    f(Read(a, *n as usize));
+                }
             }
-            v.push(Write(d, ret));
-            v
+            f(Write(&mut y.d, y.ret));
         }
-        Op::DropAt { p, .. } => vec![Escape(p)],
-        Op::Catch { args, d, .. } => args.iter_mut().map(|a| Read(a, 8)).chain([Write(d, 4)]).collect(),
-        Op::Raise { a, .. } => vec![Read(a, 16)],
-        Op::Load { d, p, n } => vec![Read(p, 8), Write(d, *n as usize)],
-        Op::Store { p, s, n, .. } => vec![Read(p, 8), Read(s, *n as usize)],
-        Op::Jump(_) | Op::Yield | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) => vec![],
+        Op::DropAt { p, .. } => f(Escape(p)),
+        Op::Catch { args, d, .. } => {
+            args.iter_mut().for_each(|a| f(Read(a, 8)));
+            f(Write(d, 4));
+        }
+        Op::Raise { a, .. } => f(Read(a, 16)),
+        Op::Load { d, p, n } => {
+            f(Read(p, 8));
+            f(Write(d, *n as usize));
+        }
+        Op::Store { p, s, n, .. } => {
+            f(Read(p, 8));
+            f(Read(s, *n as usize));
+        }
+        Op::Jump(_) | Op::Yield | Op::Return | Op::Resume | Op::Unreachable | Op::Trap(_) => {}
         Op::Fast { .. }
         | Op::FastBr { .. }
         | Op::FastOv { .. }
@@ -97,6 +138,11 @@ pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
         | Op::Jit { .. }
         | Op::Failed => unreachable!("produced by `emit`"),
     }
+}
+pub fn accesses<'a>(op: &'a mut Op<'_>) -> Vec<A<'a>> {
+    let mut v = vec![];
+    each_access(op, |a| v.push(a));
+    v
 }
 
 fn kind<'db>(op: &Op<'db>) -> (std::mem::Discriminant<Op<'db>>, u8) {
@@ -204,6 +250,11 @@ pub fn build<'db>(code: &Code<'db>) -> Ir<'db> {
     Ir { blocks, locals: code.locals.clone(), frame: code.frame, roots, inlined: vec![], weight: 0 }
 }
 
+fn find_local(locals: &[(u32, u32)], at: u32) -> Option<usize> {
+    let i = locals.partition_point(|l| l.0 <= at).checked_sub(1)?;
+    (at < locals[i].0 + locals[i].1).then_some(i)
+}
+
 fn shift(op: &mut Op<'_>, off: u32, blocks: u32) {
     let lp = |p: &mut Lp| {
         p.base += off;
@@ -244,9 +295,7 @@ impl<'db> Ir<'db> {
     }
     /// End of the register that contains this byte, and its number.
     pub fn local(&self, at: u32) -> Option<(usize, u32)> {
-        let i = self.locals.partition_point(|l| l.0 <= at).checked_sub(1)?;
-        let (o, n) = self.locals[i];
-        (at < o + n).then_some((i, o + n))
+        find_local(&self.locals, at).map(|i| (i, self.locals[i].0 + self.locals[i].1))
     }
     pub fn calls(&self) -> Vec<&'db Entry<'db>> {
         self.blocks
@@ -408,7 +457,7 @@ impl<'db> Ir<'db> {
             live[*b as usize] = true;
         }
         for (b, l) in self.blocks.iter_mut().zip(&live) {
-            if !l {
+            if !l && !matches!(b[..], [Op::Unreachable]) {
                 *b = vec![Op::Unreachable];
             }
         }
@@ -453,24 +502,26 @@ impl<'db> Ir<'db> {
     }
     /// `drops`: as if no `drop` received an address.
     fn tracked_but(&mut self, drops: bool) -> Tracked {
-        let mut ok: Vec<bool> = self.locals.iter().map(|l| l.1 <= MAX_LOCAL).collect();
-        let mut bad = vec![];
+        // `None`: never named. Inlining leaves many of those, and each one would make every set longer.
+        let mut ok: Vec<Option<bool>> = vec![None; self.locals.len()];
+        let locals = &self.locals;
+        let mut note = |at: u32, good: bool| {
+            if let Some(i) = find_local(locals, at) {
+                ok[i] = Some(ok[i].unwrap_or(locals[i].1 <= MAX_LOCAL) && good);
+            }
+        };
+        // The result.
+        note(0, true);
         for b in &mut self.blocks {
             for op in b {
                 if drops && matches!(op, Op::DropAt { p, .. } if p.steps.is_empty()) {
                     continue;
                 }
-                for a in accesses(op) {
-                    let Some(p) = lp_of(&a) else { continue };
-                    if !via_pointer(p) && (!p.steps.is_empty() || matches!(a, A::Escape(_))) {
-                        bad.push(p.base);
-                    }
-                }
-            }
-        }
-        for p in bad {
-            if let Some((i, _)) = self.local(p) {
-                ok[i] = false;
+                each_access(op, |a| {
+                    let Some(p) = lp_of(&a) else { return };
+                    note(p.base, via_pointer(p) || p.steps.is_empty() && !matches!(a, A::Escape(_)));
+                    base_reads(p).for_each(|(s, _)| note(s, true));
+                });
             }
         }
         let mut n = 0;
@@ -479,7 +530,7 @@ impl<'db> Ir<'db> {
             .iter()
             .zip(ok)
             .map(|(l, ok)| {
-                if ok {
+                if ok == Some(true) {
                     n += l.1;
                     n - l.1
                 } else {
@@ -506,8 +557,9 @@ impl<'db> Ir<'db> {
         }
         out
     }
-    /// Facts known at the entry of each block: those that all arrivals share.
-    fn facts(&mut self, tr: &Tracked, order: &[u32]) -> Vec<Vec<Fact>> {
+    /// Simplifies each block with the facts known at its entry: those that all arrivals share. `None`: not reached by a
+    /// normal jump, or no fixed point in time. Otherwise the new block, and whether it is different.
+    fn facts(&mut self, tr: &Tracked, order: &[u32], top: u128) -> Vec<Option<(Vec<Op<'db>>, bool)>> {
         let n = self.blocks.len();
         // Nothing known at the entry, on a root, or after an unwind, which can start from the middle of a block.
         let mut blank = vec![false; n];
@@ -528,7 +580,8 @@ impl<'db> Ir<'db> {
         let mut input: Vec<Option<Vec<Fact>>> = blank.iter().map(|b| b.then(Vec::new)).collect();
         let mut dirty = vec![true; n];
         let limits = self.limits();
-        let top = limits.last().copied().unwrap_or(0);
+        // The last look at a block started from its final facts: its result is the right one.
+        let mut done: Vec<Option<(Vec<Op<'db>>, bool)>> = vec![None; n];
         let asked = self.asked();
         for _ in 0..16 {
             let mut again = false;
@@ -539,15 +592,10 @@ impl<'db> Ir<'db> {
                 }
                 let Some(v) = input[b].clone() else { continue };
                 let mut st = Facts { v, top };
-                let mut last = None;
-                for op in &self.blocks[b] {
-                    let mut op = op.clone();
-                    self.rewrite(&mut op, &st, tr);
-                    let Some(mut op) = self.fold(op, &st) else { continue };
-                    self.learn(&mut op, &mut st, tr);
-                    last = Some(op);
-                }
-                let next = last.as_mut().map_or(vec![], |op| st.after(op, &asked));
+                let (mut out, changed) = self.simplify(self.blocks[b].iter().cloned(), &mut st, tr);
+                // Even an instruction removed at the end leaves the jump of the last one kept.
+                let next = out.last_mut().map_or(vec![], |op| st.after(op, &asked));
+                done[b] = Some((out, changed));
                 let common = st.v.len();
                 for (t, more) in next {
                     if blank[t] {
@@ -576,40 +624,43 @@ impl<'db> Ir<'db> {
                 }
             }
             if !again {
-                return input.into_iter().map(Option::unwrap_or_default).collect();
+                return done;
             }
         }
         // No fixed point in time: assuming nothing remains correct.
-        vec![vec![]; n]
+        vec![None; n]
     }
 
+    /// Goes through the instructions of a block, updating what is known. True if something changed.
+    fn simplify(&self, ops: impl Iterator<Item = Op<'db>>, st: &mut Facts, tr: &Tracked) -> (Vec<Op<'db>>, bool) {
+        let (mut out, mut changed) = (Vec::with_capacity(ops.size_hint().0), false);
+        for mut op in ops {
+            changed |= self.rewrite(&mut op, st, tr);
+            let before = kind(&op);
+            let Some(mut op) = self.fold(op, st) else {
+                changed = true;
+                continue;
+            };
+            changed |= kind(&op) != before;
+            self.learn(&mut op, st, tr);
+            out.push(op);
+        }
+        (out, changed)
+    }
     fn forward(&mut self) -> bool {
         let tr = self.tracked();
         let (_, order) = self.preds();
-        let mut input = self.facts(&tr, &order);
         let top = self.limits().last().copied().unwrap_or(0);
+        let mut done = self.facts(&tr, &order, top);
         let mut changed = false;
         for b in order {
-            let mut st = Facts { v: std::mem::take(&mut input[b as usize]), top };
-            let ops = std::mem::take(&mut self.blocks[b as usize]);
-            let mut out = Vec::with_capacity(ops.len());
-            for mut op in ops {
-                changed |= self.rewrite(&mut op, &st, &tr);
-                let before = kind(&op);
-                match self.fold(op, &st) {
-                    Some(o) => {
-                        changed |= kind(&o) != before;
-                        op = o;
-                    }
-                    None => {
-                        changed = true;
-                        continue;
-                    }
-                }
-                self.learn(&mut op, &mut st, &tr);
-                out.push(op);
-            }
-            self.blocks[b as usize] = out;
+            let b = b as usize;
+            let (ops, different) = done[b].take().unwrap_or_else(|| {
+                let ops = std::mem::take(&mut self.blocks[b]);
+                self.simplify(ops.into_iter(), &mut Facts { v: vec![], top }, &tr)
+            });
+            changed |= different;
+            self.blocks[b] = ops;
         }
         changed
     }
@@ -627,7 +678,7 @@ impl<'db> Ir<'db> {
             Op::Repeat { d, n, count, .. } if d.steps.is_empty() => Some((d.base, (*n * *count) as u32)),
             _ => None,
         };
-        for a in accesses(op) {
+        each_access(op, |a| {
             let meta = matches!(a, A::Escape(_) | A::Meta(_));
             let (val, n) = match a {
                 A::Read(v, n) => {
@@ -638,7 +689,7 @@ impl<'db> Ir<'db> {
                 }
                 A::ReadAt(p, ..) | A::Escape(p) | A::Meta(p) | A::Write(p, _) => {
                     changed |= self.lp(p, st, meta);
-                    continue;
+                    return;
                 }
             };
             if let Val::M(p) = val
@@ -646,11 +697,11 @@ impl<'db> Ir<'db> {
             {
                 *val = Val::c(unsafe { load(*p, n as u8) });
                 changed = true;
-                continue;
+                return;
             }
-            let Val::P(p) = val else { continue };
+            let Val::P(p) = val else { return };
             if !p.steps.is_empty() || n == 0 || !self.is_tracked(tr, p.base) {
-                continue;
+                return;
             }
             let new = match st.find(p.base, n as u32) {
                 Some(Src::Slot(s)) if guard.is_none_or(|(d, m)| s + n as u32 <= d || d + m <= s) => {
@@ -658,16 +709,19 @@ impl<'db> Ir<'db> {
                 }
                 Some(Src::C(c)) if n <= 16 => Val::c(trunc(c, n as u8)),
                 Some(Src::M(m)) => Val::M(m),
-                _ => continue,
+                _ => return,
             };
             *val = new;
             changed = true;
-        }
+        });
         changed
     }
     fn lp(&self, p: &mut Lp, st: &Facts, meta: bool) -> bool {
         let mut changed = false;
         for _ in 0..8 {
+            if p.steps.is_empty() {
+                break;
+            }
             let mut steps = p.steps.to_vec();
             let mut base = p.base;
             let mut hit = false;
@@ -898,13 +952,13 @@ impl<'db> Ir<'db> {
                 }
             }
         }
-        for a in accesses(op) {
+        each_access(op, |a| {
             if let A::Write(p, n) = a
                 && p.steps.is_empty()
             {
                 st.forget(p.base, n as u32);
             }
-        }
+        });
         let clear = |s: u32, n: u32, d: u32, m: u32| s + n <= d || d + m <= s;
         match &*op {
             Op::Copy { d, s, n } if d.steps.is_empty() && self.is_tracked(tr, d.base) => {
@@ -918,7 +972,7 @@ impl<'db> Ir<'db> {
                     _ => {}
                 }
                 for f in moved {
-                    if base_of(&f.src).all(|(s, m)| clear(s, m, d.base, n)) {
+                    if !uses(&f.src, |s, m| !clear(s, m, d.base, n)) {
                         st.v.push(f);
                     }
                 }
@@ -985,17 +1039,36 @@ impl<'db> Ir<'db> {
     pub fn liveness(&mut self, tr: &Tracked, ret: usize) -> Vec<Vec<u64>> {
         let (_, order) = self.preds();
         let mut live = vec![vec![0u64; tr.words]; self.blocks.len()];
+        // Where each block goes.
+        let mut next: Vec<Vec<u32>> = vec![vec![]; self.blocks.len()];
+        for &b in &order {
+            for op in &mut self.blocks[b as usize] {
+                targets(op, |t, _| next[b as usize].push(*t));
+            }
+        }
+        // When each block was last looked at, and when its set last changed: without news from the next ones, looking
+        // again would give the same thing.
+        let (mut seen, mut news, mut clock) = (vec![0u32; self.blocks.len()], vec![0u32; self.blocks.len()], 0);
+        let mut l = vec![0u64; tr.words];
         loop {
             let mut changed = false;
             for &b in order.iter().rev() {
-                let mut ops = std::mem::take(&mut self.blocks[b as usize]);
-                let mut l = vec![0u64; tr.words];
+                let b = b as usize;
+                if seen[b] != 0 && next[b].iter().all(|t| news[*t as usize] < seen[b]) {
+                    continue;
+                }
+                clock += 1;
+                seen[b] = clock;
+                let mut ops = std::mem::take(&mut self.blocks[b]);
+                l.fill(0);
                 for op in ops.iter_mut().rev() {
                     self.back(op, &mut l, &live, tr, ret);
                 }
-                self.blocks[b as usize] = ops;
-                if live[b as usize] != l {
-                    live[b as usize] = l;
+                self.blocks[b] = ops;
+                if live[b] != l {
+                    live[b].copy_from_slice(&l);
+                    clock += 1;
+                    news[b] = clock;
                     changed = true;
                 }
             }
@@ -1004,56 +1077,60 @@ impl<'db> Ir<'db> {
             }
         }
     }
-    fn bits(&self, tr: &Tracked, at: u32, n: u32, mut f: impl FnMut(usize)) {
-        let Some((i, _)) = self.local(at) else { return };
+    /// Words and masks of the bytes of a register in the sets.
+    fn bits(&self, tr: &Tracked, at: u32, n: u32, mut f: impl FnMut(usize, u64)) {
+        let Some(i) = find_local(&self.locals, at) else { return };
         if tr.at[i] == NONE {
             return;
         }
         let (o, size) = self.locals[i];
-        for k in at..(at + n).min(o + size) {
-            f((tr.at[i] + k - o) as usize);
+        let (mut from, to) = (tr.at[i] + at - o, tr.at[i] + (at - o + n).min(size));
+        while from < to {
+            let (bit, end) = (from % 64, to.min((from / 64 + 1) * 64));
+            f((from / 64) as usize, (!0 >> (64 - (end - from))) << bit);
+            from = end;
         }
     }
     /// Takes the live set from after an instruction to before it.
     pub fn back(&self, op: &mut Op<'db>, l: &mut [u64], live: &[Vec<u64>], tr: &Tracked, ret: usize) {
-        let mut pads = vec![];
-        targets(
-            op,
-            |t, u| if u { pads.push(*t) } else { l.iter_mut().zip(&live[*t as usize]).for_each(|(a, b)| *a |= b) },
-        );
+        let join = |l: &mut [u64], t: u32| l.iter_mut().zip(&live[t as usize]).for_each(|(a, b)| *a |= b);
+        let mut pads = false;
+        targets(op, |t, u| if u { pads = true } else { join(l, *t) });
         if let Op::Return = op {
-            self.bits(tr, 0, ret as u32, |i| l[i / 64] |= 1 << (i % 64));
+            self.bits(tr, 0, ret as u32, |i, m| l[i] |= m);
         }
-        let acc = accesses(op);
-        for a in &acc {
+        each_access(op, |a| {
             if let A::Write(p, n) = a
                 && p.steps.is_empty()
             {
-                self.bits(tr, p.base, *n as u32, |i| l[i / 64] &= !(1 << (i % 64)));
+                self.bits(tr, p.base, n as u32, |i, m| l[i] &= !m);
             }
-        }
-        for a in &acc {
-            let mut read = |at: u32, n: u32| self.bits(tr, at, n, |i| l[i / 64] |= 1 << (i % 64));
-            if let Some(p) = lp_of(a) {
+        });
+        each_access(op, |a| {
+            let mut read = |at: u32, n: u32| self.bits(tr, at, n, |i, m| l[i] |= m);
+            if let Some(p) = lp_of(&a) {
                 for (s, n) in base_reads(p) {
                     read(s, n);
                 }
             }
-            match a {
+            match &a {
                 A::Read(Val::P(p), n) if p.steps.is_empty() => read(p.base, *n as u32),
                 A::ReadAt(p, o, n) if p.steps.is_empty() => read(p.base + *o as u32, *n as u32),
                 _ => {}
             }
-        }
-        drop(acc);
+        });
         // The unwind starts before the result is written.
-        for t in pads {
-            l.iter_mut().zip(&live[t as usize]).for_each(|(a, b)| *a |= b);
+        if pads {
+            targets(op, |t, u| {
+                if u {
+                    join(l, *t);
+                }
+            });
         }
     }
     pub fn any_live(&self, tr: &Tracked, l: &[u64], at: u32, n: u32) -> bool {
         let mut r = false;
-        self.bits(tr, at, n, |i| r |= l[i / 64] >> (i % 64) & 1 != 0);
+        self.bits(tr, at, n, |i, m| r |= l[i] & m != 0);
         r
     }
 
@@ -1062,14 +1139,14 @@ impl<'db> Ir<'db> {
         let tr = self.tracked();
         let live = self.liveness(&tr, ret);
         let mut changed = false;
+        let mut l = vec![0u64; tr.words];
         for b in 0..self.blocks.len() {
             let mut ops = std::mem::take(&mut self.blocks[b]);
-            // `after[i]`: alive just after instruction i.
-            let mut after = vec![vec![]; ops.len()];
-            let mut l = vec![0u64; tr.words];
+            // Copies of a register to another one, whose source is not read afterwards.
+            let mut last = vec![];
+            l.fill(0);
             let mut keep = vec![true; ops.len()];
             for i in (0..ops.len()).rev() {
-                after[i] = l.clone();
                 if let Op::Checked { op, t, u, d, f, a, b } = &ops[i]
                     && f.steps.is_empty()
                     && self.is_tracked(&tr, f.base)
@@ -1078,44 +1155,47 @@ impl<'db> Ir<'db> {
                     ops[i] = Op::Bin { op: *op, t: *t, u: *u, d: d.clone(), a: a.clone(), b: b.clone() };
                     changed = true;
                 }
-                let pure = ops[i].nature() == Nature::Pure;
-                if pure && accesses(&mut ops[i]).iter().all(|a| !matches!(a, A::Write(p, n) if !p.steps.is_empty() || !self.is_tracked(&tr, p.base) || self.any_live(&tr, &l, p.base, *n as u32))) {
-                    keep[i] = false;
-                    changed = true;
-                    continue;
+                if ops[i].nature() == Nature::Pure {
+                    let mut useless = true;
+                    each_access(&mut ops[i], |a| {
+                        if let A::Write(p, n) = a {
+                            useless &= p.steps.is_empty()
+                                && self.is_tracked(&tr, p.base)
+                                && !self.any_live(&tr, &l, p.base, n as u32);
+                        }
+                    });
+                    if useless {
+                        keep[i] = false;
+                        changed = true;
+                        continue;
+                    }
+                }
+                if let Op::Copy { d, s: Val::P(s), n } = &ops[i]
+                    && d.steps.is_empty()
+                    && s.steps.is_empty()
+                    && self.is_tracked(&tr, d.base)
+                    && self.is_tracked(&tr, s.base)
+                    && !self.any_live(&tr, &l, s.base, *n as u32)
+                    && (s.base + *n as u32 <= d.base || d.base + *n as u32 <= s.base)
+                {
+                    last.push(i);
                 }
                 self.back(&mut ops[i], &mut l, &live, &tr, ret);
             }
-            for j in 0..ops.len() {
-                if !keep[j] {
-                    continue;
-                }
-                let Op::Copy { d, s: Val::P(s), n } = &ops[j] else { continue };
-                let (d, s, n) = (d.clone(), s.clone(), *n as u32);
-                if !d.steps.is_empty()
-                    || !s.steps.is_empty()
-                    || !self.is_tracked(&tr, d.base)
-                    || !self.is_tracked(&tr, s.base)
-                    || self.any_live(&tr, &after[j], s.base, n)
-                    || !(s.base + n <= d.base || d.base + n <= s.base)
-                {
-                    continue;
-                }
-                if let Some(i) = self.definition(&mut ops, &keep, j, s.base, d.base, n, &live, &tr) {
-                    for a in accesses(&mut ops[i]) {
+            for j in last.into_iter().rev() {
+                let Op::Copy { d, s: Val::P(s), n } = &ops[j] else { unreachable!() };
+                let (d, s, n) = (d.base, s.base, *n as u32);
+                if let Some(i) = self.definition(&mut ops, &keep, j, s, d, n, &live, &tr) {
+                    each_access(&mut ops[i], |a| {
                         if let A::Write(p, _) = a
-                            && p.base == s.base
+                            && p.base == s
                             && p.steps.is_empty()
                         {
-                            p.base = d.base;
+                            p.base = d;
                         }
-                    }
+                    });
                     keep[j] = false;
                     changed = true;
-                    for l in &mut after[i..j] {
-                        self.bits(&tr, d.base, n, |k| l[k / 64] |= 1 << (k % 64));
-                        self.bits(&tr, s.base, n, |k| l[k / 64] &= !(1 << (k % 64)));
-                    }
                 }
             }
             let mut k = keep.iter();
@@ -1207,6 +1287,8 @@ impl<'db> Ir<'db> {
     }
     pub fn optimize(&mut self, ret: usize) {
         self.cfg();
+        // Inlining leaves dead blocks, that each pass would go through.
+        self.compact();
         let mut budget = 200 + self.size() / 2;
         self.settle(ret, Some(&mut budget));
         if self.detach(ret) {
@@ -1381,13 +1463,13 @@ struct Facts {
     top: u128,
 }
 
-/// Bytes of the frame on which this origin depends.
-fn base_of(s: &Src) -> Box<dyn Iterator<Item = (u32, u32)> + '_> {
+/// Is this true of some bytes of the frame on which this origin depends?
+fn uses(s: &Src, mut f: impl FnMut(u32, u32) -> bool) -> bool {
     match s {
-        Src::Addr(p) => Box::new(base_reads(p)),
-        Src::Zext(s, n) | Src::Niche { of: s, n, .. } => Box::new(std::iter::once((*s, *n as u32))),
-        Src::Test { of, n, .. } => Box::new(std::iter::once((*of, *n))),
-        _ => Box::new(std::iter::empty()),
+        Src::Addr(p) => base_reads(p).any(|(s, n)| f(s, n)),
+        Src::Zext(s, n) | Src::Niche { of: s, n, .. } => f(*s, *n as u32),
+        Src::Test { of, n, .. } => f(*of, *n),
+        _ => false,
     }
 }
 
@@ -1441,7 +1523,7 @@ impl Facts {
             {
                 holes.push((at.max(s) - s, (at + n).min(s + f.n) - s));
             }
-            if base_of(&f.src).any(|(s, m)| cut(s, m)) {
+            if uses(&f.src, cut) {
                 return false;
             }
             if holes.is_empty() {

@@ -215,14 +215,21 @@ impl Ir<'_> {
 /// Keeps in `old` what `new` says too. Two different constants leave the next limit of `limits`: a counter that starts
 /// at 0 and is compared to 16 stays below 16. A limit then only disappears, so this ends. True if `old` changed.
 pub(super) fn meet(old: &mut Vec<Fact>, new: &[Fact], limits: &[u128]) -> bool {
-    if old.iter().all(|f| new.contains(f)) {
-        return false;
-    }
+    // Both lists are nearly always in the same order: each search starts where the previous one ended.
+    let mut at = 0;
+    let mut said = |f: &Fact| {
+        let (before, after) = new.split_at(at);
+        let found = after.iter().position(|g| g == f).map(|i| at + i).or_else(|| before.iter().position(|g| g == f));
+        at = found.map_or(at, |i| i + 1);
+        found.is_some()
+    };
+    let Some(first) = old.iter().position(|f| !said(f)) else { return false };
     let st = Facts { v: new.to_vec(), top: 0 };
-    let mut out: Vec<Fact> = vec![];
+    let rest = old.split_off(first);
+    let mut out = std::mem::take(old);
     let mut changed = false;
-    for f in old.drain(..) {
-        if new.contains(&f) {
+    for f in rest {
+        if said(&f) {
             out.push(f);
             continue;
         }

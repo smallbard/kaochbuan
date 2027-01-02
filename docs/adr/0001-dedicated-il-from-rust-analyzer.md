@@ -375,6 +375,12 @@ unused function to the previous version slows it down almost as much, and the `k
 In ripgrep, the optimizer works 0.14 s more, for about 0.05 s on the first search and 0.03 s on the next nine
 together; once warm, a search takes 3% less time.
 
+The optimizer was then made lighter without changing a single instruction of what it produces, checked on 29,000
+functions optimized by both versions: each block is simplified once instead of twice, dead blocks and registers that
+nothing names are no longer analyzed, and the analyses no longer build lists for each instruction. In ripgrep (median of
+eight runs), it went from 0.94 to 0.54 s, the first search from 1.75 to 1.50 s and the next nine together from 0.32 to
+0.22 s: less than before the work on iterators.
+
 On the first ten programs, the means were 50 and 530 without IL optimization, 10 and 86 with
 the optimizer but no JIT, 1.0 and 10 when each call went back through the interpreter (14 and 29 for recursive
 calls), and 0.6 and 6 when the `std` intrinsics on pointers and memory went through a
